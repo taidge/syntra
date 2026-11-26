@@ -55,8 +55,8 @@ impl RetainedBody {
         })));
         request.replace_body(ReqBody::Boxed {
             inner: Box::pin(retained.clone()),
-            // The original body still owns its fusewire and emits its events.
-            fusewire: None,
+            // The original body still owns and applies its connection timeout state.
+            fuse_config: None,
         });
         retained
     }
@@ -200,7 +200,7 @@ mod tests {
             inner: Box::pin(
                 StreamBody::new(stream).map_err(|error| Box::new(error) as salvo::BoxedError),
             ),
-            fusewire: None,
+            fuse_config: None,
         });
         request
     }

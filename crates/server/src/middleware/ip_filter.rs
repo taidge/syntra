@@ -100,7 +100,7 @@ impl IpFilter {
         res: &mut Response,
         ctrl: &mut FlowCtrl,
     ) {
-        let state = match depot.obtain::<Arc<AppState>>() {
+        let state = match depot.get_typed::<Arc<AppState>>() {
             Ok(s) => s.clone(),
             Err(_) => {
                 record_failure("ip_filter", "missing_app_state");

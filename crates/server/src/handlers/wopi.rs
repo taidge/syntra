@@ -705,7 +705,7 @@ pub async fn wopi_capabilities(res: &mut Response) {
 
 #[handler]
 pub async fn wopi_host_page(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let state = match depot.obtain::<Arc<AppState>>() {
+    let state = match depot.get_typed::<Arc<AppState>>() {
         Ok(state) => state.clone(),
         Err(_) => {
             render_wopi_error(

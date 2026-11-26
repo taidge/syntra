@@ -530,7 +530,7 @@ pub async fn jwt_auth_middleware(
         }
     };
 
-    let state = match depot.obtain::<Arc<AppState>>() {
+    let state = match depot.get_typed::<Arc<AppState>>() {
         Ok(s) => s.clone(),
         Err(_) => {
             res.status_code(StatusCode::INTERNAL_SERVER_ERROR);

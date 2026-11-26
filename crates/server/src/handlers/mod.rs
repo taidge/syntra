@@ -4,7 +4,7 @@
 #[macro_export]
 macro_rules! require_app_state {
     ($depot:expr, $res:expr) => {{
-        match $depot.obtain::<std::sync::Arc<$crate::state::AppState>>() {
+        match $depot.get_typed::<std::sync::Arc<$crate::state::AppState>>() {
             Ok(state) => state.clone(),
             Err(_) => {
                 $res.status_code(salvo::http::StatusCode::INTERNAL_SERVER_ERROR);

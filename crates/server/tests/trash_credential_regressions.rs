@@ -18,7 +18,7 @@ struct InjectState(Arc<AppState>);
 #[handler]
 impl InjectState {
     async fn handle(&self, depot: &mut Depot) {
-        depot.inject(self.0.clone());
+        depot.insert_typed(self.0.clone());
     }
 }
 
