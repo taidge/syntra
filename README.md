@@ -161,14 +161,14 @@ syntra/
 
 - [Rust](https://rustup.rs/) 1.96+ (edition 2024)
 - SQLite 3 (bundled with Diesel)
-- [Git](https://git-scm.com/) to initialize the pinned [Glory](https://github.com/glory-rs/glory) and [Sapid](https://github.com/sapid-ui/sapid) source submodules
+- [Git](https://git-scm.com/) to clone the repository
 - `wasm32-unknown-unknown` and wasm-bindgen-cli matching the version in `Cargo.lock`
 
 ### Quick Start
 
 ```powershell
 # Clone the repository
-git clone --recurse-submodules https://github.com/taidge/syntra.git
+git clone https://github.com/taidge/syntra.git
 cd syntra
 
 # Build the Glory + Sapid browser app, then start the backend
@@ -181,7 +181,7 @@ Builds respect the caller's environment and normal Cargo configuration. Scripts 
 They discover artifacts with cargo metadata in this workspace; generated browser assets default to its target_directory/syntra-web.
 Build separately with pwsh ./scripts/build-frontend.ps1, then pwsh ./scripts/dev.ps1 -SkipFrontendBuild.
 -OutputDirectory selects browser asset output without changing compiler caches or temporary directories.
-Initialize the pinned submodules and install wasm-bindgen-cli matching Cargo.lock before running the scripts.
+Install wasm-bindgen-cli matching Cargo.lock before running the scripts.
 
 Office compatibility tests distinguish native custom-part round trips from independent external files.
 External DOCX preserves explicit page breaks, table shading/column widths/cell margins/vertical alignment/horizontal and vertical merges, inline image paragraph alignment, running header/footer text with page numbers, and separate Latin/CJK fonts. Theme fonts respect document theme languages and override explicit fallback names; default text languages survive standard export. Imported paragraph and list spacing uses available font metrics in the editor and PDF export; unsupported fonts fall back to the existing layout. Standard DOCX export carries these supported properties without relying on the native custom part.
@@ -213,29 +213,11 @@ Coordinate database and blob backups and restore them together, preserving the o
 
 Run `python scripts/test-disaster-recovery.py` with a native release ZIP to rehearse this procedure with isolated local storage. The drill restores into a fresh instance, checks current content, version history and original bytes, and detects missing or altered blobs with a SHA-256 manifest.
 
-### Source dependencies
+### Frontend dependencies
 
-Glory and Sapid live in `.dependencies/glory` and `.dependencies/sapid`. Cargo uses these
-relative paths, so no separate checkout or manifest editing is needed. The repository records
-an exact commit for each submodule; `branch = main` identifies the upstream branch used for
-deliberate upgrades. Initialize missing sources with git submodule update --init --recursive before building.
-
-For an existing clone, or after pulling a commit that updates dependencies, run:
-
-```powershell
-git submodule update --init --recursive
-```
-
-To deliberately upgrade both dependencies to their latest upstream `main` revisions:
-
-```powershell
-git submodule update --init --recursive --remote -- .dependencies/glory .dependencies/sapid
-git add .dependencies/glory .dependencies/sapid
-# Validate the upgrade, then commit the updated submodule revisions and Cargo.lock if changed.
-```
-
-CI initializes the recorded submodule revisions without `--remote`, so a build remains
-reproducible as upstream `main` advances. Local edits in other Glory/Sapid checkouts are unaffected.
+Cargo resolves [Glory](https://crates.io/crates/glory) and [Sapid](https://crates.io/crates/sapid) from crates.io.
+Builds use the versions in `Cargo.lock` and ship the Sapid stylesheet from the resolved crate.
+Use `cargo update -p glory -p sapid` to update within the versions allowed by `Cargo.toml`.
 
 ### Configuration
 

@@ -937,11 +937,14 @@ mod snapshot_regressions {
             );
             session.version.revise(|value| *value = 1);
             session.dirty.set(true);
-            *session.submitted.borrow_mut() = Some(json!({"body":"submitted"}));
+            let submitted = json!({"body":"submitted","y":188.372_093_023_255_81});
+            let serialized = serde_json::to_string(&submitted).unwrap();
+            let echo = serde_json::from_str(&serialized).unwrap();
+            *session.submitted.borrow_mut() = Some(submitted);
             session
                 .content
                 .revise(|value| *value = json!({"body":"typed while saving"}));
-            session.receive_snapshot(json!({"body":"submitted"}), 2);
+            session.receive_snapshot(echo, 2);
             assert_eq!(session.version.get(), 2);
             assert!(session.remote.get().is_none());
             assert!(session.dirty.get());

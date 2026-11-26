@@ -127,10 +127,33 @@ fn same_cell(current: &Value, source: &Value) -> bool {
         && same_format(&old_format, &source["format"])
 }
 
-// Compare values using the same JSON serialization/parser path as storage.
-// Besides 2000 versus 2000.0, the configured parser can turn the serialized
-// 1172.8319999999999 into 1172.832. This is a specific storage round trip,
-// not a numeric epsilon or the f32 comparison used for layout geometry.
+// Reproduce the previous JSON parser's conversion of a serialized f64.
+// Older Calc imports stored this rounded value (for example, 1172.832
+// for 1172.8319999999999). Match that specific conversion for recovery.
+fn legacy_storage_float(encoded: &str) -> Option<f64> {
+    let (negative, unsigned) = encoded
+        .strip_prefix('-')
+        .map_or((false, encoded), |unsigned| (true, unsigned));
+    let (mantissa, exponent) = match unsigned.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut number = format!("{integer}{fraction}").parse::<u64>().ok()? as f64;
+    let mut exponent = exponent - fraction.len() as i32;
+    if exponent < -308 {
+        number /= 1e308;
+        exponent += 308;
+    }
+    let scale = format!("1e{}", exponent.abs()).parse::<f64>().ok()?;
+    let rounded = if exponent < 0 {
+        number / scale
+    } else {
+        number * scale
+    };
+    Some(if negative { -rounded } else { rounded })
+}
+
 fn same_json(current: &Value, source: &Value) -> bool {
     match (current, source) {
         (Value::Number(a), Value::Number(b)) => {
@@ -138,8 +161,12 @@ fn same_json(current: &Value, source: &Value) -> bool {
                 || a.as_f64()
                     .zip(b.as_f64())
                     .is_some_and(|(a, b)| a.is_finite() && b.is_finite() && a == b)
-                || serde_json::from_str::<Value>(&b.to_string())
-                    .is_ok_and(|stored| stored == Value::Number(a.clone()))
+                || (a.is_f64()
+                    && b.is_f64()
+                    && legacy_storage_float(&a.to_string()).is_some_and(|stored| {
+                        Some(stored) == b.as_f64()
+                            || Some(stored) == legacy_storage_float(&b.to_string())
+                    }))
         }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_json(a, b))
@@ -425,9 +452,9 @@ mod tests {
             &json!([{"format":{"bg_color":"#DCFCE7"},"rule":{"GreaterThan":2000.0_f64}}])
         ));
         let model = json!(1172.8319999999999_f64);
-        let stored: Value = serde_json::from_str(&model.to_string()).unwrap();
-        assert!(same_json(&stored, &model));
+        assert!(same_json(&json!(1_172.832_f64), &model));
         assert!(!same_json(&json!(1172.832000000001_f64), &model));
+        assert!(!same_json(&json!(1.0_f64.next_up()), &json!(1.0_f64)));
     }
 
     #[test]

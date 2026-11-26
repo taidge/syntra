@@ -1,5 +1,6 @@
 .git
 target
+.dependencies
 data
 .env
 *.db

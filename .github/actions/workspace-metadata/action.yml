@@ -1,5 +1,5 @@
-name: Glory dependencies
-description: Initialize pinned source dependencies and discover Cargo's configured artifact directory.
+name: Workspace metadata
+description: Discover Cargo's configured artifact directory.
 outputs:
   target-directory:
     description: Cargo target directory reported by workspace metadata.
@@ -7,11 +7,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Initialize pinned source dependencies
-      shell: pwsh
-      run: |
-        git submodule update --init --recursive -- .dependencies/glory .dependencies/sapid
-        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the pinned source dependencies.' }
     - name: Discover workspace artifacts
       id: metadata
       shell: pwsh

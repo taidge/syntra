@@ -159,16 +159,16 @@ syntra/
 
 ### 前置要求
 
-- [Rust](https://rustup.rs/) 1.94+（2024 版本）
+- [Rust](https://rustup.rs/) 1.96+（2024 版本）
 - SQLite 3（通过 Diesel 内置）
-- 本地 Glory：`D:/Works/glory-rs/glory`，Sapid：`D:/Works/glory-rs/sapid`
+- Glory 和 Sapid 由 Cargo 从 crates.io 下载，版本由 Cargo.lock 锁定。
 - `wasm32-unknown-unknown` target 和与 `Cargo.lock` 版本一致的 wasm-bindgen-cli
 
 ### 快速启动
 
 ```bash
 # 克隆仓库
-git clone --recurse-submodules https://github.com/taidge/syntra.git
+git clone https://github.com/taidge/syntra.git
 cd syntra
 
 # 构建 Glory + Sapid 前端并启动后端
@@ -181,7 +181,7 @@ pwsh ./scripts/dev.ps1
 脚本在当前 workspace 运行 cargo metadata，使用返回的 target_directory 定位产物，前端资源默认在其中的 syntra-web 子目录。
 单独构建前端可运行 pwsh ./scripts/build-frontend.ps1，然后运行 pwsh ./scripts/dev.ps1 -SkipFrontendBuild。
 前端资源目录可用 -OutputDirectory 指定；这不改变编译缓存或临时目录。
-运行脚本前需初始化固定版本子模块，并安装与 Cargo.lock 相同版本的 wasm-bindgen-cli。
+运行脚本前请安装与 Cargo.lock 相同版本的 wasm-bindgen-cli。打包会使用 Cargo 解析到的 Sapid 样式表。
 
 Office 导入导出使用标准格式解析；原生自定义部件的无损往返与外部文件兼容性分别验证。
 外部 DOCX 可保留显式分页、表格底色/列宽/单元格边距/垂直对齐/横向及纵向合并、行内图片所在段落的对齐、页眉页脚文字及页码，以及分开的西文/中文字体。主题字体按文档主题语言解析并优先于显式备用名称，默认文字语言可在标准导出中保留。导入段落和列表的间距在编辑器及 PDF 中结合可用字体度量绘制，未知字体沿用既有布局。标准 DOCX 导出写入这些已支持属性，不依赖原生自定义部件。

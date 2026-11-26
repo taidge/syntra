@@ -31,8 +31,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen failed' }
     Copy-Item -Path static/* -Destination $OutputDirectory -Recurse -Force
     Copy-Item -Path crates/frontend/assets/* -Destination $assets -Recurse -Force
-    $sapid = $metadata.packages | Where-Object name -eq 'syntra-frontend' | ForEach-Object { $_.dependencies | Where-Object name -eq 'sapid' }
-    Copy-Item -LiteralPath (Join-Path $sapid.path 'styles/sapid.css') -Destination (Join-Path $assets 'sapid.css')
+    $resolved = & cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown
+    if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Sapid stylesheet from Cargo metadata.' }
+    $sapid = ($resolved | ConvertFrom-Json).packages | Where-Object name -eq 'sapid'
+    $sapidCss = Join-Path (Split-Path -Parent $sapid.manifest_path) 'styles/sapid.css'
+    Copy-Item -LiteralPath $sapidCss -Destination (Join-Path $assets 'sapid.css')
     $npmExecutable = if ($IsWindows) {
         (Get-Command npm.cmd -CommandType Application -ErrorAction Stop).Source
     } else {
