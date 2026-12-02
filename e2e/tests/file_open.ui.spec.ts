@@ -147,8 +147,15 @@ test.describe('Open files from their cards @ui', () => {
       await page.goto('/files');
       const card = fileCard(page, name);
       await expect(card.locator('.file-card-body')).toHaveAttribute('href', `/documents/${id}`);
+      const opened = page.waitForResponse(reply =>
+        reply.request().method() === 'POST' && reply.url().endsWith('/api/v1/recent/' + body.data.file_id));
       await card.locator('.file-icon').click();
       await expectEditor(page, kind, id, name);
+      expect((await opened).ok()).toBe(true);
+      const history = await request.get('/api/v1/recent', { headers: authHeaders(user.token) });
+      expect((await history.json()).data).toEqual([
+        expect.objectContaining({ id: body.data.file_id, document_id: id, name, accessed_at: expect.any(String) }),
+      ]);
 
       if (kind === 'writer') {
         await page.screenshot({ path: testInfo.outputPath('opened-writer.png') });

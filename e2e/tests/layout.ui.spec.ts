@@ -110,7 +110,16 @@ for (const kind of ['writer', 'calc', 'slides', 'whiteboard'] as const) {
     const desktop = await canvas.boundingBox();
     expect(desktop!.width).toBeGreaterThan(400);
     expect(desktop!.height).toBeGreaterThan(kind === 'slides' ? 300 : 500);
-    if (kind === 'writer') expect(desktop!.width).toBe(816);
+    if (kind === 'writer') {
+      const saved = await request.get(`/api/v1/documents/${body.data.id}`, {
+        headers: { Authorization: `Bearer ${user.token}` },
+      });
+      expect(saved.ok()).toBe(true);
+      const paper = (await saved.json()).data.content.page_settings;
+      expect([paper.width_mm, paper.height_mm]).toEqual([210, 297]);
+      // CSS uses 96 px per inch. Chromium quantizes layout to 1/64 of a px.
+      expect(Math.abs(desktop!.width - paper.width_mm * 96 / 25.4)).toBeLessThanOrEqual(1 / 64);
+    }
     if (kind === 'calc') {
       await expect(page.locator('.cell-button').first()).toHaveCSS('border-top-width', '0px');
       await expect(page.locator('.cell-button').first()).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');

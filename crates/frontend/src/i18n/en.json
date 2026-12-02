@@ -212,6 +212,7 @@
   "editor.calc.clear_contents": "Clear Contents",
   "editor.calc.filter_column": "Filter column {col}",
   "editor.calc.filter_blank": "(blank)",
+  "editor.calc.insert_exceeds_bounds": "Insertion would move data beyond the worksheet limits.",
   "editor.calc.chart_title": "Chart of {range}",
   "editor.calc.range_select_first": "Select a range first",
   "editor.calc.range_needs_two_rows": "Range needs at least 2 rows",
@@ -360,6 +361,10 @@
   "menu.help.about": "About Syntra Office",
 
   "find.placeholder": "Find...",
+  "find.menu": "Find & replace…",
+  "find.replace_with": "Replace with",
+  "find.link_url": "Link URL",
+  "find.link_selection": "Link selection",
   "find.replace_placeholder": "Replace with...",
   "find.next": "Next (Enter)",
   "find.prev": "Previous (Shift+Enter)",

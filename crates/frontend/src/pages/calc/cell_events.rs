@@ -22,6 +22,17 @@ pub(super) fn install(scope: &Scope, ed: Editor, save: Rc<dyn Fn()>) {
         return;
     };
     let weak = scope.downgrade();
+    // A native link can navigate before the next Glory frame delivers
+    // ValueChanged. Remember the formula's owning cell on the input event.
+    let formula_input = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+        if let Some(input) = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::HtmlInputElement>().ok())
+            && input.class_list().contains("calc-formula-input")
+        {
+            ed.edit_formula(input.value());
+        }
+    });
     let double = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
         let Some(element) = event
             .target()
@@ -62,14 +73,10 @@ pub(super) fn install(scope: &Scope, ed: Editor, save: Rc<dyn Fn()>) {
                 event.prevent_default();
                 event.stop_propagation();
                 if let Some(input) = element.dyn_ref::<web_sys::HtmlInputElement>() {
-                    ed.formula.revise(|v| *v = input.value());
-                    if ed.editing.get().is_none()
-                        && element.get_attribute("aria-label").as_deref() == Some("Formula")
-                    {
-                        let (si, (r, c)) = (ed.sheet.get(), ed.active.get());
-                        if !ed.commit_at((si, r, c), input.value()) {
-                            return;
-                        }
+                    if element.class_list().contains("calc-formula-input") {
+                        ed.edit_formula(input.value());
+                    } else if element.class_list().contains("calc-cell-input") {
+                        ed.formula.revise(|v| *v = input.value());
                     }
                 }
                 if ed.finish_edit(false) {
@@ -154,6 +161,7 @@ pub(super) fn install(scope: &Scope, ed: Editor, save: Rc<dyn Fn()>) {
                             ed.activate(target);
                         }
                         let cells = ed.selected();
+                        ed.finish_edit(true);
                         ed.book.revise(|b| {
                             b.checkpoint();
                             for (r, c) in cells {
@@ -206,11 +214,21 @@ pub(super) fn install(scope: &Scope, ed: Editor, save: Rc<dyn Fn()>) {
         });
     let _ = document.add_event_listener_with_callback("dblclick", double.as_ref().unchecked_ref());
     let _ = document.add_event_listener_with_callback_and_bool(
+        "input",
+        formula_input.as_ref().unchecked_ref(),
+        true,
+    );
+    let _ = document.add_event_listener_with_callback_and_bool(
         "keydown",
         key.as_ref().unchecked_ref(),
         true,
     );
     let _ = scope.on_cleanup(move || {
+        let _ = document.remove_event_listener_with_callback_and_bool(
+            "input",
+            formula_input.as_ref().unchecked_ref(),
+            true,
+        );
         let _ = document
             .remove_event_listener_with_callback("dblclick", double.as_ref().unchecked_ref());
         let _ = document.remove_event_listener_with_callback_and_bool(

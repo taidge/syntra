@@ -212,6 +212,7 @@
   "editor.calc.clear_contents": "清除内容",
   "editor.calc.filter_column": "筛选列 {col}",
   "editor.calc.filter_blank": "(空白)",
+  "editor.calc.insert_exceeds_bounds": "插入后部分数据会超出工作表边界。",
   "editor.calc.chart_title": "{range} 图表",
   "editor.calc.range_select_first": "请先选择区域",
   "editor.calc.range_needs_two_rows": "区域至少需要 2 行",
@@ -360,6 +361,10 @@
   "menu.help.about": "关于 Syntra Office",
 
   "find.placeholder": "查找...",
+  "find.menu": "查找和替换…",
+  "find.replace_with": "替换为",
+  "find.link_url": "链接地址",
+  "find.link_selection": "为选区添加链接",
   "find.replace_placeholder": "替换为...",
   "find.next": "下一个 (Enter)",
   "find.prev": "上一个 (Shift+Enter)",

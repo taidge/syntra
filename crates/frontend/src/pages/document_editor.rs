@@ -2,21 +2,48 @@
 use crate::collab_client::{CollabHandle, RemoteCursor};
 #[cfg(target_arch = "wasm32")]
 use crate::collab_client::{CollabMessage, ConnectionState, connect_with_reconnect};
-use crate::state::{AuthState, DocumentSave, api_get, export_document, save_document};
+use crate::state::{
+    AuthState, DocumentSave, EditorDocument, api_get, export_document, record_file_open,
+    save_document,
+};
 use gloo_timers::callback::Timeout;
 use glory::prelude::*;
-use serde::Deserialize;
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
 
-#[derive(Clone, Deserialize)]
-struct Document {
-    name: String,
-    content: Value,
-    version: i32,
+// Editor links and menu actions perform full navigations. The same native
+// confirmation protects those actions, reload, Back, and closing a tab.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn guard_unsaved_navigation(
+    scope: &Scope,
+    has_unsaved_edits: impl Fn() -> bool + 'static,
+) {
+    use wasm_bindgen::{JsCast, closure::Closure};
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let listener = Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(
+        move |event: web_sys::BeforeUnloadEvent| {
+            if has_unsaved_edits() {
+                event.prevent_default();
+                event.set_return_value(" ");
+            }
+        },
+    );
+    if window
+        .add_event_listener_with_callback("beforeunload", listener.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        let _ = scope.on_cleanup(move || {
+            let _ = window.remove_event_listener_with_callback(
+                "beforeunload",
+                listener.as_ref().unchecked_ref(),
+            );
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -27,6 +54,7 @@ pub(super) struct EditorSession {
     pub content: Cage<Value>,
     pub status: Cage<String>,
     pub loaded: Cage<bool>,
+    recorded_open: Rc<Cell<bool>>,
     pub version: Cage<i32>,
     pub peers: Cage<Vec<RemoteCursor>>,
     pub connection: Cage<String>,
@@ -54,6 +82,7 @@ impl EditorSession {
             content: scope.cage(Value::Null),
             status: scope.cage(crate::i18n::t("editor.loading_document")),
             loaded: scope.cage(false),
+            recorded_open: Default::default(),
             version: scope.cage(0),
             peers: scope.cage(Vec::new()),
             connection: scope.cage(String::new()),
@@ -75,6 +104,12 @@ impl EditorSession {
     }
     pub fn new(scope: &Scope, auth: Cage<AuthState>, id: String, kind: &'static str) -> Self {
         let session = Self::prepare(scope, auth, id, kind);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let dirty = session.dirty.clone();
+            let saving = session.saving.clone();
+            guard_unsaved_navigation(scope, move || dirty.get() || saving.get());
+        }
         let timer = session.timer.clone();
         let socket = session.socket.clone();
         let _ = scope.on_cleanup(move || {
@@ -97,12 +132,18 @@ impl EditorSession {
         let session = self.clone();
         let _ = scope.spawn(async move {
             let response =
-                api_get::<Document>(&format!("/documents/{}", session.id), &session.token()).await;
-            if session.scope.upgrade().is_none() {
+                api_get::<EditorDocument>(&format!("/documents/{}", session.id), &session.token())
+                    .await;
+            let Some(scope) = session.scope.upgrade() else {
                 return;
-            }
+            };
             match response {
                 Ok(document) => {
+                    if !session.recorded_open.replace(true) {
+                        let token = session.token();
+                        let _ = scope
+                            .spawn(async move { record_file_open(document.file_id, &token).await });
+                    }
                     session.name.revise(|name| *name = document.name);
                     if document.version < session.version.get() {
                         return;
@@ -142,11 +183,20 @@ impl EditorSession {
             });
         } else {
             self.version.revise(|value| *value = version);
-            self.content.revise(|value| *value = content);
+            self.adopt_remote_content(content);
             self.loaded.revise(|value| *value = true);
             self.dirty.set(false);
             self.status
                 .revise(|value| *value = crate::i18n::t("common.saved"));
+        }
+    }
+    fn adopt_remote_content(&self, content: Value) {
+        if self.content.with(|current| current != &content) {
+            // History entries are whole-document snapshots from the old baseline.
+            self.undo.borrow_mut().clear();
+            self.redo.borrow_mut().clear();
+            self.submitted.borrow_mut().take();
+            self.content.revise(|value| *value = content);
         }
     }
     fn connect(&self) {
@@ -225,7 +275,7 @@ impl EditorSession {
                             if incoming.dirty.get() {
                                 incoming.remote.revise(|value| *value = Some(next));
                             } else {
-                                incoming.content.revise(|value| *value = next);
+                                incoming.adopt_remote_content(next);
                                 incoming
                                     .status
                                     .revise(|value| *value = crate::i18n::t("common.saved"));
@@ -640,7 +690,7 @@ fn editor_menus(
         .item(unavailable("cut", "Cut"))
         .item(unavailable("copy", "Copy"))
         .item(unavailable("paste", "Paste"))
-        .item(action("find", "Find & replace…", "find").enabled(kind == "Writer"));
+        .item(action("find", &crate::i18n::t("find.menu"), "find").enabled(kind == "Writer"));
     let edit = if kind == "Slides" {
         edit.separator("slide-actions")
             .item(action(
@@ -920,6 +970,33 @@ mod snapshot_regressions {
                 local,
                 "stale GET/snapshot cannot win"
             );
+            view().build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
+    }
+    #[test]
+    fn remote_commit_invalidates_whole_document_undo_and_redo() {
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let session = EditorSession::prepare(
+                scope,
+                scope.cage(AuthState::default()),
+                "doc".into(),
+                "writer",
+            );
+            session.receive_snapshot(json!("first"), 1);
+            session.edit(json!("first plus local"));
+            session.edit(json!("another local edit"));
+            session.undo(false);
+            assert!(!session.undo.borrow().is_empty() && !session.redo.borrow().is_empty());
+            session.dirty.set(false);
+            let remote = json!("first plus local and peer edits");
+            session.receive_snapshot(remote.clone(), 3);
+            session.undo(false);
+            session.undo(true);
+            assert_eq!(session.content.get(), remote);
+            assert!(!session.dirty.get());
             view().build(scope)
         }))
         .unwrap();

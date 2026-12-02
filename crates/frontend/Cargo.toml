@@ -95,5 +95,6 @@ features = [
     "History",
     "PopStateEvent",
     "EventTarget",
+    "BeforeUnloadEvent",
     "console",
 ]

@@ -67,6 +67,32 @@ async fn snapshot(socket: &mut Socket) -> (Value, u64) {
     }
 }
 
+#[tokio::test]
+async fn idle_socket_observes_a_commit_without_a_local_broadcast() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("observer", "observer@example.org", "Password123!")
+        .await;
+    let (document, _, _) = server
+        .create_document(&token, "Observed", "writer", None)
+        .await;
+    let mut socket = connect(&server, &document, &token).await;
+    let (_, version) = snapshot(&mut socket).await;
+    let body = json!({"text":"another server committed this revision"});
+    let encoded = body.to_string();
+    // An independent writer shares SQLite but cannot publish into this server's session.
+    server
+        .db
+        .run(move |conn| {
+            diesel::update(d::documents.find(document))
+                .set((d::content.eq(encoded), d::version.eq(d::version + 1)))
+                .execute(conn)
+        })
+        .await
+        .unwrap();
+    assert_eq!(snapshot(&mut socket).await, (body, version + 1));
+}
+
 fn replacement(content: &Value, version: u64, text: &str) -> Operation {
     // The server must replace this deliberately forged author with the actual
     // credential owner, while preserving the client's operation id.

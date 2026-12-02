@@ -149,6 +149,7 @@ pub fn start() -> std::result::Result<(), wasm_bindgen::JsValue> {
         }
         let window = web_sys::window().ok_or("missing browser window")?;
         let document = window.document().ok_or("missing document")?;
+        i18n::apply_document_language(&i18n::current_locale());
         let root = document.get_element_by_id("main").ok_or("missing #main")?;
         let route = Route::parse(&window.location().pathname()?);
         let initial_auth = state::load_auth_state();

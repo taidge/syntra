@@ -8,7 +8,7 @@ test.describe('Independent Office fidelity fixtures @ui', () => {
   test.setTimeout(120_000);
   test.use({ viewport: { width: 1600, height: 1100 }, locale: 'en-US' });
 
-  async function imported(page: Page, request: APIRequestContext, extension: string) {
+  async function imported(page: Page, request: APIRequestContext, extension: string, fixture = 'render-audit') {
     const auth = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Fidelity@Test12345');
     const headers = { Authorization: `Bearer ${auth.token}` };
     const user = (await (await request.get('/api/v1/auth/me', { headers })).json()).data;
@@ -18,13 +18,47 @@ test.describe('Independent Office fidelity fixtures @ui', () => {
       localStorage.setItem('theme', 'light');
     }, { token: auth.token, user });
     const response = await request.post('/api/v1/files/upload', {
-      headers, multipart: { file: { name: `render-audit.${extension}`, mimeType: 'application/octet-stream',
-        buffer: await readFile(resolve(__dirname, `../../crates/export/tests/fixtures/render-audit.${extension}`)) } },
+      headers, multipart: { file: { name: `${fixture}.${extension}`, mimeType: 'application/octet-stream',
+        buffer: await readFile(resolve(__dirname, `../../crates/export/tests/fixtures/${fixture}.${extension}`)) } },
     });
     expect(response.status(), await response.text()).toBe(201);
     const file = (await response.json()).data;
     const document = (await (await request.get(`/api/v1/documents/${file.document_id}`, { headers })).json()).data;
     return { headers, file, document };
+  }
+
+  for (const action of ['Insert row', 'Delete row', 'Insert column', 'Delete column']) {
+    test(`XLSX sparse structural edit preserves offscreen cells after ${action}`, async ({ page, request }, testInfo) => {
+      const { headers, file, document } = await imported(page, request, 'xlsx', 'sparse-structure');
+      const url = `/api/v1/documents/${file.document_id}`;
+      const current = async () => {
+        const response = await request.get(url, { headers });
+        expect(response.ok()).toBeTruthy();
+        return (await response.json()).data;
+      };
+      await page.goto(`/calc/${file.document_id}`);
+      await expect(page.getByRole('button', { name: 'A1', exact: true })).toHaveText('Origin');
+      await page.getByRole('button', { name: action, exact: true }).first().click();
+      await expect.poll(async () => (await current()).version).toBeGreaterThan(document.version);
+      await expect(page.locator('.save-status')).toHaveText('Saved');
+      await page.reload();
+      const delta = action.startsWith('Insert') ? 1 : -1;
+      const byRow = action.endsWith('row');
+      const origin = delta < 0 ? 'A1' : byRow ? 'A2' : 'B1';
+      await expect(page.getByRole('button', { name: origin, exact: true })).toHaveText(delta < 0 ? '' : 'Origin');
+      await expect(page.locator('.save-status')).toHaveText('Saved');
+      const sheets = (await current()).content.sheets;
+      const cells = sheets[0].cells as [{ row: number, col: number }, { value: unknown, format: { bold: boolean } }][];
+      const shiftedCell = (row: number, col: number) =>
+        cells.find(([point]) => point.row === row + (byRow ? delta : 0) && point.col === col + (byRow ? 0 : delta))?.[1];
+      expect(cells).toHaveLength(delta === 1 ? 3 : 2);
+      expect(shiftedCell(49, 25)?.value).toEqual({ type: 'Text', value: 'Viewport edge' });
+      expect(shiftedCell(59, 26)).toMatchObject({ value: { type: 'Text', value: '0007' }, format: { bold: true } });
+      expect(sheets[1].cells).toEqual(document.content.sheets[1].cells);
+      const output = await request.post(`${url}/export/xlsx`, { headers });
+      expect(output.ok()).toBeTruthy();
+      await writeFile(testInfo.outputPath(`${action.replace(' ', '-')}.xlsx`), await output.body());
+    });
   }
 
   async function exportedPdf(page: Page, request: APIRequestContext, documentId: string, headers: Record<string, string>, output: string) {

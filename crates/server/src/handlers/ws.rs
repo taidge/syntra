@@ -254,8 +254,8 @@ async fn handle_ws(
                 if let Err(error)=authorized(&state,&credential,id).await {close_error=Some(error);break;}
                 // Also detect commits made by another server process. A durable
                 // snapshot removes dependence on in-memory broadcast delivery.
-                match database_backpressure(id,||collaboration::snapshot(&state.db,id)).await {
-                    Ok(current) if current.version as u64>observed=>{
+                match database_backpressure(id,||collaboration::snapshot_after(&state.db,id,Some(observed))).await {
+                    Ok(Some(current))=>{
                         if let Err(error)=authorized(&state,&credential,id).await {close_error=Some(error);break;}
                         observed=current.version as u64;
                         if !send(&mut ws,&CollabMessage::DocumentState{content:current.content,version:observed}).await{break;}

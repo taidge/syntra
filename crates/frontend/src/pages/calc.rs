@@ -3,7 +3,10 @@ use crate::collab_client::CollabHandle;
 use crate::collab_client::ConnectionState;
 #[cfg(target_arch = "wasm32")]
 use crate::collab_client::{CollabMessage, connect_with_reconnect};
-use crate::state::{AuthState, DocumentSave, api_get, export_document, save_document};
+use crate::state::{
+    AuthState, DocumentSave, EditorDocument, api_get, export_document, record_file_open,
+    save_document,
+};
 use gloo_timers::callback::Timeout;
 use glory::prelude::*;
 use glory::render::EventKind;
@@ -11,13 +14,6 @@ use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-
-#[derive(Clone, Deserialize)]
-struct DocumentResponse {
-    name: String,
-    content: serde_json::Value,
-    version: i32,
-}
 
 #[derive(Deserialize)]
 struct WorkbookLite {
@@ -100,8 +96,8 @@ fn sanitize_merged_ranges(ranges: impl IntoIterator<Item = MergedRange>) -> Vec<
     for range in ranges {
         let range = range.normalized();
         if range.start == range.end
-            || range.end.0 >= NUM_ROWS
-            || range.end.1 >= NUM_COLS
+            || range.end.0 >= syntra_doc_engine::CellRef::WORKSHEET_ROWS
+            || range.end.1 >= syntra_doc_engine::CellRef::WORKSHEET_COLUMNS
             || sanitized.iter().any(|existing| existing.overlaps(range))
         {
             continue;
@@ -519,7 +515,7 @@ fn insert_row_in_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: us
                 } else if at <= range.end.0 {
                     range.end.0 += 1;
                 }
-                (range.end.0 < NUM_ROWS).then_some(range)
+                (range.end.0 < syntra_doc_engine::CellRef::WORKSHEET_ROWS).then_some(range)
             })
             .collect();
     }
@@ -560,7 +556,7 @@ fn insert_col_in_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: us
                 } else if at <= range.end.1 {
                     range.end.1 += 1;
                 }
-                (range.end.1 < NUM_COLS).then_some(range)
+                (range.end.1 < syntra_doc_engine::CellRef::WORKSHEET_COLUMNS).then_some(range)
             })
             .collect();
     }
@@ -958,9 +954,7 @@ fn hydrate_workbook(content: &serde_json::Value) -> HydratedWorkbook {
                 } else {
                     String::new()
                 };
-                if !display.is_empty() {
-                    cells.insert((sheet_idx, row, col), display);
-                }
+                cells.insert((sheet_idx, row, col), display);
                 if let Some(style_json) = cell.get("format").or_else(|| cell.get("style")) {
                     let style = style_from_json(style_json);
                     if style != CellStyle::default() {
@@ -994,9 +988,7 @@ fn hydrate_workbook(content: &serde_json::Value) -> HydratedWorkbook {
                 } else {
                     String::new()
                 };
-                if !display.is_empty() {
-                    cells.insert((sheet_idx, row, col), display);
-                }
+                cells.insert((sheet_idx, row, col), display);
                 if let Some(style_json) = cell.get("format").or_else(|| cell.get("style")) {
                     let style = style_from_json(style_json);
                     if style != CellStyle::default() {
@@ -1248,8 +1240,8 @@ mod eval_tests {
                 end: (3, 3),
             },
             MergedRange {
-                start: (99, 0),
-                end: (100, 1),
+                start: (1_048_575, 0),
+                end: (1_048_576, 1),
             },
             MergedRange {
                 start: (4, 4),

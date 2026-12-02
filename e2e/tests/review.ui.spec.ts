@@ -1,6 +1,7 @@
 import { test, expect, APIRequestContext, Page } from '@playwright/test';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { registerUser, createDocument, uniqueEmail, uniqueUsername } from './helpers';
 const BASE = (process.env.API_URL || 'http://localhost:3000').replace(/\/$/, '');
 async function authenticate(page: Page, token: string, user: unknown) {
@@ -13,6 +14,92 @@ async function editCell(page:Page, address:string, text:string) {
   await expect(page.getByRole('button',{name:address,exact:true})).toHaveText(text);
 }
 test.describe('Review browser regressions @ui', () => {
+  test('Writer records only the changed text in its originating paragraph', async ({ page, request }) => {
+    const auth = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Test@12345');
+    const headers = { Authorization: `Bearer ${auth.token}` };
+    const user = (await (await request.get('/api/v1/auth/me', { headers })).json()).data;
+    const { body } = await createDocument(request, auth.token, 'Tracked paragraphs', 'writer');
+    const endpoint = `/api/v1/documents/${body.data.id}`;
+    const current = (await (await request.get(endpoint, { headers })).json()).data;
+    current.content.body = ['Alpha', 'Beta'].map(text => ({
+      id: randomUUID(), type: 'Paragraph', runs: [{ text }], alignment: 'Left', indent_level: 0,
+      spacing: { before: 0, after: 8, line_height: 1.15 },
+    }));
+    expect((await request.put(endpoint, { headers, data: {
+      content: current.content, expected_version: current.version,
+    } })).ok()).toBe(true);
+    await authenticate(page, auth.token, user);
+    await page.goto(`/writer/${body.data.id}`);
+    const editor = page.getByRole('textbox', { name: 'Document body' });
+    await expect(editor).toContainText('Beta');
+    await page.getByRole('button', { name: 'Track changes', exact: true }).click();
+    await editor.fill('Al中pha\nBet');
+    await expect.poll(async () => {
+      const saved = (await (await request.get(endpoint, { headers })).json()).data.content;
+      return saved.professional.revisions.map((r: { block_index: number; offset: number; kind: string; text: string }) =>
+        [r.block_index, r.offset, r.kind, r.text]);
+    }).toEqual([[0, 2, 'Insert', '中'], [1, 3, 'Delete', 'a']]);
+  });
+
+  test('Writer undo cannot overwrite a newer collaborator paragraph', async ({ page, request }) => {
+    const auth = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Test@12345');
+    const headers = { Authorization: `Bearer ${auth.token}` };
+    const user = (await (await request.get('/api/v1/auth/me', { headers })).json()).data;
+    const { body } = await createDocument(request, auth.token, 'Undo at a remote baseline', 'writer');
+    const endpoint = `/api/v1/documents/${body.data.id}`;
+    await authenticate(page, auth.token, user);
+    await page.goto(`/writer/${body.data.id}`);
+    await expect(page.locator('.connection-status')).toHaveText('Connected');
+    const editor = page.getByRole('textbox', { name: 'Document body' });
+    await expect(editor).toHaveAttribute('contenteditable', 'true');
+    const receipt = page.waitForResponse(response =>
+      new URL(response.url()).pathname === endpoint && response.request().method() === 'PUT');
+    await editor.fill('Local paragraph');
+    expect((await receipt).ok()).toBe(true);
+    const current = (await (await request.get(endpoint, { headers })).json()).data;
+    const peerParagraph = structuredClone(current.content.body[0]);
+    peerParagraph.id = randomUUID();
+    peerParagraph.runs[0].text = 'Collaborator paragraph';
+    current.content.body.push(peerParagraph);
+    expect((await request.put(endpoint, { headers, data: {
+      content: current.content, expected_version: current.version,
+    } })).ok()).toBe(true);
+    await expect(editor).toContainText('Collaborator paragraph');
+    await page.getByRole('button', { name: 'Undo', exact: true }).click();
+    await expect(editor).toContainText('Local paragraph');
+    await expect(editor).toContainText('Collaborator paragraph');
+    await expect(page.locator('.save-status')).toHaveText('All changes saved');
+    const persisted = (await (await request.get(endpoint, { headers })).json()).data;
+    expect(persisted.content.body).toEqual(current.content.body);
+  });
+
+  test('Writer uses the current document language for keyboard find and replace', async ({ page, request }) => {
+    const auth = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Test@12345');
+    const headers = { Authorization: `Bearer ${auth.token}` };
+    const user = (await (await request.get('/api/v1/auth/me', { headers })).json()).data;
+    const { body } = await createDocument(request, auth.token, 'Bilingual search', 'writer');
+    await page.addInitScript(({ token, user }) => {
+      localStorage.setItem('syntra.auth', JSON.stringify({ token, user }));
+      if (!localStorage.getItem('locale')) localStorage.setItem('locale', 'zh');
+    }, { token: auth.token, user });
+    await page.goto('/dashboard');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh');
+    await page.getByRole('button', { name: 'Switch language' }).click();
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    await page.getByRole('button', { name: 'Switch language' }).click();
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh');
+    await page.goto(`/writer/${body.data.id}`);
+    const editor = page.getByRole('textbox', { name: 'Document body' });
+    await expect(editor).toHaveAttribute('contenteditable', 'true');
+    await editor.fill('春天');
+    await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+    await page.getByRole('menuitem', { name: '查找和替换…' }).press('Enter');
+    await page.getByRole('textbox', { name: '查找', exact: true }).fill('春');
+    await page.getByRole('textbox', { name: '替换为', exact: true }).fill('秋');
+    await page.getByRole('button', { name: '全部替换' }).press('Enter');
+    await expect(editor).toContainText('秋天');
+  });
+
   test('Calc saves and downloads recalculated CSV text, errors and dependent formulas', async ({ page, request }) => {
     const auth = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Test@12345');
     const headers = { Authorization: `Bearer ${auth.token}` };
@@ -181,6 +268,74 @@ test.describe('Ambiguous document saves @ui', () => {
     return { document: body.data, headers, endpoint: `/api/v1/documents/${body.data.id}` };
   }
 
+  for (const exit of ['back link', 'refresh after blur'] as const) {
+    test(`Calc retains an unapplied formula draft on ${exit}`, async ({ page, request }) => {
+      await openEditor(page, request, 'calc');
+      const formula = page.getByRole('textbox', { name: 'Formula', exact: true });
+      await formula.click();
+      await formula.fill('Unapplied A1');
+      let cancellations = 0;
+      page.on('dialog', async dialog => {
+        expect(dialog.type()).toBe('beforeunload');
+        cancellations++;
+        await dialog.dismiss();
+      });
+      if (exit === 'back link') {
+        await page.getByRole('link', { name: /Dashboard/ }).first().click();
+      } else {
+        await page.getByRole('textbox', { name: 'Cell address or named range' }).focus();
+        await page.evaluate(() => location.reload());
+      }
+      await expect.poll(() => cancellations, {timeout: 5000}).toBe(1);
+      await expect(formula).toHaveValue('Unapplied A1');
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(page.getByRole('button', { name: 'A1', exact: true })).toHaveText('Unapplied A1');
+      await expect(page.locator('.save-status')).toHaveText('Saved');
+      await page.reload();
+      await expect(page.getByRole('button', { name: 'A1', exact: true })).toHaveText('Unapplied A1');
+      expect(cancellations).toBe(1);
+    });
+  }
+
+  for (const kind of ['writer', 'calc'] as const) {
+    test(`${kind} guards unsaved navigation and refresh until a confirmed save`, async ({ page, request }) => {
+      const fixture = await openEditor(page, request, kind);
+      const pattern = `**${fixture.endpoint}`;
+      await page.route(pattern, route => route.request().method() === 'PUT'
+        ? route.fulfill({ status: 400, json: { success: false, error: { code: 400, message: 'Retry save' } } })
+        : route.continue());
+      if (kind === 'writer') {
+        const editor = page.getByRole('textbox', { name: 'Document body' });
+        await editor.click();
+        await editor.fill('Keep my edits');
+      } else {
+        await editCell(page, 'A1', 'Keep my edits');
+      }
+      const cancelLeave = () => page.waitForEvent('dialog').then(async dialog => {
+        expect(dialog.type()).toBe('beforeunload');
+        await dialog.dismiss();
+      });
+      await Promise.all([cancelLeave(), page.evaluate(() => location.assign('/files'))]);
+      await expect(page).toHaveURL(new RegExp(`/${kind}/${fixture.document.id}$`));
+      await expect(page.locator('.save-status')).toContainText(/fail/i);
+      await Promise.all([cancelLeave(), page.evaluate(() => location.reload())]);
+      await page.unroute(pattern);
+      if (kind === 'calc') {
+        await page.getByRole('button', { name: 'Save', exact: true }).click();
+      } else {
+        await page.getByRole('menuitem', { name: 'File', exact: true }).click();
+        await page.getByRole('menuitem', { name: /Save\s+Ctrl\+S/ }).click();
+      }
+      await expect(page.locator('.save-status')).toHaveText(kind === 'calc' ? 'Saved' : 'All changes saved');
+      await page.reload();
+      if (kind === 'writer') {
+        await expect(page.getByRole('textbox', { name: 'Document body' })).toContainText('Keep my edits');
+      } else {
+        await expect(page.getByRole('button', { name: 'A1', exact: true })).toHaveText('Keep my edits');
+      }
+    });
+  }
+
   test('Writer confirms a committed 503 and keeps edits typed during verification', async ({ page, request }) => {
     const fixture = await openEditor(page, request, 'writer');
     const writes: { expected_version: number; content: unknown }[] = [];
@@ -336,6 +491,14 @@ test.describe('Ambiguous document saves @ui', () => {
       await expect(status).toHaveText('Unsaved changes');
       await page.clock.fastForward(1_100);
       await expect(status).toHaveText(unconfirmed);
+      await editor.click();
+      await Promise.all([
+        page.waitForEvent('dialog').then(async dialog => {
+          expect(dialog.type()).toBe('beforeunload');
+          await dialog.dismiss();
+        }),
+        page.evaluate(() => location.reload()),
+      ]);
       await editor.fill('Still editing locally');
       await page.clock.fastForward(2_000);
       await expect(status).toHaveText(unconfirmed);

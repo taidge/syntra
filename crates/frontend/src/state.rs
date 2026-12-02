@@ -104,6 +104,19 @@ pub struct FileResponse {
     pub updated_at: String,
     pub shared_with_count: u32,
     pub document_id: Option<Uuid>,
+    pub accessed_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EditorDocument {
+    pub file_id: Uuid,
+    pub name: String,
+    pub content: serde_json::Value,
+    pub version: i32,
+}
+
+pub(crate) async fn record_file_open(file_id: Uuid, token: &str) {
+    let _ = fetch_with_opts(&format!("{API_BASE}/recent/{file_id}"), "POST", None, token).await;
 }
 
 #[derive(Debug, Clone, Deserialize)]

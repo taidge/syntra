@@ -44,8 +44,20 @@ pub fn current_locale() -> String {
         .unwrap_or_else(|_| "en".into())
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) fn apply_document_language(locale: &str) {
+    if let Some(root) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.document_element())
+    {
+        let _ = root.set_attribute("lang", locale);
+    }
+}
+
 pub fn set_locale(loc: &str) {
     let normalized = if loc == "zh" { "zh" } else { "en" };
+    #[cfg(target_arch = "wasm32")]
+    apply_document_language(normalized);
     if let Ok(mut s) = CURRENT.lock() {
         *s = normalized.to_string();
     }

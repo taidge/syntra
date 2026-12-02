@@ -109,7 +109,35 @@ impl Default for Book {
     }
 }
 impl Book {
-    fn hydrate(&mut self, content: serde_json::Value) {
+    fn hydrate(&mut self, mut content: serde_json::Value) {
+        // Normalize historical keyed cells before both the editor and the
+        // serializer index them, retaining their typed payload and comments.
+        for sheet in content
+            .get_mut("sheets")
+            .and_then(|value| value.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            let Some(cells) = sheet["cells"].as_object() else {
+                continue;
+            };
+            let coordinates = cells
+                .keys()
+                .map(|key| syntra_doc_engine::CellRef::from_legacy_key(key))
+                .collect::<Option<Vec<_>>>();
+            if let Some(coordinates) = coordinates {
+                let cells = sheet["cells"].take();
+                if let serde_json::Value::Object(entries) = cells {
+                    sheet["cells"] = serde_json::Value::Array(
+                        coordinates
+                            .into_iter()
+                            .zip(entries)
+                            .map(|(point, (_, cell))| serde_json::json!([point, cell]))
+                            .collect(),
+                    );
+                }
+            }
+        }
         let (mut sheets, cells, styles, merged_cells) = hydrate_workbook(&content);
         if sheets.is_empty() {
             sheets.push("Sheet1".into());
@@ -470,6 +498,7 @@ struct Editor {
     additive: Cage<bool>,
     filter: Cage<Option<(u32, String)>>,
     formula: Cage<String>,
+    formula_draft: Cage<Option<(usize, u32, u32)>>,
     editing: Cage<Option<(usize, u32, u32)>>,
     fill_preview: Cage<Option<MergedRange>>,
     resize_preview: Cage<Option<(bool, u32, f64)>>,
@@ -487,6 +516,9 @@ impl Editor {
     fn read_active(self) {
         let si = self.sheet.get();
         let (r, c) = self.active.get();
+        if self.formula_draft.get() == Some((si, r, c)) {
+            return;
+        }
         let raw = self.book.with(|b| {
             b.snapshot
                 .cells
@@ -684,10 +716,25 @@ impl Editor {
         });
         self.formula.revise(|v| *v = raw);
     }
-    fn commit(self, value: String) {
-        let si = self.sheet.get();
+    fn edit_formula(self, value: String) {
         let (r, c) = self.active.get();
-        self.commit_at((si, r, c), value);
+        let target = (self.sheet.get(), r, c);
+        let dirty = self.book.with(|book| {
+            book.snapshot
+                .cells
+                .get(&target)
+                .map(String::as_str)
+                .unwrap_or("")
+                != value
+        });
+        self.formula_draft
+            .revise(|draft| *draft = dirty.then_some(target));
+        self.formula.revise(|formula| *formula = value);
+    }
+    fn commit(self, value: String) {
+        let (r, c) = self.active.get();
+        let target = self.formula_draft.get().unwrap_or((self.sheet.get(), r, c));
+        self.commit_at(target, value);
     }
     fn commit_at(self, (si, r, c): (usize, u32, u32), value: String) -> bool {
         let error = self
@@ -714,6 +761,9 @@ impl Editor {
                 b.snapshot.cells.insert((si, r, c), value);
             }
         });
+        if self.formula_draft.get() == Some((si, r, c)) {
+            self.formula_draft.revise(|draft| *draft = None);
+        }
         true
     }
     #[cfg(target_arch = "wasm32")]
@@ -729,7 +779,7 @@ impl Editor {
         self.editing.revise(|v| *v = Some((self.sheet.get(), r, c)));
     }
     fn finish_edit(self, cancel: bool) -> bool {
-        let Some(target) = self.editing.get() else {
+        let Some(target) = self.editing.get().or(self.formula_draft.get()) else {
             return true;
         };
         if !cancel && !self.commit_at(target, self.formula.get()) {
@@ -738,6 +788,7 @@ impl Editor {
         // Clear the session before unmounting its input: a subsequent blur must
         // never commit a cancelled draft or write it into the next active cell.
         self.editing.revise(|v| *v = None);
+        self.formula_draft.revise(|draft| *draft = None);
         true
     }
     fn format(self, update: impl Fn(&mut CellStyle)) {
@@ -797,14 +848,33 @@ impl Editor {
             self.active.get().0
         };
         self.book.revise(|b| {
+            let after_edit = |r: u32, c: u32| {
+                syntra_doc_engine::CellRef::new(r, c).after_axis_edit(at, column, delete)
+            };
+            if !delete
+                && (b
+                    .snapshot
+                    .cells
+                    .keys()
+                    .chain(b.snapshot.styles.keys())
+                    .any(|&(s, r, c)| s == si && after_edit(r, c).is_none())
+                    || b.snapshot
+                        .merged_cells
+                        .get(&si)
+                        .into_iter()
+                        .flatten()
+                        .any(|range| after_edit(range.end.0, range.end.1).is_none()))
+            {
+                self.status
+                    .revise(|v| *v = crate::i18n::t("editor.calc.insert_exceeds_bounds"));
+                return;
+            }
             b.checkpoint();
             b.structure_changed();
             fn shift<T>(
                 map: &mut HashMap<CellKey, T>,
                 si: usize,
-                at: u32,
-                column: bool,
-                delete: bool,
+                after_edit: impl Fn(u32, u32) -> Option<syntra_doc_engine::CellRef>,
             ) {
                 *map = std::mem::take(map)
                     .into_iter()
@@ -812,22 +882,28 @@ impl Editor {
                         if s != si {
                             return Some(((s, r, c), value));
                         }
-                        let n = if column { c } else { r };
-                        if delete && n == at {
-                            return None;
-                        }
-                        let shifted = if n >= at {
-                            if delete { n.saturating_sub(1) } else { n + 1 }
-                        } else {
-                            n
-                        };
-                        let (r, c) = if column { (r, shifted) } else { (shifted, c) };
-                        (r < NUM_ROWS && c < NUM_COLS).then_some(((s, r, c), value))
+                        let point = after_edit(r, c)?;
+                        Some(((s, point.row, point.col), value))
                     })
                     .collect();
             }
-            shift(&mut b.snapshot.cells, si, at, column, delete);
-            shift(&mut b.snapshot.styles, si, at, column, delete);
+            shift(&mut b.snapshot.cells, si, after_edit);
+            shift(&mut b.snapshot.styles, si, after_edit);
+            // The serializer overlays text/style edits on these original typed
+            // records. Move them too, or "001" and dates change type on save.
+            if let Some(cells) = b.content["sheets"][si]["cells"].as_array_mut() {
+                cells.retain_mut(|pair| {
+                    let (Some(row), Some(col)) = (pair[0]["row"].as_u64(), pair[0]["col"].as_u64())
+                    else {
+                        return true;
+                    };
+                    let Some(point) = after_edit(row as u32, col as u32) else {
+                        return false;
+                    };
+                    pair[0] = serde_json::json!(point);
+                    true
+                });
+            }
             match (column, delete) {
                 (false, false) => insert_row_in_merged(&mut b.snapshot.merged_cells, si, at),
                 (false, true) => delete_row_from_merged(&mut b.snapshot.merged_cells, si, at),
@@ -850,14 +926,20 @@ impl Editor {
                 }
             };
             for key in ["images", "charts"] {
-                if let Some(drawings) = b.content["sheets"][si][key].as_array_mut() {
+                if let Some(drawings) = b.content["sheets"][si]
+                    .get_mut(key)
+                    .and_then(|value| value.as_array_mut())
+                {
                     for drawing in drawings {
                         shift_reference(&mut drawing["anchor_start"]);
                         if key == "charts" {
                             shift_reference(&mut drawing["anchor_end"]);
                             shift_reference(&mut drawing["data_start"]);
                             shift_reference(&mut drawing["data_end"]);
-                            if let Some(sources) = drawing["series_sources"].as_array_mut() {
+                            if let Some(sources) = drawing
+                                .get_mut("series_sources")
+                                .and_then(|value| value.as_array_mut())
+                            {
                                 for source in sources {
                                     for key in
                                         ["value_start", "value_end", "label_start", "label_end"]
@@ -1202,6 +1284,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         additive: scope.cage(false),
         filter: scope.cage(None),
         formula: scope.cage(String::new()),
+        formula_draft: scope.cage(None),
         editing: scope.cage(None),
         fill_preview: scope.cage(None),
         resize_preview: scope.cage(None),
@@ -1236,7 +1319,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
     let request_id = id.clone();
     let load_token = token.clone();
     let _ = scope.spawn(async move {
-        match api_get::<DocumentResponse>(&format!("/documents/{request_id}"), &load_token).await {
+        match api_get::<EditorDocument>(&format!("/documents/{request_id}"), &load_token).await {
             Ok(doc) => {
                 title.revise(|v| *v = doc.name);
                 if doc.version >= version.get() {
@@ -1263,6 +1346,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 }
                 loaded.revise(|v| *v = true);
                 ed.layout.revise(|v| *v += 1);
+                record_file_open(doc.file_id, &load_token).await;
             }
             Err(error) => ed
                 .status
@@ -1356,6 +1440,24 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
     }
     let timer = Rc::new(RefCell::new(None::<Timeout>));
     let saving = scope.cage(false);
+    #[cfg(target_arch = "wasm32")]
+    crate::pages::document_editor::guard_unsaved_navigation(&scope, move || {
+        let (row, column) = ed.active.get();
+        let cell = ed.editing.get().unwrap_or((ed.sheet.get(), row, column));
+        saving.get()
+            || ed.formula_draft.get().is_some()
+            || ed.book.with(|book| {
+                book.dirty
+                    || (ed.editing.get().is_some()
+                        && book
+                            .snapshot
+                            .cells
+                            .get(&cell)
+                            .map(String::as_str)
+                            .unwrap_or("")
+                            != ed.formula.get())
+            })
+    });
     let failed = scope.cage(false);
     #[cfg(target_arch = "wasm32")]
     let waiting_for_calculation = scope.cage(false);
@@ -1582,6 +1684,14 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
     let metadata_name = scope.cage("Selection".to_owned());
     let threshold = scope.cage("0".to_owned());
     let filter_query = scope.cage(String::new());
+    let save_edits: Rc<dyn Fn()> = {
+        let save = save.clone();
+        Rc::new(move || {
+            if ed.finish_edit(false) {
+                save();
+            }
+        })
+    };
     let chrome: Vec<Box<dyn Widget>> = vec![
         Box::new(
             link()
@@ -1591,7 +1701,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         Box::new(text().class("calc-document-name").content(title)),
         Box::new(text().class("save-status").content(ed.status)),
         action("Save", {
-            let save = save.clone();
+            let save = save_edits.clone();
             move || save()
         }),
         Box::new(when(
@@ -1607,7 +1717,9 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             .on_press(move || {
                                 let remote = ed.book.with(|book| book.conflict.clone());
                                 if let Some(remote) = remote {
+                                    ed.finish_edit(true);
                                     ed.book.revise(|book| book.hydrate(remote));
+                                    ed.read_active();
                                     version.revise(|value| *value = remote_version.get());
                                     failed.revise(|value| *value = false);
                                     ed.status.revise(|value| *value = "Saved".into());
@@ -1868,7 +1980,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             })
         })
         .collect();
-    let file_save = save.clone();
+    let file_save = save_edits;
     let menu_bar = row().class("menubar calc-menubar").fill((
         sapid::dropdown_menu("calc-file")
             .theme(crate::components::ui::theme())
@@ -2152,11 +2264,10 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 .on_press({
                     let weak = scope.downgrade();
                     move || {
-                        ed.formula.revise(|v| {
-                            if !v.starts_with('=') {
-                                v.insert(0, '=');
-                            }
-                        });
+                        let formula = ed.formula.get();
+                        if !formula.starts_with('=') {
+                            ed.edit_formula(format!("={formula}"));
+                        }
                         if let (Some(scope), Some(node)) = (weak.upgrade(), formula_node.get()) {
                             let _ = scope.action(glory::render::Action::Focus(node));
                         }
@@ -2173,7 +2284,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 })))
                 .on(EventKind::ValueChanged, move |event| {
                     if let glory::render::Event::ValueChanged { value, .. } = event {
-                        ed.formula.revise(|v| *v = value);
+                        ed.edit_formula(value);
                     }
                 })
                 .on(EventKind::Commit, move |event| {
@@ -2190,6 +2301,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                 ed.activate(((r + 1).min(NUM_ROWS - 1), c));
                             }
                             glory::render::KeyboardCommand::Dismiss => {
+                                ed.finish_edit(true);
                                 ed.activate(ed.active.get());
                                 formula_reconcile.revise(|revision| {
                                     *revision = revision.wrapping_add(1);
@@ -2571,6 +2683,7 @@ fn grid_context(scope: &Scope, ed: Editor) -> impl Widget {
             sapid::menu_item("clear")
                 .label("Clear cells")
                 .on_activate(move || {
+                    ed.finish_edit(true);
                     let cells = ed.selected();
                     let si = ed.sheet.get();
                     ed.book.revise(|b| {
@@ -3096,8 +3209,8 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                 });
             if let Some(range) = merged {
                 cell = cell
-                    .row_span(range.row_span() as u16)
-                    .column_span(range.col_span() as u16);
+                    .row_span(range.row_span().min(NUM_ROWS - r) as u16)
+                    .column_span(range.col_span().min(NUM_COLS - c) as u16);
             }
             row = row.cell(cell);
         }
@@ -3468,6 +3581,7 @@ mod tests {
                 additive: scope.cage(false),
                 filter: scope.cage(None),
                 formula: scope.cage(String::new()),
+                formula_draft: scope.cage(None),
                 editing: scope.cage(None),
                 fill_preview: scope.cage(None),
                 resize_preview: scope.cage(None),
@@ -3480,6 +3594,33 @@ mod tests {
         assert!(app.stats().nodes > 1300);
         app.clear().expect("grid disposes its Owners");
         assert_eq!(app.stats().nodes, 0);
+    }
+
+    #[test]
+    fn formula_drafts_stay_with_their_cell_on_selection_and_can_be_cancelled() {
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let ed = fill_test_editor(scope, Book::default());
+            ed.edit_formula("Draft A1".into());
+            ed.read_active();
+            assert_eq!(ed.formula.get(), "Draft A1");
+            ed.activate((0, 1));
+            assert_eq!(
+                ed.book.with(|book| book.snapshot.cells[&(0, 0, 0)].clone()),
+                "Draft A1"
+            );
+            assert!(ed.formula_draft.get().is_none());
+            ed.edit_formula("Cancel B1".into());
+            ed.finish_edit(true);
+            ed.activate((0, 0));
+            assert!(
+                !ed.book
+                    .with(|book| book.snapshot.cells.contains_key(&(0, 0, 1)))
+            );
+            view().build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
     }
 
     fn fill_test_editor(scope: &Scope, book: Book) -> Editor {
@@ -3495,12 +3636,104 @@ mod tests {
             additive: scope.cage(false),
             filter: scope.cage(None),
             formula: scope.cage(String::new()),
+            formula_draft: scope.cage(None),
             editing: scope.cage(None),
             fill_preview: scope.cage(None),
             resize_preview: scope.cage(None),
             status: scope.cage(String::new()),
             layout: scope.cage(0),
         }
+    }
+
+    #[test]
+    fn structure_edits_preserve_typed_offscreen_cells_and_other_sheets() {
+        use syntra_doc_engine::{CellRef, CellValue, Workbook};
+        let app = App::memory();
+        app.mount(widget(move |scope| {
+            for column in [false, true] {
+                for delete in [false, true] {
+                    let mut original = Workbook::new("Sparse".into());
+                    let sheet = &mut original.sheets[0];
+                    for (row, col) in [(0, 0), (49, 25), (59, 26)] {
+                        sheet.set_cell(row, col, CellValue::Text("001".into()));
+                        let cell = sheet.cells.get_mut(&CellRef::new(row, col)).unwrap();
+                        cell.format.bold = true;
+                        cell.comment = Some("Original comment".into());
+                    }
+                    sheet
+                        .merged_cells
+                        .push(syntra_doc_engine::calc::MergedRange {
+                            start: CellRef::new(59, 26),
+                            end: CellRef::new(60, 27),
+                        });
+                    original
+                        .add_sheet("Untouched".into())
+                        .set_cell(59, 26, CellValue::Number(42.));
+                    let mut book = Book::default();
+                    book.hydrate(serde_json::to_value(original).unwrap());
+                    let ed = fill_test_editor(scope, book);
+                    ed.row_column(column, delete);
+                    let saved = ed.book.with(|b| b.serialize());
+                    let mut reopened = Book::default();
+                    reopened.hydrate(saved);
+                    let workbook: Workbook = serde_json::from_value(reopened.serialize()).unwrap();
+                    let sheet = &workbook.sheets[0];
+                    assert_eq!(sheet.cells.len(), if delete { 2 } else { 3 });
+                    for (row, col) in [(49, 25), (59, 26)] {
+                        let delta = if delete { -1 } else { 1 };
+                        let (r, c) = if column {
+                            (row, col + delta)
+                        } else {
+                            (row + delta, col)
+                        };
+                        let cell = sheet.get_cell(r as u32, c as u32).unwrap();
+                        assert!(matches!(&cell.value, CellValue::Text(s) if s == "001"));
+                        assert!(cell.format.bold);
+                        assert_eq!(cell.comment.as_deref(), Some("Original comment"));
+                    }
+                    let expected = if column {
+                        (59, if delete { 25 } else { 27 })
+                    } else {
+                        (if delete { 58 } else { 60 }, 26)
+                    };
+                    assert_eq!(
+                        sheet.merged_cells[0].start,
+                        CellRef::new(expected.0, expected.1)
+                    );
+                    assert!(matches!(
+                        workbook.sheets[1].get_cell(59, 26).unwrap().value,
+                        CellValue::Number(42.)
+                    ));
+                }
+            }
+            view().build(scope)
+        }))
+        .expect("structure edit in a mounted Calc editor");
+        app.clear().unwrap();
+    }
+
+    #[test]
+    fn insertion_at_a_full_worksheet_edge_preserves_legacy_cells() {
+        let app = App::memory();
+        app.mount(widget(move |scope| {
+            let mut book = Book::default();
+            book.hydrate(serde_json::json!({"sheets":[{"name":"Legacy","cells":{
+                "1048575:26":{"value":{"type":"Text","value":"001"},"comment":"edge"},
+                "AA60":{"value":{"type":"Boolean","value":true}}
+            }}]}));
+            let ed = fill_test_editor(scope, book);
+            ed.row_column(false, false);
+            ed.book.with(|book| {
+                assert!(!book.dirty);
+                assert!(book.undo.is_empty());
+                let saved = workbook_cells(&book.serialize());
+                assert_eq!(saved[&(0, 1_048_575, 26)]["comment"], "edge");
+                assert_eq!(saved[&(0, 59, 26)]["value"]["type"], "Boolean");
+            });
+            view().build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
     }
 
     #[test]

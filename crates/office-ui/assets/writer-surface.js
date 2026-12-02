@@ -521,6 +521,27 @@ function layoutPages(surface) {
   }
 }
 
+// Chromium inserts presentation spacing between adjacent P elements in
+// innerText. A whole-surface replacement uses one model paragraph per DOM
+// block, including genuinely empty paragraphs.
+function replacementText(root) {
+  if (root.childNodes.length === 1 && root.firstChild.nodeName === 'BR') return '';
+  const lines = [];
+  let inline = null;
+  for (const node of root.childNodes) {
+    if (isElement(node) && /^(P|DIV|H[1-6])$/.test(node.tagName)) {
+      if (inline !== null) { lines.push(inline); inline = null; }
+      lines.push(readRuns(node, []).map(run => run.text).join(''));
+    } else {
+      const text = node.nodeName === 'BR' ? '\n' : isElement(node)
+        ? readRuns(node, []).map(run => run.text).join('') : node.textContent ?? '';
+      inline = (inline ?? '') + text;
+    }
+  }
+  if (inline !== null) lines.push(inline);
+  return lines.join('\n');
+}
+
 export function createWriterSurface(selector, changed) {
   const surface = {selector, changed, root:null, model:null, signature:'', enabled:false, destroyed:false,
     frame:0, selection:null, composing:false, wholeReplacement:false, pendingPlainDOM:null};
@@ -549,7 +570,7 @@ export function createWriterSurface(selector, changed) {
       // Force the next controlled update to repair any opaque blocks removed
       // by a whole-text replacement, even when the replacement text is equal.
       surface.signature = '';
-      surface.changed(JSON.stringify({__writer_plain_text:surface.root.innerText || ''}));
+      surface.changed(JSON.stringify({__writer_plain_text:replacementText(surface.root)}));
       return;
     }
     const next = clone(surface.model);

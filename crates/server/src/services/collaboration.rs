@@ -18,25 +18,43 @@ pub struct Snapshot {
 }
 
 pub async fn snapshot(db: &crate::state::DbPool, id: Uuid) -> Result<Snapshot, AppError> {
+    snapshot_after(db, id, None)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Document not found".into()))
+}
+
+/// Filter by revision in SQLite so idle clients never transfer or parse the body.
+pub async fn snapshot_after(
+    db: &crate::state::DbPool,
+    id: Uuid,
+    observed: Option<u64>,
+) -> Result<Option<Snapshot>, AppError> {
     use syntra_core::schema::documents::dsl as d;
     let mut db = db.clone();
-    let (content, version, kind) = d::documents
+    let mut query = d::documents
         .find(id.to_string())
         .select((d::content, d::version, d::doc_type))
+        .into_boxed();
+    if let Some(version) = observed {
+        query = query.filter(d::version.gt(i32::try_from(version).unwrap_or(i32::MAX)));
+    }
+    let Some((content, version, kind)) = query
         .first::<(Option<String>, i32, String)>(&mut db)
         .await
         .optional()?
-        .ok_or_else(|| AppError::NotFound("Document not found".into()))?;
+    else {
+        return Ok(None);
+    };
     let content = content
         .map(|s| serde_json::from_str(&s))
         .transpose()
         .map_err(|e| AppError::Internal(format!("Invalid stored document: {e}")))?
         .unwrap_or(Value::Null);
-    Ok(Snapshot {
+    Ok(Some(Snapshot {
         content,
         version,
         kind,
-    })
+    }))
 }
 
 pub async fn commit_operation(
@@ -1005,5 +1023,19 @@ mod tests {
             .await
             .unwrap();
         assert!(snapshot(&db, id).await.is_err());
+        // An unchanged revision must skip deserialization, even for a bad legacy body.
+        for _ in 0..50 {
+            assert!(snapshot_after(&db, id, Some(1)).await.unwrap().is_none());
+        }
+        diesel::sql_query("UPDATE documents SET content = ?, version = 2 WHERE id = ?")
+            .bind::<diesel::sql_types::Text, _>(r#"{"text":"saved by another process"}"#)
+            .bind::<diesel::sql_types::Text, _>(id.to_string())
+            .execute(&mut provider)
+            .await
+            .unwrap();
+        let changed = snapshot_after(&db, id, Some(1)).await.unwrap().unwrap();
+        assert_eq!(changed.version, 2);
+        assert_eq!(changed.content["text"], "saved by another process");
+        assert!(snapshot_after(&db, id, Some(2)).await.unwrap().is_none());
     }
 }

@@ -48,83 +48,6 @@ fn update_professional_field(
     content
 }
 
-#[cfg(test)]
-mod collaboration_tests {
-    use super::*;
-    use crate::collab_client::CollabMessage;
-
-    #[test]
-    fn text_save_preserves_rich_blocks_and_unaffected_run_formatting() {
-        let mut doc = syntra_doc_engine::WriterDocument::new("Report".into());
-        doc.add_paragraph("Hello 世界");
-        doc.body
-            .push(syntra_doc_engine::writer::Block::HorizontalRule);
-        doc.body.push(syntra_doc_engine::writer::Block::PageBreak);
-        doc.add_heading("Appendix", 2);
-        let mut base = serde_json::to_value(doc).unwrap();
-        base["body"][0]["runs"][0]["bold"] = serde_json::json!(true);
-        base["professional"]["header"] = serde_json::json!("Private");
-        assert_eq!(
-            writer_content_with_text(&base, &writer_content_to_plain(&base)),
-            base
-        );
-        let edited = writer_content_with_text(&base, "Hello 新世界\n\u{000c}\nAppendix");
-        assert_eq!(edited["body"][0]["runs"][0]["bold"], true);
-        assert_eq!(edited["body"][1], base["body"][1]);
-        assert_eq!(edited["body"][3], base["body"][3]);
-        assert_eq!(edited["professional"], base["professional"]);
-        serde_json::from_value::<syntra_doc_engine::WriterDocument>(edited).unwrap();
-    }
-
-    #[test]
-    fn newly_typed_text_is_valid_engine_content() {
-        let base =
-            serde_json::to_value(syntra_doc_engine::WriterDocument::new("New".into())).unwrap();
-        let saved = writer_content_with_text(&base, "One\nTwo");
-        let doc: syntra_doc_engine::WriterDocument = serde_json::from_value(saved).unwrap();
-        assert_eq!(doc.body.len(), 2);
-        let mut first = plain_writer_run("Hello ");
-        first["bold"] = serde_json::json!(true);
-        let mut second = plain_writer_run("世界");
-        second["italic"] = serde_json::json!(true);
-        let runs = replace_writer_runs(&[first, second], "Hello 新世界");
-        assert_eq!(extract_run_text(&runs), "Hello 新世界");
-        assert_eq!(runs.last().unwrap()["italic"], true);
-    }
-
-    #[test]
-    fn server_operation_message_restores_writer_text() {
-        let message: CollabMessage = serde_json::from_value(serde_json::json!({
-            "type": "Operation",
-            "id": {
-                "counter": 7,
-                "client_id": "4fd6e510-cf0c-4693-a623-f7a11bb62eef"
-            },
-            "timestamp": "2026-07-29T10:00:00Z",
-            "user_id": "70b7564f-a186-4cec-bdb2-adcb94cb95cb",
-            "base_version": 3,
-            "op_type": {
-                "type": "Replace",
-                "path": ["body_text"],
-                "old_value": "before",
-                "new_value": "after"
-            }
-        }))
-        .unwrap();
-
-        let CollabMessage::Operation(payload) = message else {
-            panic!("expected operation message");
-        };
-        assert_eq!(
-            writer_replace_from_operation(&payload),
-            Some((
-                "70b7564f-a186-4cec-bdb2-adcb94cb95cb".to_string(),
-                "after".to_string()
-            ))
-        );
-    }
-}
-
 #[allow(non_snake_case)]
 pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
     widget(move |scope| {
@@ -142,31 +65,23 @@ pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         let content = session.content;
         let controller = scope.cage(None::<WriterController>);
         let change = session.clone();
+        let edit_text: Rc<dyn Fn(Value)> = Rc::new(move |mut next| {
+            let base = change.content.get();
+            let author = tracking.get().then(|| {
+                auth.get()
+                    .user
+                    .map(|user| user.username)
+                    .unwrap_or_default()
+            });
+            syntra_doc_engine::writer::track_text_changes(&base, &mut next, author.as_deref());
+            change.edit(next);
+        });
         let editor = writer_surface(
             scope,
             content,
             session.loaded,
             controller,
-            Rc::new(move |mut next| {
-                let base = change.content.get();
-                let text = writer_content_to_plain(&next);
-                if tracking.get() && writer_content_to_plain(&base) != text {
-                    let user = auth
-                        .get()
-                        .user
-                        .map(|user| user.username)
-                        .unwrap_or_default();
-                    let mut revisions = base
-                        .pointer("/professional/revisions")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    revisions.push(json!({"id":uuid::Uuid::new_v4(),"author":user,"timestamp":chrono::Utc::now(),
-                        "block_index":0,"kind":"Insert","text":text}));
-                    next = update_professional_field(&next, "revisions", json!(revisions));
-                }
-                change.edit(next);
-            }),
+            edit_text.clone(),
         );
         let replace = session.clone();
         let add_link = session.clone();
@@ -219,44 +134,45 @@ pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 writer_formatting(controller, session.loaded, tracking, settings),
                 when(find_open, move || {
                     let replace = replace.clone();
+                    let edit_text = edit_text.clone();
                     let add_link = add_link.clone();
                     row().class("editor-toolbar writer-find-toolbar").fill((
                         sapid::text_field()
                             .theme(crate::components::ui::theme())
-                            .name("Find")
+                            .name(crate::i18n::t("editor.find"))
                             .value(search)
                             .on_value_change(move |value| {
                                 search.revise(|current| *current = value)
                             }),
                         sapid::text_field()
                             .theme(crate::components::ui::theme())
-                            .name("Replace with")
+                            .name(crate::i18n::t("find.replace_with"))
                             .value(replacement)
                             .on_value_change(move |value| {
                                 replacement.revise(|current| *current = value)
                             }),
                         sapid::button()
                             .theme(crate::components::ui::theme())
-                            .label("Replace all")
+                            .label(crate::i18n::t("find.replace_all"))
                             .on_press(move || {
                                 let query = search.get();
                                 if !query.is_empty() {
                                     let base = replace.content.get();
                                     let text = writer_content_to_plain(&base)
                                         .replace(&query, &replacement.get());
-                                    replace.edit(writer_content_with_text(&base, &text));
+                                    edit_text(writer_content_with_text(&base, &text));
                                 }
                             }),
                         sapid::text_field()
                             .theme(crate::components::ui::theme())
-                            .name("Link URL")
+                            .name(crate::i18n::t("find.link_url"))
                             .value(link_url)
                             .on_value_change(move |value| {
                                 link_url.revise(|current| *current = value)
                             }),
                         sapid::button()
                             .theme(crate::components::ui::theme())
-                            .label("Link selection")
+                            .label(crate::i18n::t("find.link_selection"))
                             .on_press(move || {
                                 if let Some(controller) = controller.get()
                                     && let Err(error) = controller
@@ -430,7 +346,7 @@ fn writer_formatting(
                 sapid::button()
                     .theme(crate::components::ui::theme())
                     .class("toolbar-btn")
-                    .name("Track changes")
+                    .name(crate::i18n::t("editor.track_changes"))
                     .label("TC")
                     .on_press(move || tracking.revise(|value| *value = !*value)),
                 sapid::button()
@@ -628,4 +544,81 @@ fn writer_insert_controls(session: EditorSession) -> impl Widget {
         }),
         sapid::button().theme(crate::components::ui::theme()).label("Insert page break").on_press(move||append_writer_block(&page,json!({"type":"PageBreak"}))),
     ))
+}
+
+#[cfg(test)]
+mod collaboration_tests {
+    use super::*;
+    use crate::collab_client::CollabMessage;
+
+    #[test]
+    fn text_save_preserves_rich_blocks_and_unaffected_run_formatting() {
+        let mut doc = syntra_doc_engine::WriterDocument::new("Report".into());
+        doc.add_paragraph("Hello 世界");
+        doc.body
+            .push(syntra_doc_engine::writer::Block::HorizontalRule);
+        doc.body.push(syntra_doc_engine::writer::Block::PageBreak);
+        doc.add_heading("Appendix", 2);
+        let mut base = serde_json::to_value(doc).unwrap();
+        base["body"][0]["runs"][0]["bold"] = serde_json::json!(true);
+        base["professional"]["header"] = serde_json::json!("Private");
+        assert_eq!(
+            writer_content_with_text(&base, &writer_content_to_plain(&base)),
+            base
+        );
+        let edited = writer_content_with_text(&base, "Hello 新世界\n\u{000c}\nAppendix");
+        assert_eq!(edited["body"][0]["runs"][0]["bold"], true);
+        assert_eq!(edited["body"][1], base["body"][1]);
+        assert_eq!(edited["body"][3], base["body"][3]);
+        assert_eq!(edited["professional"], base["professional"]);
+        serde_json::from_value::<syntra_doc_engine::WriterDocument>(edited).unwrap();
+    }
+
+    #[test]
+    fn newly_typed_text_is_valid_engine_content() {
+        let base =
+            serde_json::to_value(syntra_doc_engine::WriterDocument::new("New".into())).unwrap();
+        let saved = writer_content_with_text(&base, "One\nTwo");
+        let doc: syntra_doc_engine::WriterDocument = serde_json::from_value(saved).unwrap();
+        assert_eq!(doc.body.len(), 2);
+        let mut first = plain_writer_run("Hello ");
+        first["bold"] = serde_json::json!(true);
+        let mut second = plain_writer_run("世界");
+        second["italic"] = serde_json::json!(true);
+        let runs = replace_writer_runs(&[first, second], "Hello 新世界");
+        assert_eq!(extract_run_text(&runs), "Hello 新世界");
+        assert_eq!(runs.last().unwrap()["italic"], true);
+    }
+
+    #[test]
+    fn server_operation_message_restores_writer_text() {
+        let message: CollabMessage = serde_json::from_value(serde_json::json!({
+            "type": "Operation",
+            "id": {
+                "counter": 7,
+                "client_id": "4fd6e510-cf0c-4693-a623-f7a11bb62eef"
+            },
+            "timestamp": "2026-07-29T10:00:00Z",
+            "user_id": "70b7564f-a186-4cec-bdb2-adcb94cb95cb",
+            "base_version": 3,
+            "op_type": {
+                "type": "Replace",
+                "path": ["body_text"],
+                "old_value": "before",
+                "new_value": "after"
+            }
+        }))
+        .unwrap();
+
+        let CollabMessage::Operation(payload) = message else {
+            panic!("expected operation message");
+        };
+        assert_eq!(
+            writer_replace_from_operation(&payload),
+            Some((
+                "70b7564f-a186-4cec-bdb2-adcb94cb95cb".to_string(),
+                "after".to_string()
+            ))
+        );
+    }
 }
