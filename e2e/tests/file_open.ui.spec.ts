@@ -44,7 +44,7 @@ async function expectEditor(page: Page, kind: EditorKind, id: string, name: stri
 }
 
 test.describe('Open files from their cards @ui', () => {
-  test('opens a folder from the card padding and shows its documents', async ({ page, request }) => {
+  test('folder cards and breadcrumbs preserve Back and Forward navigation', async ({ page, request }) => {
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     const user = await registerUser(request, uniqueUsername(), uniqueEmail(), 'FileOpen@12345');
@@ -52,6 +52,9 @@ test.describe('Open files from their cards @ui', () => {
     const folder = await createFolder(request, user.token, folderName);
     expect(folder.response.status()).toBe(201);
     const folderId = folder.body.data.id as string;
+    const nested = await createFolder(request, user.token, 'Nested folder', folderId);
+    expect(nested.response.status()).toBe(201);
+    const nestedId = nested.body.data.id;
     const childName = 'Writer inside the folder';
     const child = await createDocument(request, user.token, childName, 'writer', folderId);
     expect(child.response.status()).toBe(201);
@@ -71,7 +74,12 @@ test.describe('Open files from their cards @ui', () => {
       }));
     }, user);
 
+    await page.goto('/dashboard');
     await page.goto('/files');
+    await page.getByRole('button', { name: 'List', exact: true }).click();
+    const filter = page.getByPlaceholder('Search files...');
+    await filter.fill(folderName);
+    await expect(page).toHaveURL(url => url.searchParams.get('q') === folderName);
     const folderCard = fileCard(page, folderName);
     await expect(folderCard).toBeVisible();
     await expect(fileCard(page, childName)).toHaveCount(0);
@@ -94,6 +102,27 @@ test.describe('Open files from their cards @ui', () => {
     const childLink = fileCard(page, childName).locator('.file-card-body');
     await expect(childLink).toBeVisible();
     await expect(childLink).toHaveAttribute('href', `/documents/${childId}`);
+    await fileCard(page, 'Nested folder').locator('.file-open').click();
+    await expect(page).toHaveURL(url => url.searchParams.get('parent_id') === nestedId);
+    const crumbs = page.locator('.breadcrumb');
+    await expect(crumbs).toContainText('Nested folder');
+    await page.goBack();
+    await expect(page).toHaveURL(url => url.searchParams.get('parent_id') === folderId);
+    await expect(childLink).toBeVisible();
+    await expect(crumbs).not.toContainText('Nested folder');
+    await page.goBack();
+    await expect(page).toHaveURL(url => url.pathname === '/files' && url.searchParams.get('q') === folderName);
+    await expect(filter).toHaveValue(folderName);
+    await expect(folderCard).toHaveClass(/file-row/);
+    await page.goForward();
+    await expect(childLink).toBeVisible();
+    await page.goForward();
+    await expect(crumbs).toContainText('Nested folder');
+    await crumbs.getByRole('button', { name: folderName, exact: true }).click();
+    await expect(childLink).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(url => url.searchParams.get('parent_id') === nestedId);
+    await expect(crumbs).toContainText('Nested folder');
     expect(errors).toEqual([]);
   });
 

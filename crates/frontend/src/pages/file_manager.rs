@@ -83,12 +83,101 @@ impl Directory {
         });
     }
     fn change_folder(self, parent: Option<Uuid>) {
+        #[cfg(target_arch = "wasm32")]
+        if self.parent.get() != parent
+            && let Some(window) = web_sys::window()
+            && let Ok(history) = window.history()
+        {
+            let path = super::search::url("/files", "", 1, parent);
+            let _ = history.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+        }
+        self.reset_folder(parent);
+    }
+
+    fn reset_folder(self, parent: Option<Uuid>) {
         set(self.parent, parent);
         set(self.query, String::new());
         set(self.page, 1);
         set(self.files, Vec::new());
         set(self.has_more, false);
         set(self.feedback, crate::i18n::t("common.loading"));
+    }
+}
+
+fn folder_from_location() -> Option<Uuid> {
+    super::search::location_param("parent_id").and_then(|id| id.parse().ok())
+}
+
+fn load_breadcrumbs(
+    scope: &Scope,
+    auth: Cage<AuthState>,
+    parent: Cage<Option<Uuid>>,
+    crumbs: Cage<Vec<Breadcrumb>>,
+) {
+    crumbs.revise(|items| items.truncate(1));
+    if let Some(current) = parent.get() {
+        let token = token(auth);
+        let _ = scope.spawn(async move {
+            let mut id = Some(current);
+            let mut chain = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            while let Some(folder) = id {
+                if !visited.insert(folder) {
+                    break;
+                }
+                let Ok(file) =
+                    state::api_get::<FileResponse>(&format!("/files/{folder}"), &token).await
+                else {
+                    break;
+                };
+                chain.push(Breadcrumb {
+                    id: Some(folder),
+                    name: file.name,
+                });
+                id = file.parent_id;
+            }
+            if parent.get() == Some(current) {
+                chain.reverse();
+                crumbs.revise(|items| {
+                    items.truncate(1);
+                    items.extend(chain)
+                });
+            }
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn restore_directory_on_history(
+    scope: &Scope,
+    directory: Directory,
+    crumbs: Cage<Vec<Breadcrumb>>,
+) {
+    use wasm_bindgen::{JsCast, closure::Closure};
+
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let weak = scope.downgrade();
+    let listener = Closure::<dyn FnMut()>::new(move || {
+        let Some(scope) = weak.upgrade() else { return };
+        directory.reset_folder(folder_from_location());
+        set(
+            directory.query,
+            super::search::location_param("q").unwrap_or_default(),
+        );
+        set(directory.page, super::search::location_page());
+        load_breadcrumbs(&scope, directory.auth, directory.parent, crumbs);
+        directory.refresh(&scope, false);
+    });
+    if window
+        .add_event_listener_with_callback("popstate", listener.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        let _ = scope.on_cleanup(move || {
+            let _ = window
+                .remove_event_listener_with_callback("popstate", listener.as_ref().unchecked_ref());
+        });
     }
 }
 
@@ -203,8 +292,7 @@ fn read_upload(
 }
 #[allow(non_snake_case)]
 pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
-    let parent =
-        scope.cage(super::search::location_param("parent_id").and_then(|v| v.parse::<Uuid>().ok()));
+    let parent = scope.cage(folder_from_location());
     let files = scope.cage(Vec::<FileResponse>::new());
     let feedback = scope.cage(crate::i18n::t("common.loading"));
     let import_notices = scope.cage(Vec::<ImportNotice>::new());
@@ -236,36 +324,9 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
         name: crate::i18n::t("file_mgr.my_files"),
     }]);
     directory.refresh(&scope, false);
-    if let Some(current) = parent.get() {
-        let token = token(auth);
-        let _ = scope.spawn(async move {
-            let mut id = Some(current);
-            let mut chain = Vec::new();
-            let mut visited = std::collections::HashSet::new();
-            while let Some(folder) = id {
-                if !visited.insert(folder) {
-                    break;
-                }
-                let Ok(file) =
-                    state::api_get::<FileResponse>(&format!("/files/{folder}"), &token).await
-                else {
-                    break;
-                };
-                chain.push(Breadcrumb {
-                    id: Some(folder),
-                    name: file.name,
-                });
-                id = file.parent_id;
-            }
-            if parent.get() == Some(current) {
-                chain.reverse();
-                crumbs.revise(|items| {
-                    items.truncate(1);
-                    items.extend(chain)
-                });
-            }
-        });
-    }
+    load_breadcrumbs(&scope, auth, parent, crumbs);
+    #[cfg(target_arch = "wasm32")]
+    restore_directory_on_history(&scope, directory, crumbs);
     let shown = files;
     let navigation_scope = scope.downgrade();
     let search_scope = scope.downgrade();
