@@ -17,7 +17,7 @@ use syntra_export::ExportFormat;
 
 use crate::handlers::access::{check_room_access, load_accessible_target_folder};
 use crate::middleware::auth::get_user_id;
-use crate::middleware::request_observability::{record_failure, with_request_database_observation};
+use crate::middleware::request_observability::with_request_database_observation;
 use crate::services::{StorageBackend, StorageService};
 
 // ---------------------------------------------------------------------------
@@ -105,6 +105,27 @@ async fn resolve_document_id(
 
 #[handler]
 pub async fn create_document(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let body: CreateDocumentRequest = match req.parse_json().await {
+        Ok(b) => b,
+        Err(e) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(ApiResponse::<()>::err(
+                AppError::Validation(e.to_string()).to_response(),
+            )));
+            return;
+        }
+    };
+
+    create_with_content(depot, res, body, None, req.uri().path().to_owned()).await;
+}
+
+pub(super) async fn create_with_content(
+    depot: &Depot,
+    res: &mut Response,
+    body: CreateDocumentRequest,
+    initial_content: Option<serde_json::Value>,
+    request_path: String,
+) {
     let state = crate::require_app_state!(depot, res);
     let uid = match get_user_id(depot) {
         Some(val) => val,
@@ -121,23 +142,13 @@ pub async fn create_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     };
 
-    let body: CreateDocumentRequest = match req.parse_json().await {
-        Ok(b) => b,
-        Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
     let file_id_val = Uuid::new_v4();
     let doc_id_val = Uuid::new_v4();
     let now = Utc::now();
     let parent_id_str = body.parent_id.map(|pid| pid.to_string());
     let requested_room_id = body.room_id.map(|rid| rid.to_string());
-    let content = default_content(&body.document_type, &body.name);
+    let content =
+        initial_content.unwrap_or_else(|| default_content(&body.document_type, &body.name));
     let content_str = serde_json::to_string(&content).unwrap_or_default();
     let storage_name = document_storage_name(&body.name);
     let mut conn = match state.db.get() {
@@ -187,6 +198,8 @@ pub async fn create_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         None
     };
 
+    drop(conn);
+
     let (path_val, size_val) =
         match persist_document_blob(&state.storage, &uid, &storage_name, &content_str).await {
             Ok(value) => value,
@@ -233,7 +246,7 @@ pub async fn create_document(req: &mut Request, depot: &mut Depot, res: &mut Res
                     conn,
                     &credential,
                     &salvo::http::Method::POST,
-                    "/api/v1/documents",
+                    &request_path,
                 )?;
                 if let Some(parent_id) = &new_file.parent_id {
                     use syntra_core::models::File;
@@ -487,118 +500,20 @@ pub async fn update_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         render_error(res, AppError::Auth("Not authenticated".into()));
         return;
     };
-    static CAPACITY: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
-    let capacity = match CAPACITY.clone().try_acquire_owned() {
-        Ok(permit) => std::sync::Arc::new(permit),
-        Err(_) => {
-            record_failure("document_save_capacity", "capacity_exhausted");
-            render_error(
-                res,
-                AppError::RateLimit("Document save capacity is busy; retry later".into()),
-            );
-            return;
-        }
-    };
-    const REQUEST_BYTES: usize = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES + 64 * 1024;
-    const REJECTION_BYTES: usize = REQUEST_BYTES + 1024 * 1024;
-    let retained = super::request_body::RetainedBody::install_with_timeouts(
-        req,
-        std::time::Duration::from_secs(state.config.storage.upload_idle_timeout_seconds),
-        std::time::Duration::from_secs(state.config.storage.upload_total_timeout_seconds),
-    );
-    if req
-        .headers()
-        .get("content-length")
-        .and_then(|length| length.to_str().ok())
-        .and_then(|length| length.parse::<u64>().ok())
-        .is_some_and(|length| length > REQUEST_BYTES as u64)
-    {
-        let drained = retained
-            .drain(REJECTION_BYTES, std::time::Duration::from_secs(2))
-            .await;
-        super::request_body::close_if_incomplete(req, res, drained);
-        render_error(
-            res,
-            AppError::QuotaExceeded(
-                "Document request exceeds the 20 MiB model plus envelope budget".into(),
-            ),
-        );
-        return;
-    }
-    if !req
-        .content_type()
-        .is_some_and(|content_type| content_type.subtype().as_str() == "json")
-    {
-        let drained = retained
-            .drain(REJECTION_BYTES, std::time::Duration::from_secs(2))
-            .await;
-        super::request_body::close_if_incomplete(req, res, drained);
-        render_error(
-            res,
-            AppError::Validation("Expected a JSON request body".into()),
-        );
-        return;
-    }
-    req.set_secure_max_size(REQUEST_BYTES);
-    let payload = match req.payload().await {
-        Ok(payload) => payload.clone(),
-        Err(error) => {
-            let drained = retained
-                .drain(REJECTION_BYTES, std::time::Duration::from_secs(2))
-                .await;
-            super::request_body::close_if_incomplete(req, res, drained);
-            let error = if retained.timed_out() {
-                AppError::Timeout(
-                    "Reading the document body exceeded its configured deadline".into(),
-                )
-            } else if super::request_body::exceeds_limit(&error) {
-                AppError::QuotaExceeded(
-                    "Document request exceeds the configured JSON budget".into(),
-                )
-            } else {
-                AppError::Validation(error.to_string())
-            };
-            render_error(res, error);
-            return;
-        }
-    };
-    drop(retained);
-    let parse_capacity = capacity.clone();
-    let parsed = tokio::task::spawn_blocking(move || {
-        let _capacity = parse_capacity;
-        let body: UpdateDocumentRequest = serde_json::from_slice(&payload).map_err(|error| {
-            AppError::Validation(format!(
-                "Invalid document JSON at line {}, column {} ({:?})",
-                error.line(),
-                error.column(),
-                error.classify()
-            ))
-        })?;
-        let content = serde_json::to_string(&body.content)
-            .map_err(|error| AppError::Validation(error.to_string()))?;
-        if content.len() > syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES {
-            return Err(AppError::QuotaExceeded(
-                "Document content exceeds 20 MiB".into(),
-            ));
-        }
-        Ok::<_, AppError>((body, content))
-    })
-    .await;
-    let (body, content) = match parsed {
-        Ok(Ok(parsed)) => parsed,
-        Ok(Err(error)) => {
-            render_error(res, error);
-            return;
-        }
-        Err(_) => {
-            render_error(
-                res,
-                AppError::Internal("Document parsing worker failed".into()),
-            );
-            return;
-        }
-    };
+    let ((body, content), capacity) =
+        match super::model_request::read(req, res, &state, |payload| {
+            let body: UpdateDocumentRequest = super::model_request::parse(payload)?;
+            let content = super::model_request::serialize(&body.content)?;
+            Ok((body, content))
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                render_error(res, error);
+                return;
+            }
+        };
     let Some(expected) = body.expected_version.filter(|version| *version > 0) else {
         render_error(
             res,

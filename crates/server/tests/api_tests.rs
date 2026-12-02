@@ -6013,22 +6013,33 @@ async fn test_list_templates() {
         .register("user1", "user1@test.com", "password123")
         .await;
 
-    // Create two templates.
-    for name in &["Template A", "Template B"] {
-        server
+    let (other, _) = server
+        .register("user2", "user2@test.com", "password123")
+        .await;
+    let content = serde_json::json!({"body": "document body".repeat(8_192)});
+    for (owner, name, global) in [
+        (&token, "Personal", false),
+        (&other, "Team", true),
+        (&other, "Private", false),
+    ] {
+        let response = server
             .client
             .post(server.url("/api/v1/templates"))
-            .headers(server.auth_header(&token))
+            .headers(server.auth_header(owner))
             .json(&serde_json::json!({
                 "name": name,
-                "document_type": "writer"
+                "description": format!("{name} description"),
+                "document_type": "writer",
+                "is_global": global,
+                "content": content,
             }))
             .send()
             .await
             .unwrap();
+        assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
     }
 
-    let resp = server
+    let full = server
         .client
         .get(server.url("/api/v1/templates"))
         .headers(server.auth_header(&token))
@@ -6036,11 +6047,119 @@ async fn test_list_templates() {
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["success"], true);
-    let templates = body["data"].as_array().unwrap();
-    assert_eq!(templates.len(), 2);
+    assert_eq!(full.status(), 200);
+    let full: serde_json::Value = full.json().await.unwrap();
+    let full = full["data"].as_array().unwrap();
+    assert_eq!(
+        full.iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Team", "Personal"]
+    );
+    assert!(full.iter().all(|row| row["content"] == content));
+
+    let summary = server
+        .client
+        .get(server.url("/api/v1/templates?view=summary"))
+        .headers(server.auth_header(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(summary.status(), 200);
+    let summary = summary.bytes().await.unwrap();
+    assert!(summary.len() < 1024);
+    let summary: serde_json::Value = serde_json::from_slice(&summary).unwrap();
+    let expected: Vec<_> = full.iter().map(|row| serde_json::json!({
+        "id": row["id"], "name": row["name"], "description": row["description"], "document_type": row["document_type"]
+    })).collect();
+    assert_eq!(summary["data"].as_array().unwrap(), &expected);
+}
+
+#[tokio::test]
+async fn template_writes_share_the_document_model_budget_and_keep_metadata_bounded() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("owner", "owner@test.com", "password123")
+        .await;
+    let collection = server.url("/api/v1/templates");
+    let template = |name: &str, text: &str| {
+        let mut writer = syntra_doc_engine::WriterDocument::new(name.into());
+        writer.add_paragraph(text);
+        serde_json::json!({"name": name, "document_type": "writer", "content": writer})
+    };
+    let create = template("Initial", &"one".repeat(32 * 1024));
+    let created = server
+        .client
+        .post(&collection)
+        .headers(server.auth_header(&token))
+        .json(&create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let created: serde_json::Value = created.json().await.unwrap();
+    assert_eq!(created["data"]["content"], create["content"]);
+    let url = format!("{collection}/{}", created["data"]["id"].as_str().unwrap());
+    let update = template("Updated", &"two".repeat(32 * 1024));
+    let saved = server
+        .client
+        .put(&url)
+        .headers(server.auth_header(&token))
+        .json(&update)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    let saved: serde_json::Value = saved.json().await.unwrap();
+    assert_eq!(saved["data"]["content"], update["content"]);
+    assert_eq!(saved["data"]["name"], "Updated");
+
+    let too_large = serde_json::json!({"name": "Do not persist", "document_type": "writer",
+        "content": "x".repeat(syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES)});
+    let metadata_only = serde_json::json!({"name": "n".repeat(40 * 1024),
+        "description": "d".repeat(32 * 1024), "document_type": "writer"});
+    for rejected in [&too_large, &metadata_only] {
+        let response = server
+            .client
+            .post(&collection)
+            .headers(server.auth_header(&token))
+            .json(rejected)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 413);
+        let response = server
+            .client
+            .put(&url)
+            .headers(server.auth_header(&token))
+            .json(rejected)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 413);
+    }
+    let unchanged: serde_json::Value = server
+        .client
+        .get(&url)
+        .headers(server.auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unchanged["data"], saved["data"]);
+    let listed: serde_json::Value = server
+        .client
+        .get(format!("{collection}?view=summary"))
+        .headers(server.auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

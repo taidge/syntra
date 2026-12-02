@@ -485,6 +485,134 @@ async fn quota(server: &TestServer, token: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn a_rejected_template_body_update_preserves_the_entire_template() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("templates", "templates@example.test", "Template!2026")
+        .await;
+    let created = server
+        .client
+        .post(server.url("/api/v1/templates"))
+        .bearer_auth(&token)
+        .json(
+            &json!({"name":"Original", "description":"Before", "document_type":"writer",
+                     "content":{"text":"Keep this text"}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let url = server.url(&format!("/api/v1/templates/{id}"));
+    let read = || server.client.get(&url).bearer_auth(&token).send();
+    let original = read().await.unwrap().json::<Value>().await.unwrap();
+    sql(
+        &server,
+        "CREATE TRIGGER reject_template_body BEFORE UPDATE OF content ON templates
+         BEGIN SELECT RAISE(ABORT, 'test write failure'); END"
+            .into(),
+    )
+    .await;
+
+    let changes = json!({"name":"New title", "description":"After", "content":{"text":"New text"}});
+    let update = || {
+        server
+            .client
+            .put(&url)
+            .bearer_auth(&token)
+            .json(&changes)
+            .send()
+    };
+    let failed = update().await.unwrap();
+    assert!(failed.status().is_server_error(), "{}", failed.status());
+    assert_eq!(
+        read().await.unwrap().json::<Value>().await.unwrap(),
+        original
+    );
+    sql(&server, "DROP TRIGGER reject_template_body".into()).await;
+    let saved = update()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    for field in ["name", "description", "content"] {
+        assert_eq!(saved["data"][field], changes[field]);
+    }
+}
+
+#[tokio::test]
+async fn creating_from_an_empty_template_enforces_quota_and_can_be_retried() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("template", "template@example.test", "Template!2026")
+        .await;
+    let template = server
+        .client
+        .post(server.url("/api/v1/templates"))
+        .bearer_auth(&token)
+        .json(&json!({"name": "Blank sheet", "document_type": "calc"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(template.status(), 201);
+    let template = template.json::<Value>().await.unwrap();
+    let id = template["data"]["id"].as_str().unwrap();
+    let url = server.url(&format!("/api/v1/templates/{id}/create-document"));
+    sql(
+        &server,
+        "UPDATE users SET storage_quota=1 WHERE username='template'".into(),
+    )
+    .await;
+    let rejected = server
+        .client
+        .post(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 413);
+    assert_eq!(quota(&server, &token).await, 0);
+    let listing = server
+        .client
+        .get(server.url("/api/v1/files"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(listing["data"], json!([]));
+
+    sql(
+        &server,
+        "UPDATE users SET storage_quota=1048576 WHERE username='template'".into(),
+    )
+    .await;
+    let created = server
+        .client
+        .post(&url)
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let copy = created.json::<Value>().await.unwrap()["data"].clone();
+    assert_eq!(copy["name"], "Blank sheet (copy)");
+    let workbook: syntra_doc_engine::Workbook =
+        serde_json::from_value(copy["content"].clone()).unwrap();
+    assert!(!workbook.sheets.is_empty());
+    assert!(quota(&server, &token).await > 0);
+}
+
+#[tokio::test]
 async fn concurrent_document_saves_cannot_lose_updates_or_split_download_content() {
     let mut objects = ControlledObjects::new().await;
     let server = TestServer::new_with_s3_endpoint(&objects.endpoint).await;

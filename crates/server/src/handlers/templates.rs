@@ -6,12 +6,11 @@ use salvo::prelude::*;
 use uuid::Uuid;
 
 use syntra_core::dto::{
-    ApiResponse, CreateTemplateRequest, DocumentResponse, TemplateResponse, UpdateTemplateRequest,
+    ApiResponse, CreateDocumentRequest, CreateTemplateRequest, TemplateResponse,
+    UpdateTemplateRequest,
 };
 use syntra_core::error::AppError;
-use syntra_core::models::{DocumentType, NewDocument, NewFile, NewTemplate, Template};
-use syntra_core::schema::documents::dsl as d;
-use syntra_core::schema::files::dsl as f;
+use syntra_core::models::{DocumentType, NewTemplate, Template};
 use syntra_core::schema::templates::dsl as tmpl;
 
 use crate::middleware::auth::get_user_id;
@@ -19,6 +18,53 @@ use crate::middleware::auth::get_user_id;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+struct TemplateSummary {
+    id: Uuid,
+    name: String,
+    description: Option<String>,
+    document_type: DocumentType,
+}
+
+// Borrow the model slice so the original wire size of everything outside the
+// model (including unknown fields and escapes) stays within the metadata budget.
+#[derive(serde::Deserialize)]
+struct TemplateEnvelope<'a, T> {
+    #[serde(borrow)]
+    content: Option<&'a serde_json::value::RawValue>,
+    #[serde(flatten)]
+    metadata: T,
+}
+
+fn read_template<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+) -> Result<(T, Option<serde_json::Value>, Option<String>), AppError> {
+    let envelope: TemplateEnvelope<'_, T> = super::model_request::parse(payload)?;
+    let content_bytes = envelope.content.map_or(0, |value| value.get().len());
+    if payload.len() - content_bytes > super::model_request::ENVELOPE_BYTES {
+        return Err(AppError::QuotaExceeded(
+            "Template metadata exceeds 64 KiB".into(),
+        ));
+    }
+    let content = envelope
+        .content
+        .map(|value| super::model_request::parse(value.get().as_bytes()))
+        .transpose()?;
+    let serialized = content
+        .as_ref()
+        .map(super::model_request::serialize)
+        .transpose()?;
+    Ok((envelope.metadata, content, serialized))
+}
+
+fn render_error(res: &mut Response, error: AppError) {
+    crate::middleware::request_observability::record_database_response("templates", &error);
+    res.status_code(
+        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    res.render(Json(ApiResponse::<()>::err(error.to_response())));
+}
 
 fn template_to_response(row: Template) -> TemplateResponse {
     let content: Option<serde_json::Value> = row
@@ -58,34 +104,22 @@ pub async fn create_template(req: &mut Request, depot: &mut Depot, res: &mut Res
         }
     };
 
-    let body: CreateTemplateRequest = match req.parse_json().await {
-        Ok(b) => b,
-        Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
-        }
+    let Some(credential) = crate::middleware::auth::get_credential(depot) else {
+        render_error(res, AppError::Auth("Not authenticated".into()));
+        return;
     };
-
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
+    let ((body, content, content_str), capacity) =
+        match super::model_request::read(req, res, &state, read_template::<CreateTemplateRequest>)
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                render_error(res, error);
+                return;
+            }
+        };
     let template_id = Uuid::new_v4();
     let now = Utc::now();
-    let content_str = body
-        .content
-        .as_ref()
-        .and_then(|v| serde_json::to_string(v).ok());
     let is_global = body.is_global.unwrap_or(false);
 
     let new_template = NewTemplate {
@@ -101,15 +135,28 @@ pub async fn create_template(req: &mut Request, depot: &mut Depot, res: &mut Res
         updated_at: now.to_rfc3339(),
     };
 
-    if let Err(e) = diesel::insert_into(tmpl::templates)
-        .values(&new_template)
-        .execute(&mut conn)
-        .await
-    {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Database(e.to_string()).to_response(),
-        )));
+    let commit_capacity = capacity.clone();
+    let inserted = state
+        .db
+        .run(move |conn| {
+            let _capacity = commit_capacity;
+            conn.immediate_transaction::<_, AppError, _>(|conn| {
+                crate::middleware::auth::validate_credential_in_transaction(
+                    conn,
+                    &credential,
+                    &salvo::http::Method::POST,
+                    "/api/v1/templates",
+                )?;
+                diesel::RunQueryDsl::execute(
+                    diesel::insert_into(tmpl::templates).values(&new_template),
+                    conn,
+                )?;
+                Ok(())
+            })
+        })
+        .await;
+    if let Err(error) = inserted {
+        render_error(res, error);
         return;
     }
 
@@ -118,7 +165,7 @@ pub async fn create_template(req: &mut Request, depot: &mut Depot, res: &mut Res
         name: body.name,
         description: body.description,
         document_type: body.document_type,
-        content: body.content,
+        content,
         thumbnail_url: None,
         is_global,
         created_by: uid.parse().unwrap_or_default(),
@@ -135,7 +182,7 @@ pub async fn create_template(req: &mut Request, depot: &mut Depot, res: &mut Res
 // ---------------------------------------------------------------------------
 
 #[handler]
-pub async fn list_templates(depot: &mut Depot, res: &mut Response) {
+pub async fn list_templates(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
     let uid = match get_user_id(depot) {
         Some(val) => val,
@@ -160,24 +207,37 @@ pub async fn list_templates(depot: &mut Depot, res: &mut Response) {
     };
 
     // Return user's own templates plus global templates.
-    match tmpl::templates
+    let visible = tmpl::templates
         .filter(tmpl::created_by.eq(&uid).or(tmpl::is_global.eq(true)))
-        .order(tmpl::created_at.desc())
-        .load::<Template>(&mut conn)
-        .await
-    {
-        Ok(rows) => {
-            let template_list: Vec<TemplateResponse> =
-                rows.into_iter().map(template_to_response).collect();
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(template_list)));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
+        .order(tmpl::created_at.desc());
+    let result = if req.query::<String>("view").as_deref() == Some("summary") {
+        visible
+            .select((tmpl::id, tmpl::name, tmpl::description, tmpl::doc_type))
+            .load::<(String, String, Option<String>, String)>(&mut conn)
+            .await
+            .map(|rows| {
+                let summaries: Vec<_> = rows
+                    .into_iter()
+                    .map(|(id, name, description, kind)| TemplateSummary {
+                        id: id.parse().unwrap_or_default(),
+                        name,
+                        description,
+                        document_type: DocumentType::parse_lossy(&kind),
+                    })
+                    .collect();
+                res.render(Json(ApiResponse::ok(summaries)));
+            })
+    } else {
+        visible.load::<Template>(&mut conn).await.map(|rows| {
+            let templates: Vec<_> = rows.into_iter().map(template_to_response).collect();
+            res.render(Json(ApiResponse::ok(templates)));
+        })
+    };
+    if let Err(error) = result {
+        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+        res.render(Json(ApiResponse::<()>::err(
+            AppError::Database(error.to_string()).to_response(),
+        )));
     }
 }
 
@@ -259,98 +319,81 @@ pub async fn update_template(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let template_id_param: String = req.param("id").unwrap_or_default();
 
-    let body: UpdateTemplateRequest = match req.parse_json().await {
-        Ok(b) => b,
-        Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
-        }
+    let Some(credential) = crate::middleware::auth::get_credential(depot) else {
+        render_error(res, AppError::Auth("Not authenticated".into()));
+        return;
     };
-
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    // Verify ownership.
-    let existing = tmpl::templates
+    // Reject a missing or inaccessible target before reading a large model.
+    let mut db = state.db.clone();
+    let owned = tmpl::templates
         .filter(tmpl::id.eq(&template_id_param))
-        .filter(tmpl::created_by.eq(&uid))
-        .first::<Template>(&mut conn)
+        .filter(tmpl::created_by.eq(&uid));
+    match owned
+        .select(tmpl::id)
+        .first::<String>(&mut db)
         .await
-        .optional();
-
-    match existing {
-        Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::NotFound("Template not found".into()).to_response(),
-            )));
-            return;
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-        Ok(Some(_)) => {}
-    }
-
-    let now = Utc::now();
-
-    if let Some(ref name) = body.name {
-        let _ = diesel::update(tmpl::templates.filter(tmpl::id.eq(&template_id_param)))
-            .set(tmpl::name.eq(name))
-            .execute(&mut conn)
-            .await;
-    }
-    if let Some(ref description) = body.description {
-        let _ = diesel::update(tmpl::templates.filter(tmpl::id.eq(&template_id_param)))
-            .set(tmpl::description.eq(Some(description)))
-            .execute(&mut conn)
-            .await;
-    }
-    if let Some(ref content) = body.content {
-        let content_str = serde_json::to_string(content).unwrap_or_default();
-        let _ = diesel::update(tmpl::templates.filter(tmpl::id.eq(&template_id_param)))
-            .set(tmpl::content.eq(Some(content_str)))
-            .execute(&mut conn)
-            .await;
-    }
-
-    // Always update updated_at.
-    let _ = diesel::update(tmpl::templates.filter(tmpl::id.eq(&template_id_param)))
-        .set(tmpl::updated_at.eq(now.to_rfc3339()))
-        .execute(&mut conn)
-        .await;
-
-    // Return the updated template.
-    match tmpl::templates
-        .filter(tmpl::id.eq(&template_id_param))
-        .first::<Template>(&mut conn)
-        .await
+        .optional()
     {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            render_error(res, AppError::NotFound("Template not found".into()));
+            return;
+        }
+        Err(error) => {
+            render_error(res, AppError::Database(error.to_string()));
+            return;
+        }
+    }
+    let ((body, _, content), capacity) =
+        match super::model_request::read(req, res, &state, read_template::<UpdateTemplateRequest>)
+            .await
+        {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                render_error(res, error);
+                return;
+            }
+        };
+
+    let commit_capacity = capacity.clone();
+    let result = state
+        .db
+        .run(move |conn| {
+            let _capacity = commit_capacity;
+            conn.immediate_transaction::<_, AppError, _>(|conn| {
+                crate::middleware::auth::validate_credential_in_transaction(
+                    conn,
+                    &credential,
+                    &salvo::http::Method::PUT,
+                    &format!("/api/v1/templates/{template_id_param}"),
+                )?;
+                let owned = tmpl::templates
+                    .filter(tmpl::id.eq(&template_id_param))
+                    .filter(tmpl::created_by.eq(&uid));
+                let count = diesel::RunQueryDsl::execute(
+                    diesel::update(owned).set((
+                        body.name.as_ref().map(|name| tmpl::name.eq(name)),
+                        body.description
+                            .as_ref()
+                            .map(|description| tmpl::description.eq(description)),
+                        content.as_ref().map(|content| tmpl::content.eq(content)),
+                        tmpl::updated_at.eq(Utc::now().to_rfc3339()),
+                    )),
+                    conn,
+                )?;
+                if count == 0 {
+                    return Err(AppError::NotFound("Template not found".into()));
+                }
+                Ok(diesel::RunQueryDsl::first::<Template>(owned, conn)?)
+            })
+        })
+        .await;
+    match result {
         Ok(row) => {
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(template_to_response(row))));
         }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
+        Err(error) => render_error(res, error),
     }
 }
 
@@ -439,19 +482,31 @@ pub async fn create_document_from_template(
 
     let template_id_param: String = req.param("id").unwrap_or_default();
 
-    // Optionally accept a name and parent_id for the new document.
-    #[derive(serde::Deserialize)]
+    #[derive(Default, serde::Deserialize)]
     struct CreateFromTemplateRequest {
         name: Option<String>,
-        parent_id: Option<String>,
+        parent_id: Option<Uuid>,
     }
 
-    let body: CreateFromTemplateRequest = match req.parse_json().await {
-        Ok(b) => b,
-        Err(_) => CreateFromTemplateRequest {
-            name: None,
-            parent_id: None,
+    let body: CreateFromTemplateRequest = match req.payload().await {
+        Ok(bytes) if bytes.is_empty() => CreateFromTemplateRequest::default(),
+        Ok(bytes) => match serde_json::from_slice(bytes) {
+            Ok(body) => body,
+            Err(error) => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(ApiResponse::<()>::err(
+                    AppError::Validation(error.to_string()).to_response(),
+                )));
+                return;
+            }
         },
+        Err(error) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(ApiResponse::<()>::err(
+                AppError::Validation(error.to_string()).to_response(),
+            )));
+            return;
+        }
     };
 
     let mut conn = match state.db.get() {
@@ -490,110 +545,36 @@ pub async fn create_document_from_template(
         }
     };
 
-    // Validate the optional parent folder and inherit its room.
-    let room_id_for_new_file = if let Some(parent_id) = body.parent_id.as_deref() {
-        match crate::handlers::access::load_accessible_target_folder(
-            &mut conn, parent_id, &uid, "editor",
-        )
-        .await
-        {
-            Ok(Some(parent)) => parent.room_id,
-            Ok(None) => {
-                res.status_code(StatusCode::NOT_FOUND);
-                res.render(Json(ApiResponse::<()>::err(
-                    AppError::NotFound("Parent folder not found".into()).to_response(),
-                )));
-                return;
-            }
-            Err(e) => {
-                res.status_code(StatusCode::FORBIDDEN);
-                res.render(Json(ApiResponse::<()>::err(e.to_response())));
-                return;
-            }
+    drop(conn);
+
+    let content = match template
+        .content
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+    {
+        Ok(content) => content,
+        Err(_) => {
+            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            res.render(Json(ApiResponse::<()>::err(
+                AppError::Internal("Invalid stored template content".into()).to_response(),
+            )));
+            return;
         }
-    } else {
-        None
     };
-
-    let doc_type = DocumentType::parse_lossy(&template.doc_type);
-    let doc_name = body
-        .name
-        .unwrap_or_else(|| format!("{} (copy)", template.name));
-    let content_str = template.content.unwrap_or_default();
-    let content: serde_json::Value =
-        serde_json::from_str(&content_str).unwrap_or(serde_json::Value::Object(Default::default()));
-
-    let file_id_val = Uuid::new_v4();
-    let doc_id_val = Uuid::new_v4();
-    let now = Utc::now();
-    let path_val = format!("/{}.syntra", doc_name);
-
-    // Create the file record.
-    let new_file = NewFile {
-        id: file_id_val.to_string(),
-        name: doc_name.clone(),
-        path: path_val,
-        mime_type: Some(doc_type.native_mime_type().into()),
-        size: content_str.len() as i64,
-        owner_id: uid.clone(),
-        parent_id: body.parent_id,
-        is_folder: false,
-        is_trashed: false,
-        trashed_at: None,
-        created_at: now.to_rfc3339(),
-        updated_at: now.to_rfc3339(),
-        room_id: room_id_for_new_file,
-        thumbnail_path: None,
-        sort_order: 0,
-    };
-
-    if let Err(e) = diesel::insert_into(f::files)
-        .values(&new_file)
-        .execute(&mut conn)
-        .await
-    {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Database(e.to_string()).to_response(),
-        )));
-        return;
-    }
-
-    // Create the document record.
-    let new_doc = NewDocument {
-        id: doc_id_val.to_string(),
-        file_id: file_id_val.to_string(),
-        doc_type: doc_type.as_str().to_string(),
-        content: Some(content_str),
-        version: 1,
-        created_at: now.to_rfc3339(),
-        updated_at: now.to_rfc3339(),
-    };
-
-    if let Err(e) = diesel::insert_into(d::documents)
-        .values(&new_doc)
-        .execute(&mut conn)
-        .await
-    {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Database(e.to_string()).to_response(),
-        )));
-        return;
-    }
-
-    let resp = DocumentResponse {
-        id: doc_id_val,
-        file_id: file_id_val,
-        name: doc_name,
-        document_type: doc_type,
+    super::documents::create_with_content(
+        depot,
+        res,
+        CreateDocumentRequest {
+            name: body
+                .name
+                .unwrap_or_else(|| format!("{} (copy)", template.name)),
+            document_type: DocumentType::parse_lossy(&template.doc_type),
+            parent_id: body.parent_id,
+            room_id: None,
+        },
         content,
-        version: 1,
-        owner_id: uid.parse().unwrap_or_default(),
-        created_at: now,
-        updated_at: now,
-    };
-
-    res.status_code(StatusCode::CREATED);
-    res.render(Json(ApiResponse::ok(resp)));
+        req.uri().path().to_owned(),
+    )
+    .await;
 }

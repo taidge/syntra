@@ -43,6 +43,7 @@ pub mod groups;
 pub mod health;
 pub mod invitations;
 pub mod ip_restrictions;
+mod model_request;
 pub mod monitoring;
 pub mod notification_prefs;
 pub mod notifications;
