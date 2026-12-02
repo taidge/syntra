@@ -3294,7 +3294,19 @@ fn sheet_drawing_image(content: &serde_json::Value, si: usize) -> String {
     svg_image(svg)
 }
 fn chart_view(scope: &Scope, ed: Editor) -> impl Widget {
-    let data = scope.bond(move || {
+    let theme = crate::components::ui::theme();
+    let config = kartis::ChartConfig {
+        title: "Selection chart".into(),
+        theme: kartis::Theme {
+            colors: theme.series.to_vec(),
+            background: theme.surface,
+            text: theme.foreground,
+            grid: theme.border,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let scene = scope.bond(move || {
         let range = MergedRange {
             start: ed.anchor.get(),
             end: ed.end.get(),
@@ -3303,15 +3315,23 @@ fn chart_view(scope: &Scope, ed: Editor) -> impl Widget {
         let si = ed.sheet.get();
         let _ = ed.calculation_epoch.get();
         ed.book.with(|b| {
-            let points: Vec<_> = (range.start.0..=range.end.0)
+            let (categories, values): (Vec<_>, Vec<_>) = (range.start.0..=range.end.0)
                 .take(128)
                 .map(|r| {
                     let label = b
                         .snapshot
                         .cells
                         .get(&(si, r, range.start.1))
-                        .cloned()
-                        .unwrap_or_else(|| (r + 1).to_string());
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    // Kartis uses the category label as its ID. Include the row
+                    // so repeated cell contents still produce distinct bars.
+                    let row = (r + 1).to_string();
+                    let label = if label.trim().is_empty() {
+                        row
+                    } else {
+                        format!("{row}: {label}")
+                    };
                     let label: String = label
                         .replace(['\n', '\r', '\0'], " ")
                         .chars()
@@ -3320,39 +3340,25 @@ fn chart_view(scope: &Scope, ed: Editor) -> impl Widget {
                             (*bytes <= 256).then_some(ch)
                         })
                         .collect();
-                    let value = b.numeric(si, r, range.end.1).filter(|value| {
-                        value.is_finite() && value.abs() <= sapid::charts::MAX_CHART_VALUE
-                    });
+                    let value = b
+                        .numeric(si, r, range.end.1)
+                        .filter(|value| value.is_finite() && value.abs() <= 1_000_000_000_000.);
                     (label, value)
                 })
-                .collect();
-            sapid::charts::ChartData {
-                categories: points
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (label, _))| {
-                        sapid::charts::ChartCategory::new(
-                            format!("r{i}"),
-                            if label.is_empty() {
-                                "Row".into()
-                            } else {
-                                label.clone()
-                            },
-                        )
-                    })
-                    .collect(),
-                series: vec![sapid::charts::ChartSeries::new(
-                    "values",
-                    "Values",
-                    points.into_iter().map(|(_, v)| v),
-                )],
-            }
+                .unzip();
+            kartis::bar(
+                &config,
+                &categories,
+                &[kartis::BarSeries::new("Values", values)],
+                &Default::default(),
+            )
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "Could not lay out the selection chart");
+                config.scene().expect("valid selection chart configuration")
+            })
         })
     });
-    sapid::charts::bar_chart("selection-chart")
-        .theme(crate::components::ui::theme())
-        .name("Selection chart")
-        .data(data)
+    kartis::chart(scene)
 }
 
 #[cfg(test)]

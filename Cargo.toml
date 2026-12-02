@@ -62,8 +62,9 @@ lettre = "0.11.23"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
 
 # Frontend
-glory = { version = "0.9.1", default-features = false }
-sapid = { version = "0.9.1", features = ["editor", "files", "charts", "json", "dates"] }
+glory = { version = "0.10.0", default-features = false }
+kartis = "0.10.0"
+sapid = { version = "0.10.0", features = ["editor", "files", "json", "dates"] }
 
 # HTTP client
 reqwest = { version = "0.13.5", features = ["json"] }
