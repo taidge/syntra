@@ -254,6 +254,10 @@ impl Slide {
 /// A visual element placed on a slide.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "SlideElement constructors expose the owned element types in the public API"
+)]
 pub enum SlideElement {
     TextBox(TextBox),
     Image(SlideImage),

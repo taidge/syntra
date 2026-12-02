@@ -41,6 +41,24 @@ fn functional_saved_workbook_csv_recalculates_lazy_conditions_and_lookup_depende
 }
 
 #[test]
+fn vlookup_threshold_result_is_written_to_standard_xlsx_and_csv() {
+    let mut book = Workbook::new("Bands".into());
+    let sheet = &mut book.sheets[0];
+    for (row, key) in [0., 10., 20.].into_iter().enumerate() {
+        sheet.set_cell(row as u32, 0, CellValue::Number(key));
+        sheet.set_cell(row as u32, 1, CellValue::Number(key + 1.));
+    }
+    sheet.set_formula(0, 2, "=VLOOKUP(15,A1:B3,2,TRUE)".into());
+    sheet.recalculate();
+    assert!(syntra_export::csv::sheet_to_csv(sheet).starts_with("0,1,11\r\n"));
+    let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    assert!(
+        part(&bytes, "xl/worksheets/sheet1.xml")
+            .contains("<f>VLOOKUP(15,A1:B3,2,TRUE)</f><v>11</v>")
+    );
+}
+
+#[test]
 fn external_xlsx_keeps_formulas_and_recalculates_after_edit() {
     let mut book =
         syntra_export::xlsx::xlsx_to_workbook(include_bytes!("fixtures/external-formulas.xlsx"))

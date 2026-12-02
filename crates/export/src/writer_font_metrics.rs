@@ -39,13 +39,13 @@ pub fn used_metrics(blocks: &[Block]) -> BTreeMap<String, FontMetrics> {
         });
     fn runs(runs: &[TextRun], output: &mut BTreeMap<String, FontMetrics>) {
         for run in runs {
-            if let Some(family) = &run.font_family {
-                if let Some(facts) = FACTS.get(&canonical(family)) {
-                    output.insert(
-                        family.trim().trim_matches(['\'', '"']).to_lowercase(),
-                        *facts,
-                    );
-                }
+            if let Some(family) = &run.font_family
+                && let Some(facts) = FACTS.get(&canonical(family))
+            {
+                output.insert(
+                    family.trim().trim_matches(['\'', '"']).to_lowercase(),
+                    *facts,
+                );
             }
         }
     }
@@ -56,10 +56,9 @@ pub fn used_metrics(blocks: &[Block]) -> BTreeMap<String, FontMetrics> {
                 .layout
                 .as_ref()
                 .and_then(|layout| layout.label_font_family.as_ref())
+                && let Some(facts) = FACTS.get(&canonical(family))
             {
-                if let Some(facts) = FACTS.get(&canonical(family)) {
-                    output.insert(family.to_lowercase(), *facts);
-                }
+                output.insert(family.to_lowercase(), *facts);
             }
             items(&item.children, output);
         }

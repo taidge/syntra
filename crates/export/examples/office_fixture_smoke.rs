@@ -20,6 +20,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output.join("imported-standard.pptx"),
         syntra_export::pptx::presentation_to_pptx(&presentation)?,
     )?;
+    let mut writer = syntra_doc_engine::WriterDocument::new("Review changes".into());
+    writer.add_heading("Alpha", 1).add_paragraph("Beta");
+    let original = serde_json::to_value(writer)?;
+    let mut edited = original.clone();
+    edited["body"][0]["runs"][0]["text"] = "Al中pha".into();
+    edited["body"][1]["runs"][0]["text"] = "Bet".into();
+    syntra_doc_engine::writer::track_text_changes(&original, &mut edited, Some("Reviewer"));
+    std::fs::write(
+        output.join("tracked-standard.docx"),
+        syntra_export::docx::writer_to_docx(&serde_json::from_value(edited)?)?,
+    )?;
+    let mut changed = original.clone();
+    let mut end = changed["body"][1].clone();
+    end["id"] = serde_json::json!(uuid::Uuid::new_v4());
+    end["runs"][0]["text"] = "Conclusion".into();
+    changed["body"][1] = end;
+    syntra_doc_engine::writer::track_text_changes(&original, &mut changed, Some("Reviewer"));
+    std::fs::write(
+        output.join("tracked-paragraphs.docx"),
+        syntra_export::docx::writer_to_docx(&serde_json::from_value(changed)?)?,
+    )?;
     println!("{}", output.display());
     Ok(())
 }

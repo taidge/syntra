@@ -1058,10 +1058,10 @@ pub(crate) fn chart_part_xml(chart: &SlideChart) -> Result<String, String> {
     } else {
         xml.push_str(suffix);
     }
-    if matches!(chart.chart_type, ChartType::Pie | ChartType::Doughnut) {
-        if let Some(angle) = style.and_then(|s| s.first_slice_angle) {
-            xml.push_str(&format!("<c:firstSliceAng val=\"{}\"/>", angle as u32));
-        }
+    if matches!(chart.chart_type, ChartType::Pie | ChartType::Doughnut)
+        && let Some(angle) = style.and_then(|s| s.first_slice_angle)
+    {
+        xml.push_str(&format!("<c:firstSliceAng val=\"{}\"/>", angle as u32));
     }
     xml.push_str(&format!("</c:{tag}>"));
     if axes {

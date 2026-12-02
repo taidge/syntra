@@ -223,15 +223,7 @@ mod cell_map {
             WireCells::Legacy(cells) => cells
                 .into_iter()
                 .map(|(key, cell)| {
-                    let reference = if let Some((row, col)) = key.split_once(':') {
-                        row.parse()
-                            .ok()
-                            .zip(col.parse().ok())
-                            .map(|(row, col)| CellRef::new(row, col))
-                    } else {
-                        CellRef::from_a1(&key)
-                    };
-                    reference
+                    CellRef::from_legacy_key(&key)
                         .map(|reference| (reference, cell))
                         .ok_or_else(|| serde::de::Error::custom("invalid cell reference"))
                 })
@@ -391,6 +383,41 @@ pub struct CellRef {
 }
 
 impl CellRef {
+    pub fn from_legacy_key(key: &str) -> Option<Self> {
+        if key.starts_with('{') {
+            serde_json::from_str(key).ok()
+        } else if let Some((row, col)) = key.split_once([':', ',']) {
+            Some(Self::new(row.parse().ok()?, col.parse().ok()?))
+        } else {
+            Self::from_a1(key)
+        }
+    }
+
+    pub const WORKSHEET_ROWS: u32 = 1_048_576;
+    pub const WORKSHEET_COLUMNS: u32 = 16_384;
+
+    /// Coordinates after inserting or deleting one row/column. A deleted
+    /// position or a position moved past the worksheet edge has no successor.
+    pub fn after_axis_edit(&self, at: u32, column: bool, delete: bool) -> Option<Self> {
+        let mut result = self.clone();
+        let (index, limit) = if column {
+            (&mut result.col, Self::WORKSHEET_COLUMNS)
+        } else {
+            (&mut result.row, Self::WORKSHEET_ROWS)
+        };
+        if *index >= at {
+            if delete && *index == at {
+                return None;
+            }
+            *index = if delete {
+                *index - 1
+            } else {
+                index.checked_add(1)?
+            };
+        }
+        (*index < limit).then_some(result)
+    }
+
     pub fn new(row: u32, col: u32) -> Self {
         Self { row, col }
     }
@@ -937,11 +964,13 @@ impl Sheet {
         } else {
             chart.series_sources.clone()
         };
+        let cell_count = |start: &CellRef, end: &CellRef| {
+            let rows = u64::from(end.row.saturating_sub(start.row)) + 1;
+            let columns = u64::from(end.col.saturating_sub(start.col)) + 1;
+            rows.saturating_mul(columns)
+        };
         for (i, source) in sources.iter().enumerate().take(128) {
-            let count = (u64::from(source.value_end.row.saturating_sub(source.value_start.row))
-                + 1)
-                * (u64::from(source.value_end.col.saturating_sub(source.value_start.col)) + 1);
-            if count > 10_000 {
+            if cell_count(&source.value_start, &source.value_end) > 10_000 {
                 continue;
             }
             let values = (source.value_start.row..=source.value_end.row)
@@ -960,29 +989,21 @@ impl Sheet {
                     color: None,
                 })
             }
-            if i == 0 {
-                if let Some((start, end)) =
+            if i == 0
+                && let Some((start, end)) =
                     source.label_start.as_ref().zip(source.label_end.as_ref())
-                {
-                    let count = u64::from(end.row.saturating_sub(start.row) + 1)
-                        * u64::from(end.col.saturating_sub(start.col) + 1);
-                    if count <= 10_000 {
-                        data.labels = (start.row..=end.row)
-                            .flat_map(|r| (start.col..=end.col).map(move |c| (r, c)))
-                            .map(|(r, c)| {
-                                self.get_cell(r, c)
-                                    .map(|c| {
-                                        format_cell_value(
-                                            &c.value,
-                                            c.format.number_format.as_deref(),
-                                        )
-                                        .text
-                                    })
-                                    .unwrap_or_default()
+                && cell_count(start, end) <= 10_000
+            {
+                data.labels = (start.row..=end.row)
+                    .flat_map(|r| (start.col..=end.col).map(move |c| (r, c)))
+                    .map(|(r, c)| {
+                        self.get_cell(r, c)
+                            .map(|c| {
+                                format_cell_value(&c.value, c.format.number_format.as_deref()).text
                             })
-                            .collect()
-                    }
-                }
+                            .unwrap_or_default()
+                    })
+                    .collect()
             }
         }
         data.presentation = Some(chart.resolved_presentation());
@@ -2726,9 +2747,12 @@ impl Sheet {
             }
             None => return CellValue::Error("#VALUE!".into()),
         };
-        // is_sorted defaults to true, but we always do exact match when false.
-        let _is_sorted = if args.len() == 4 {
-            self.eval_expr(&args[3]).is_truthy()
+        let approximate = if args.len() == 4 {
+            let value = self.eval_expr(&args[3]);
+            if matches!(value, CellValue::Error(_)) {
+                return value;
+            }
+            value.is_truthy()
         } else {
             true
         };
@@ -2752,14 +2776,35 @@ impl Sheet {
             return CellValue::Error("#REF!".into());
         };
 
+        let mut candidate = None;
         for r in r_min..=r_max {
             let first_val = self.resolve_cell(&CellRef::new(r, c_min));
-            if cell_values_equal(&first_val, &search) {
-                return self.resolve_cell(&CellRef::new(r, target_col));
+            if approximate {
+                // A sorted lookup chooses the last key at or below the lookup
+                // value, including the last duplicate at an exact boundary.
+                let order = match (&first_val, &search) {
+                    (CellValue::Number(a), CellValue::Number(b)) => a.partial_cmp(b),
+                    (CellValue::Text(a), CellValue::Text(b)) => {
+                        Some(a.to_lowercase().cmp(&b.to_lowercase()))
+                    }
+                    (CellValue::Date(a), CellValue::Date(b)) => Some(a.cmp(b)),
+                    (CellValue::Boolean(a), CellValue::Boolean(b)) => Some(a.cmp(b)),
+                    _ => None,
+                };
+                match order {
+                    Some(std::cmp::Ordering::Greater) => break,
+                    Some(_) => candidate = Some(r),
+                    None => continue,
+                }
+            } else if cell_values_equal(&first_val, &search) {
+                candidate = Some(r);
+                break;
             }
         }
-
-        CellValue::Error("#N/A".into())
+        candidate.map_or_else(
+            || CellValue::Error("#N/A".into()),
+            |row| self.resolve_cell(&CellRef::new(row, target_col)),
+        )
     }
 
     fn fn_countif(&self, args: &[Expr]) -> CellValue {
@@ -3600,6 +3645,31 @@ mod tests {
         match sheet.evaluate_formula("=VLOOKUP(2, A1:B3, 2)") {
             CellValue::Text(s) => assert_eq!(s, "two"),
             other => panic!("Expected 'two', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vlookup_uses_sorted_thresholds_only_for_approximate_matches() {
+        let mut sheet = Sheet::new("Bands".into());
+        for (row, key) in [0., 10., 10., 20.].into_iter().enumerate() {
+            sheet.set_cell(row as u32, 0, CellValue::Number(key));
+            sheet.set_cell(row as u32, 1, CellValue::Number(row as f64));
+        }
+        for (args, row) in [
+            ("15,A1:B4,2", 2.),
+            ("15,A1:B4,2,TRUE", 2.),
+            ("10,A1:B4,2,TRUE", 2.),
+            ("10,A1:B4,2,FALSE", 1.),
+            ("25,A1:B4,2", 3.),
+        ] {
+            assert!(
+                matches!(sheet.evaluate_formula(&format!("=VLOOKUP({args})")), CellValue::Number(n) if n == row)
+            );
+        }
+        for args in ["15,A1:B4,2,FALSE", "-1,A1:B4,2"] {
+            assert!(
+                matches!(sheet.evaluate_formula(&format!("=VLOOKUP({args})")), CellValue::Error(e) if e == "#N/A")
+            );
         }
     }
 

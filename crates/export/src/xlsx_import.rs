@@ -804,15 +804,19 @@ fn drawing_image(
         .ok_or("Worksheet images exceed the embedded media budget")?;
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
+struct WorkbookDrawingBudget {
+    points: usize,
+    drawings: usize,
+    media_bytes: usize,
+}
+
 fn drawings(
     archive: &mut Archive<'_>,
     sheet: &mut Sheet,
     root: &Node,
     rels: &BTreeMap<String, xml::Relationship>,
     warnings: &mut Vec<String>,
-    points_remaining: &mut usize,
-    drawings_remaining: &mut usize,
-    media_remaining: &mut usize,
+    budget: &mut WorkbookDrawingBudget,
 ) -> Result<(), String> {
     let layout = sheet.drawing_layout();
     let mut sheet_drawings_remaining =
@@ -833,7 +837,8 @@ fn drawings(
         sheet_drawings_remaining = sheet_drawings_remaining
             .checked_sub(count)
             .ok_or("Worksheet exceeds the 1000-drawing limit")?;
-        *drawings_remaining = drawings_remaining
+        budget.drawings = budget
+            .drawings
             .checked_sub(count)
             .ok_or("Workbook exceeds the 5000-drawing limit")?;
         let links = xml::relationships(archive, &relation.target)?;
@@ -850,7 +855,7 @@ fn drawings(
                     anchor,
                     &layout,
                     warnings,
-                    points_remaining,
+                    &mut budget.points,
                 )
             {
                 sheet.charts.push(chart);
@@ -868,7 +873,7 @@ fn drawings(
                     );
                     continue;
                 };
-                let data_url = drawing_image(archive, &link.target, media_remaining)?;
+                let data_url = drawing_image(archive, &link.target, &mut budget.media_bytes)?;
                 let (anchor_start, drawing) = drawing_position(&layout, anchor);
                 let crop = picture.desc("srcRect");
                 let pct = |key| {
@@ -1145,9 +1150,11 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
             rels,
         ));
     }
-    let mut points_remaining = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200;
-    let mut drawings_remaining = MAX_WORKBOOK_DRAWINGS;
-    let mut media_remaining = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 2;
+    let mut drawing_budget = WorkbookDrawingBudget {
+        points: syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200,
+        drawings: MAX_WORKBOOK_DRAWINGS,
+        media_bytes: syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 2,
+    };
     for (name, root, relations) in &sheets {
         let Some(sheet) = workbook.sheets.iter_mut().find(|s| &s.name == name) else {
             continue;
@@ -1309,9 +1316,7 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
             root,
             relations,
             &mut workbook.metadata.import_warnings,
-            &mut points_remaining,
-            &mut drawings_remaining,
-            &mut media_remaining,
+            &mut drawing_budget,
         )?;
         if root.child("hyperlinks").is_some() {
             warn(

@@ -250,6 +250,40 @@ fn office_line_boxes_keep_superscript_and_subscript_run_semantics() {
 }
 
 #[test]
+fn default_header_and_footer_follow_relationships_after_part_rename() {
+    let mut source =
+        zip::ZipArchive::new(Cursor::new(include_bytes!("fixtures/render-audit.docx"))).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut file = source.by_index(i).unwrap();
+        let name = file.name().unwrap().into_owned();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        let rename = |name: &str| {
+            name.replace("header1.xml", "furniture/letterhead.xml")
+                .replace("footer1.xml", "furniture/folio.xml")
+        };
+        if name == "word/_rels/document.xml.rels" || name == "[Content_Types].xml" {
+            data = rename(std::str::from_utf8(&data).unwrap()).into_bytes();
+        }
+        if name == "word/document.xml" {
+            let xml = std::str::from_utf8(&data).unwrap();
+            let start = xml.find("<w:headerReference ").unwrap();
+            let end = start + xml[start..].find("/>").unwrap() + 2;
+            let first = xml[start..end].replace("\"default\"", "\"first\"");
+            data = format!("{}{first}{}", &xml[..start], &xml[start..]).into_bytes();
+        }
+        out.start_file(rename(&name), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(&data).unwrap();
+    }
+    let document = docx_to_writer(&out.finish().unwrap().into_inner()).unwrap();
+    assert_eq!(document.metadata.import_warnings.len(), 1);
+    check_layout(&document);
+    check_layout(&docx_to_writer(&writer_to_docx(&document).unwrap()).unwrap());
+}
+
+#[test]
 fn a_page_break_inside_a_run_keeps_text_on_each_side() {
     let mut input =
         zip::ZipArchive::new(Cursor::new(include_bytes!("fixtures/render-audit.docx"))).unwrap();

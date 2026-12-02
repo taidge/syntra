@@ -3305,7 +3305,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "tracing",
  "uuid",
@@ -3331,7 +3330,6 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror",
  "uuid",
 ]
 

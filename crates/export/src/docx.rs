@@ -12,9 +12,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use syntra_doc_engine::writer::{
-    Alignment, Block, Blockquote, CellVerticalAlignment, CodeBlock, Heading, ImageBlock, List,
-    ListItem, ListItemLayout, Paragraph, ParagraphFormat, Spacing, Table, TableCell,
-    TableCellLayout, TableRow, TextRun, WriterDocument,
+    Alignment, Block, Blockquote, CellVerticalAlignment, CodeBlock, DocumentRevision, Heading,
+    ImageBlock, List, ListItem, ListItemLayout, Paragraph, ParagraphFormat, ParagraphRevision,
+    RevisionKind, Spacing, Table, TableCell, TableCellLayout, TableRow, TextRun, WriterDocument,
+    revision_text_parts,
 };
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -25,6 +26,7 @@ mod writer_font_metrics;
 
 const MAX_EMBEDDED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+pub const DOCX_IMPORT_REVISION: u8 = 4;
 const HYPERLINK_RELATIONSHIP: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 
@@ -374,22 +376,105 @@ pub fn writer_to_docx(doc: &WriterDocument) -> Result<Vec<u8>, String> {
         xml.push_str("<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> TOC \\o &quot;1-3&quot; \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>Update field to generate table of contents</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>");
     }
 
-    // Convert each block and place note/merge/revision markers at their
-    // declared block boundary.
+    // Note and merge-field markers follow their block. Inline text revisions
+    // wrap the actual changed runs within the paragraph.
     let paragraph_formats = doc
         .professional
         .paragraph_formats
         .iter()
         .map(|format| (format.block_id, format))
         .collect::<HashMap<_, _>>();
-    for (block_index, block) in doc.body.iter().enumerate() {
-        block_to_xml(
-            block,
-            &image_lookup,
-            &hyperlinks,
-            &paragraph_formats,
-            &mut xml,
-        );
+    let mut revisions_by_block = HashMap::<usize, Vec<&DocumentRevision>>::new();
+    for revision in &doc.professional.revisions {
+        revisions_by_block
+            .entry(revision.block_index)
+            .or_default()
+            .push(revision);
+    }
+    let mut ordered_blocks = Vec::new();
+    for block_index in 0..=doc.body.len() {
+        let revisions = revisions_by_block
+            .get(&block_index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for &mark in revisions {
+            if matches!(mark.paragraph, Some(ParagraphRevision::Deleted(_))) {
+                ordered_blocks.push((block_index, Some(mark)));
+            }
+        }
+        if block_index < doc.body.len() {
+            let inserted = revisions
+                .iter()
+                .copied()
+                .find(|r| matches!(r.paragraph, Some(ParagraphRevision::Inserted)));
+            ordered_blocks.push((block_index, inserted));
+        }
+    }
+    // OOXML marks the separator *after* a paragraph. The final paragraph
+    // has no removable separator, so trailing additions/deletions own the
+    // separator on their left instead. Otherwise acceptance leaves a blank line.
+    let trailing_start = ordered_blocks.last().and_then(|(_, m)| *m).map(|last| {
+        ordered_blocks
+            .iter()
+            .rposition(|(_, m)| m.is_none_or(|m| m.kind != last.kind))
+            .map_or(0, |i| i + 1)
+    });
+    let mut revision_id = 0;
+    for (index, &(block_index, mark)) in ordered_blocks.iter().enumerate() {
+        let end_mark = ordered_blocks.get(index + 1).and_then(|(_, next)| {
+            if trailing_start.is_some_and(|start| index + 1 >= start) {
+                *next
+            } else {
+                mark
+            }
+        });
+        if let Some(mark) = mark
+            && let Some(ParagraphRevision::Deleted(block)) = &mark.paragraph
+        {
+            if let Ok(original) = serde_json::from_value::<Block>(block.clone()) {
+                deleted_paragraph_to_xml(
+                    &original,
+                    mark,
+                    end_mark,
+                    &hyperlinks,
+                    &mut revision_id,
+                    &mut xml,
+                );
+            }
+            continue;
+        }
+        let revisions = revisions_by_block
+            .get(&block_index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let block = &doc.body[block_index];
+        match block {
+            Block::Paragraph(p) => paragraph_to_xml(
+                p,
+                &hyperlinks,
+                paragraph_formats.get(&p.id).copied(),
+                revisions,
+                end_mark,
+                &mut revision_id,
+                &mut xml,
+            ),
+            Block::Heading(h) => heading_to_xml(
+                h,
+                &hyperlinks,
+                paragraph_formats.get(&h.id).copied(),
+                revisions,
+                end_mark,
+                &mut revision_id,
+                &mut xml,
+            ),
+            _ => block_to_xml(
+                block,
+                &image_lookup,
+                &hyperlinks,
+                &paragraph_formats,
+                &mut xml,
+            ),
+        }
         append_professional_markers(doc, block_index, &mut xml);
     }
 
@@ -495,22 +580,6 @@ fn append_professional_markers(doc: &WriterDocument, block_index: usize, xml: &m
             ));
         }
     }
-    for revision in &doc.professional.revisions {
-        if revision.block_index == block_index {
-            let tag = match revision.kind {
-                syntra_doc_engine::writer::RevisionKind::Insert => "ins",
-                syntra_doc_engine::writer::RevisionKind::Delete => "del",
-            };
-            let text_tag = if tag == "del" { "delText" } else { "t" };
-            xml.push_str(&format!(
-                "<w:p><w:{tag} w:id=\"{}\" w:author=\"{}\" w:date=\"{}\"><w:r><w:{text_tag}>{}</w:{text_tag}></w:r></w:{tag}></w:p>",
-                revision.id.as_u128() & u32::MAX as u128,
-                escape_xml(&revision.author),
-                revision.timestamp.to_rfc3339(),
-                escape_xml(&revision.text)
-            ));
-        }
-    }
     for section in &doc.professional.sections {
         if section.start_block == block_index + 1 {
             xml.push_str("<w:p><w:pPr>");
@@ -607,8 +676,24 @@ fn block_to_xml(
     xml: &mut String,
 ) {
     match block {
-        Block::Paragraph(p) => paragraph_to_xml(p, links, formats.get(&p.id).copied(), xml),
-        Block::Heading(h) => heading_to_xml(h, links, formats.get(&h.id).copied(), xml),
+        Block::Paragraph(p) => paragraph_to_xml(
+            p,
+            links,
+            formats.get(&p.id).copied(),
+            &[],
+            None,
+            &mut 0,
+            xml,
+        ),
+        Block::Heading(h) => heading_to_xml(
+            h,
+            links,
+            formats.get(&h.id).copied(),
+            &[],
+            None,
+            &mut 0,
+            xml,
+        ),
         Block::List(list) => list_to_xml(list, links, xml),
         Block::Table(table) => table_to_xml(table, images, links, formats, xml),
         Block::CodeBlock(cb) => code_block_to_xml(cb, xml),
@@ -700,10 +785,63 @@ fn write_numbering_label(
     }
 }
 
+fn revision_tag(mark: &DocumentRevision, revision_id: &mut u64, empty: bool) -> String {
+    let tag = if mark.kind == RevisionKind::Insert {
+        "ins"
+    } else {
+        "del"
+    };
+    let end = if empty { "/>" } else { ">" };
+    *revision_id += 1;
+    format!(
+        "<w:{tag} w:id=\"{revision_id}\" w:author=\"{}\" w:date=\"{}\"{end}",
+        escape_xml(&mark.author),
+        mark.timestamp.to_rfc3339()
+    )
+}
+
+fn paragraph_revision_mark(
+    mark: Option<&DocumentRevision>,
+    revision_id: &mut u64,
+    xml: &mut String,
+) {
+    if let Some(mark) = mark {
+        xml.push_str("<w:rPr>");
+        xml.push_str(&revision_tag(mark, revision_id, true));
+        xml.push_str("</w:rPr>");
+    }
+}
+
+fn deleted_paragraph_to_xml(
+    block: &Block,
+    mark: &DocumentRevision,
+    end_mark: Option<&DocumentRevision>,
+    links: &BTreeMap<String, String>,
+    revision_id: &mut u64,
+    xml: &mut String,
+) {
+    let runs = match block {
+        Block::Paragraph(p) => &p.runs,
+        Block::Heading(h) => &h.runs,
+        _ => return,
+    };
+    xml.push_str("<w:p><w:pPr>");
+    paragraph_revision_mark(end_mark, revision_id, xml);
+    xml.push_str("</w:pPr>");
+    xml.push_str(&revision_tag(mark, revision_id, false));
+    for run in runs {
+        write_run_text(run, &run.text, "delText", links, xml);
+    }
+    xml.push_str("</w:del></w:p>");
+}
+
 fn paragraph_to_xml(
     p: &Paragraph,
     links: &BTreeMap<String, String>,
     format: Option<&ParagraphFormat>,
+    revisions: &[&DocumentRevision],
+    end_mark: Option<&DocumentRevision>,
+    revision_id: &mut u64,
     xml: &mut String,
 ) {
     xml.push_str("<w:p><w:pPr>");
@@ -713,11 +851,10 @@ fn paragraph_to_xml(
         p.spacing,
         format,
     ));
+    paragraph_revision_mark(end_mark, revision_id, xml);
     xml.push_str("</w:pPr>");
     write_numbering_label(format, &p.runs, links, xml);
-    for run in &p.runs {
-        run_to_xml(run, links, xml);
-    }
+    revised_runs_to_xml(&p.runs, links, revisions, revision_id, xml);
     xml.push_str("</w:p>");
 }
 
@@ -759,6 +896,9 @@ fn heading_to_xml(
     h: &Heading,
     links: &BTreeMap<String, String>,
     format: Option<&ParagraphFormat>,
+    revisions: &[&DocumentRevision],
+    end_mark: Option<&DocumentRevision>,
+    revision_id: &mut u64,
     xml: &mut String,
 ) {
     let style = match h.level {
@@ -778,11 +918,10 @@ fn heading_to_xml(
             format,
         ));
     }
+    paragraph_revision_mark(end_mark, revision_id, xml);
     xml.push_str("</w:pPr>");
     write_numbering_label(format, &h.runs, links, xml);
-    for run in &h.runs {
-        run_to_xml(run, links, xml);
-    }
+    revised_runs_to_xml(&h.runs, links, revisions, revision_id, xml);
     xml.push_str("</w:p>");
 }
 
@@ -1032,7 +1171,68 @@ fn image_to_xml(img: &ImageBlock, embedded: Option<&EmbeddedImage>, xml: &mut St
     ));
 }
 
+fn revised_runs_to_xml(
+    runs: &[TextRun],
+    links: &BTreeMap<String, String>,
+    revisions: &[&DocumentRevision],
+    revision_id: &mut u64,
+    xml: &mut String,
+) {
+    if revisions.is_empty() {
+        for run in runs {
+            run_to_xml(run, links, xml);
+        }
+        return;
+    }
+    let text = runs.iter().map(|run| run.text.as_str()).collect::<String>();
+    let mut run_index = 0;
+    let mut byte = 0;
+    for (part, mark) in revision_text_parts(&text, revisions) {
+        let tag = mark.map(|revision| {
+            if revision.kind == RevisionKind::Insert {
+                "ins"
+            } else {
+                "del"
+            }
+        });
+        if let Some(mark) = mark {
+            xml.push_str(&revision_tag(mark, revision_id, false));
+        }
+        if tag == Some("del") {
+            write_run_text(&TextRun::default(), part, "delText", links, xml);
+        } else {
+            let mut remaining = part.len();
+            while remaining > 0 {
+                let run = &runs[run_index];
+                let take = remaining.min(run.text.len() - byte);
+                if take > 0 {
+                    write_run_text(run, &run.text[byte..byte + take], "t", links, xml);
+                }
+                byte += take;
+                remaining -= take;
+                if byte == run.text.len() {
+                    run_index += 1;
+                    byte = 0;
+                }
+            }
+        }
+        if let Some(tag) = tag {
+            xml.push_str(&format!("</w:{tag}>"));
+        }
+    }
+}
+
 fn run_to_xml(run: &TextRun, links: &BTreeMap<String, String>, xml: &mut String) {
+    write_run_text(run, &run.text, "t", links, xml);
+}
+
+fn write_run_text(
+    run: &TextRun,
+    text: &str,
+    text_tag: &str,
+    links: &BTreeMap<String, String>,
+    xml: &mut String,
+) {
     let hyperlink = run.link.as_ref().and_then(|url| links.get(url));
     if let Some(id) = hyperlink {
         xml.push_str(&format!("<w:hyperlink r:id=\"{}\">", escape_xml(id)));
@@ -1081,7 +1281,7 @@ fn run_to_xml(run: &TextRun, links: &BTreeMap<String, String>, xml: &mut String)
         xml.push_str("</w:rPr>");
     }
 
-    let normalized = run.text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     for (line_index, line) in normalized.split('\n').enumerate() {
         if line_index != 0 {
             xml.push_str("<w:br/>");
@@ -1091,7 +1291,7 @@ fn run_to_xml(run: &TextRun, links: &BTreeMap<String, String>, xml: &mut String)
                 xml.push_str("<w:tab/>");
             }
             xml.push_str(&format!(
-                "<w:t xml:space=\"preserve\">{}</w:t>",
+                "<w:{text_tag} xml:space=\"preserve\">{}</w:{text_tag}>",
                 escape_xml(text)
             ));
         }
@@ -1134,10 +1334,6 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
     };
     let imported_images = load_imported_images(&mut archive)?;
     let imported_hyperlinks = load_imported_hyperlinks(&mut archive)?;
-    let header_xml = read_part_xml(&mut archive, "word/header1.xml").unwrap_or_default();
-    let header = xml_visible_text(&header_xml);
-    let footer_xml = read_part_xml(&mut archive, "word/footer1.xml").unwrap_or_default();
-    let footer = xml_visible_text(&footer_xml);
     let footnotes = read_notes(&mut archive, "word/footnotes.xml", false)?;
     let endnotes = read_notes(&mut archive, "word/endnotes.xml", true)?;
 
@@ -1150,6 +1346,7 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
     .read_to_string(&mut document_xml)
     .map_err(|e| format!("read document.xml: {e}"))?;
 
+    let (header_xml, footer_xml, warnings) = default_page_furniture(&mut archive, &document_xml)?;
     let styles_xml = read_part_xml(&mut archive, "word/styles.xml").unwrap_or_default();
     let theme_xml = read_part_xml(&mut archive, "word/theme/theme1.xml").unwrap_or_default();
     let mut context = ImportContext {
@@ -1171,8 +1368,9 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
         &mut context,
     )?;
     let mut doc = WriterDocument::new(title);
+    doc.metadata.import_warnings = warnings;
     doc.body = blocks;
-    doc.professional.docx_import_revision = 3;
+    doc.professional.docx_import_revision = DOCX_IMPORT_REVISION;
     let mut lang_reader = Reader::from_str(&styles_xml);
     let mut defaults = false;
     loop {
@@ -1192,8 +1390,8 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
     }
     doc.professional.font_metrics = writer_font_metrics::used_metrics(&doc.body);
     doc.professional.paragraph_formats = context.formats;
-    doc.professional.header = header;
-    doc.professional.footer = footer;
+    doc.professional.header = xml_visible_text(&header_xml);
+    doc.professional.footer = xml_visible_text(&footer_xml);
     doc.professional.header_alignment = part_alignment(&header_xml);
     doc.professional.footer_alignment = part_alignment(&footer_xml);
     doc.professional.page_numbers = has_page_field(&footer_xml);
@@ -1205,6 +1403,70 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
     }
     crate::ooxml_import::model_budget(&doc)?;
     Ok(doc)
+}
+
+fn default_page_furniture(
+    archive: &mut crate::ooxml_import::Archive<'_>,
+    document: &str,
+) -> Result<(String, String, Vec<String>), String> {
+    let mut reader = Reader::from_str(document);
+    let mut in_section = false;
+    let mut sections = 0;
+    let mut extra_furniture = false;
+    let (mut header, mut footer) = (None, None);
+    loop {
+        match reader.read_event().map_err(|e| e.to_string())? {
+            Event::Start(e) if e.local_name().as_ref() == b"sectPr" => in_section = true,
+            Event::End(e) if e.local_name().as_ref() == b"sectPr" => {
+                in_section = false;
+                sections += 1;
+            }
+            Event::Empty(e) if e.local_name().as_ref() == b"sectPr" => sections += 1,
+            Event::Start(e) | Event::Empty(e) if in_section => {
+                let slot = match e.local_name().as_ref() {
+                    b"headerReference" => &mut header,
+                    b"footerReference" => &mut footer,
+                    _ => continue,
+                };
+                if attr_val(&e, b"type").as_deref() != Some("default") {
+                    extra_furniture = true;
+                } else if sections == 0 {
+                    *slot = attr_val(&e, b"r:id");
+                } else if *slot != attr_val(&e, b"r:id") {
+                    extra_furniture = true;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let mut warnings = Vec::new();
+    if extra_furniture {
+        warnings.push("Writer displays the first section's default header and footer. Other section, first-page or even-page variants remain in the original DOCX.".into());
+    }
+    if header.is_none() && footer.is_none() {
+        return Ok((String::new(), String::new(), warnings));
+    }
+    let relationships =
+        crate::ooxml_import::relationships_matching(archive, "word/document.xml", |kind| {
+            matches!(kind.rsplit('/').next(), Some("header" | "footer"))
+        })?;
+    let mut read = |id: Option<String>, kind: &str| -> String {
+        let Some(id) = id else {
+            return String::new();
+        };
+        relationships
+            .get(&id)
+            .filter(|rel| !rel.external && rel.kind.rsplit('/').next() == Some(kind))
+            .and_then(|rel| read_part_xml(archive, &rel.target))
+            .unwrap_or_else(|| {
+                warnings.push(format!(
+                    "Writer could not read the default {kind} from the DOCX package."
+                ));
+                String::new()
+            })
+    };
+    Ok((read(header, "header"), read(footer, "footer"), warnings))
 }
 
 fn read_part_xml<R: Read + std::io::Seek>(
@@ -2021,14 +2283,14 @@ fn chinese_number(number: u32) -> String {
         let digit = number / scale % 10;
         if digit > 0 {
             if zero {
-                out.push_str("零");
+                out.push('零');
                 zero = false;
             }
             if !(digit == 1 && scale == 10 && out.is_empty()) {
                 out.push_str(digits[digit as usize]);
             }
             out.push_str(unit);
-        } else if !out.is_empty() && number % scale > 0 {
+        } else if !out.is_empty() && !number.is_multiple_of(scale) {
             zero = true;
         }
     }
@@ -2066,13 +2328,13 @@ fn parse_numbering(xml: &str) -> Result<NumberingDefinitions, String> {
                         });
                 }
                 b"numFmt" if current_abstract.is_some() && current_level.is_some() => {
-                    if let Some(format) = attr_val(&e, b"val") {
-                        if let Some(level) = abstract_formats.get_mut(&(
+                    if let Some(format) = attr_val(&e, b"val")
+                        && let Some(level) = abstract_formats.get_mut(&(
                             current_abstract.clone().unwrap_or_default(),
                             current_level.unwrap_or(0),
-                        )) {
-                            level.format = format;
-                        }
+                        ))
+                    {
+                        level.format = format;
                     }
                 }
                 b"ind" if current_abstract.is_some() && current_level.is_some() => {
@@ -3009,15 +3271,13 @@ fn read_cell_padding(
                     b"left" | b"start" => Some(3),
                     _ => None,
                 };
-                if let Some(index) = index {
-                    if attr_val(&e, b"type").as_deref().unwrap_or("dxa") == "dxa" {
-                        if let Some(value) = attr_val(&e, b"w")
-                            .and_then(|v| v.parse::<f32>().ok())
-                            .filter(|v| v.is_finite() && *v >= 0. && *v <= 20000.)
-                        {
-                            padding[index] = Some(value / 20.);
-                        }
-                    }
+                if let Some(index) = index
+                    && attr_val(&e, b"type").as_deref().unwrap_or("dxa") == "dxa"
+                    && let Some(value) = attr_val(&e, b"w")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| (0. ..=20000.).contains(v))
+                {
+                    padding[index] = Some(value / 20.);
                 }
             }
             Ok(Event::End(e)) if e.local_name().as_ref() == end => break,
@@ -3219,6 +3479,39 @@ mod tests {
         assert_eq!(image.alt_text, "A tiny pixel");
         assert_eq!(image.width, Some(32.0));
         assert_eq!(image.height, Some(16.0));
+    }
+
+    #[test]
+    fn tracked_writer_changes_use_inline_standard_revisions_without_duplicating_text() {
+        use syntra_doc_engine::writer::track_text_changes;
+        let mut doc = WriterDocument::new("Two paragraphs".into());
+        doc.add_heading("Alpha", 1).add_paragraph("Beta");
+        let initial = serde_json::to_value(doc).unwrap();
+        let mut edited = initial.clone();
+        edited["body"][0]["runs"][0]["text"] = serde_json::json!("Al中pha");
+        edited["body"][1]["runs"][0]["text"] = serde_json::json!("Bet");
+        track_text_changes(&initial, &mut edited, Some("A & B"));
+        let bytes = writer_to_docx(&serde_json::from_value(edited).unwrap()).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        zip.by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        let paragraphs = xml
+            .split("<w:p>")
+            .skip(1)
+            .map(|p| p.split("</w:p>").next().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(paragraphs.len(), 2);
+        assert!(paragraphs[0].contains(">Al</w:t></w:r><w:ins "));
+        assert!(paragraphs[0].contains("w:author=\"A &amp; B\""));
+        assert!(
+            paragraphs[0]
+                .contains(">中</w:t></w:r></w:ins><w:r><w:t xml:space=\"preserve\">pha</w:t>")
+        );
+        assert!(paragraphs[1].contains(">Bet</w:t></w:r><w:del "));
+        assert!(paragraphs[1].ends_with(">a</w:delText></w:r></w:del>"));
     }
 
     #[test]

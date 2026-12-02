@@ -63,10 +63,10 @@ impl RecoveryCache {
         if bytes > MAX_CACHE_BYTES {
             return;
         }
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            if let Some(old) = self.entries.remove(index) {
-                self.bytes -= old.bytes;
-            }
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key)
+            && let Some(old) = self.entries.remove(index)
+        {
+            self.bytes -= old.bytes;
         }
         while self.entries.len() >= MAX_CACHE_ENTRIES || self.bytes + bytes > MAX_CACHE_BYTES {
             let Some(old) = self.entries.pop_front() else {
@@ -558,10 +558,8 @@ fn merge_original_layout(version: i32, current: &Value, source: &Value) -> Optio
     let mut output = overlay(current, source);
     let mut ids = HashMap::new();
     preserve_id(current, source, &mut output, &mut ids);
-    for key in ["title"] {
-        if let Some(value) = current.get(key) {
-            output[key] = value.clone();
-        }
+    if let Some(title) = current.get("title") {
+        output["title"] = title.clone();
     }
     for key in ["created_at", "modified_at"] {
         if let Some(value) = current["metadata"].get(key) {
@@ -573,10 +571,10 @@ fn merge_original_layout(version: i32, current: &Value, source: &Value) -> Optio
     if let Some(background) = source["master"].get("background") {
         output["master"]["background"] = background.clone();
     }
-    if source["metadata"].get("import_warnings").is_none() {
-        if let Some(metadata) = output["metadata"].as_object_mut() {
-            metadata.remove("import_warnings");
-        }
+    if source["metadata"].get("import_warnings").is_none()
+        && let Some(metadata) = output["metadata"].as_object_mut()
+    {
+        metadata.remove("import_warnings");
     }
     let mut slides = Vec::with_capacity(old_slides.len());
     let presentation_id = current["id"].as_str()?;

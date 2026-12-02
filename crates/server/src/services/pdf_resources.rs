@@ -38,14 +38,13 @@ fn escape_pointer(key: &str) -> String {
 fn image_links(value: &Value, path: &str, output: &mut Vec<(String, String)>) {
     match value {
         Value::Object(object) => {
-            if object.get("type").and_then(Value::as_str) == Some("Image") {
-                if let Some(url) = object
+            if object.get("type").and_then(Value::as_str) == Some("Image")
+                && let Some(url) = object
                     .get("url")
                     .and_then(Value::as_str)
                     .filter(|url| !url.starts_with("data:"))
-                {
-                    output.push((format!("{path}/url"), url.into()));
-                }
+            {
+                output.push((format!("{path}/url"), url.into()));
             }
             // Background is an externally tagged enum, not a drawing element.
             if let Some(url) = object

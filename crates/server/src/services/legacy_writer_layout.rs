@@ -7,6 +7,7 @@
 use diesel::prelude::*;
 use horme::{OptionalExtension, RunQueryDsl};
 use serde_json::{Value, json};
+use syntra_export::docx::DOCX_IMPORT_REVISION;
 
 use super::StorageBackend;
 use crate::database::Database;
@@ -20,7 +21,7 @@ fn needs_compatibility(version: i32, content: &Value) -> bool {
             .pointer("/professional/docx_import_revision")
             .and_then(Value::as_u64)
             .unwrap_or(0)
-            < 3
+            < u64::from(DOCX_IMPORT_REVISION)
 }
 
 /// Called only after the document's normal viewer authorization has succeeded.
@@ -523,6 +524,13 @@ fn recover_revision_two(mut current: Value, source: &Value) -> Value {
             current["professional"][field] = value.clone();
         }
     }
+    if let Some(warnings) = source
+        .pointer("/metadata/import_warnings")
+        .and_then(Value::as_array)
+        && !warnings.is_empty()
+    {
+        current["metadata"]["import_warnings"] = json!(warnings);
+    }
     current
 }
 
@@ -617,10 +625,10 @@ pub fn merge_original_formatting(version: i32, mut current: Value, original: &Va
         current["professional"] = json!({});
     }
     current["professional"]["paragraph_formats"] = json!(formats);
-    if current["styles"].as_array().is_some_and(Vec::is_empty) {
-        if let Some(styles) = original.get("styles") {
-            current["styles"] = styles.clone();
-        }
+    if current["styles"].as_array().is_some_and(Vec::is_empty)
+        && let Some(styles) = original.get("styles")
+    {
+        current["styles"] = styles.clone();
     }
     current
 }
@@ -662,7 +670,10 @@ mod tests {
         let old_cell_id =
             old["body"][table_index]["rows"][0]["cells"][0]["blocks"][0]["id"].clone();
         let recovered = merge_original_formatting(1, old, &audit_source());
-        assert_eq!(recovered["professional"]["docx_import_revision"], 3);
+        assert_eq!(
+            recovered["professional"]["docx_import_revision"],
+            DOCX_IMPORT_REVISION
+        );
         assert!(
             recovered["body"]
                 .as_array()
@@ -726,7 +737,10 @@ mod tests {
             }
         }
         let fixed = merge_original_formatting(1, old.clone(), &source);
-        assert_eq!(fixed["professional"]["docx_import_revision"], 3);
+        assert_eq!(
+            fixed["professional"]["docx_import_revision"],
+            DOCX_IMPORT_REVISION
+        );
         let table = fixed["body"]
             .as_array()
             .unwrap()
@@ -737,6 +751,23 @@ mod tests {
             table["rows"][0]["cells"][0]["layout"]["padding"],
             json!([5., 5., 5., 5.])
         );
+        assert_eq!(merge_original_formatting(2, old.clone(), &source), old);
+    }
+
+    #[test]
+    fn untouched_revision_three_recovers_missing_related_furniture() {
+        let source = audit_source();
+        let mut old = source.clone();
+        old["professional"]["docx_import_revision"] = json!(3);
+        old["professional"]["header"] = json!("");
+        old["professional"]["footer"] = json!("");
+        let fixed = merge_original_formatting(1, old.clone(), &source);
+        for field in ["header", "footer", "page_numbers", "docx_import_revision"] {
+            assert_eq!(
+                fixed["professional"][field], source["professional"][field],
+                "{field}"
+            );
+        }
         assert_eq!(merge_original_formatting(2, old.clone(), &source), old);
     }
 
@@ -765,7 +796,7 @@ mod tests {
             );
         }
         let mut upgraded = old.clone();
-        upgraded["professional"]["docx_import_revision"] = json!(3);
+        upgraded["professional"]["docx_import_revision"] = json!(DOCX_IMPORT_REVISION);
         assert_eq!(
             merge_original_formatting(1, upgraded.clone(), &source),
             upgraded

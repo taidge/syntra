@@ -258,6 +258,14 @@ pub fn relationships(
     archive: &mut Archive<'_>,
     source: &str,
 ) -> Result<BTreeMap<String, Relationship>, String> {
+    relationships_matching(archive, source, |_| true)
+}
+
+pub fn relationships_matching(
+    archive: &mut Archive<'_>,
+    source: &str,
+    include: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, Relationship>, String> {
     let (base, file) = source.rsplit_once('/').unwrap_or(("", source));
     let path = if base.is_empty() {
         format!("_rels/{file}.rels")
@@ -273,6 +281,10 @@ pub fn relationships(
         .iter()
         .filter(|node| node.name == "Relationship")
     {
+        let kind = node.attr("Type").unwrap_or_default();
+        if !include(kind) {
+            continue;
+        }
         let id = node.attr("Id").ok_or("Relationship has no Id")?;
         let target = node.attr("Target").ok_or("Relationship has no target")?;
         let external = node.attr("TargetMode") == Some("External");
@@ -285,7 +297,7 @@ pub fn relationships(
             .insert(
                 id.into(),
                 Relationship {
-                    kind: node.attr("Type").unwrap_or_default().into(),
+                    kind: kind.into(),
                     target,
                     external,
                 },

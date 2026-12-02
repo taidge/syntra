@@ -539,7 +539,7 @@ mod office_font_line_tests {
         let run = run("中文", "SimSun");
         assert!(
             office_line_box(
-                &[run.clone()],
+                std::slice::from_ref(&run),
                 Spacing::default(),
                 None,
                 &Default::default()
@@ -549,7 +549,15 @@ mod office_font_line_tests {
         for value in [-1., 5., f32::INFINITY, f32::NAN] {
             let mut metrics = metrics();
             metrics.get_mut("simsun").unwrap().ascent = value;
-            assert!(office_line_box(&[run.clone()], Spacing::default(), None, &metrics).is_none());
+            assert!(
+                office_line_box(
+                    std::slice::from_ref(&run),
+                    Spacing::default(),
+                    None,
+                    &metrics
+                )
+                .is_none()
+            );
         }
         let huge = ParagraphFormat {
             line_height_pt: Some(1e30),
@@ -569,8 +577,8 @@ mod office_font_line_tests {
         metrics.insert(
             "symbol".into(),
             FontMetrics {
-                ascent: 1.00537109375,
-                descent: 0.2197265625,
+                ascent: 2059. / 2048.,
+                descent: 450. / 2048.,
                 line_gap: 0.,
                 cjk: false,
             },
@@ -627,6 +635,14 @@ pub struct DocumentRevision {
     pub author: String,
     pub timestamp: chrono::DateTime<chrono::Utc>,
     pub block_index: usize,
+    /// Unicode scalar offset in the accepted text of the paragraph.
+    /// Older documents carry only block-level revision metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// A whole paragraph was inserted, or its original block was removed at
+    /// this boundary. The original carries the formatting needed to reject it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paragraph: Option<ParagraphRevision>,
     pub kind: RevisionKind,
     pub text: String,
 }
@@ -637,9 +653,20 @@ pub enum RevisionKind {
     Delete,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ParagraphRevision {
+    Inserted,
+    Deleted(serde_json::Value),
+}
+
+mod revisions;
+pub use revisions::{revision_text_parts, track_text_changes};
+
 /// Document-level metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentMetadata {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_warnings: Vec<String>,
     pub author: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub modified_at: chrono::DateTime<chrono::Utc>,
@@ -652,6 +679,7 @@ impl Default for DocumentMetadata {
     fn default() -> Self {
         let now = chrono::Utc::now();
         Self {
+            import_warnings: Vec::new(),
             author: None,
             created_at: now,
             modified_at: now,

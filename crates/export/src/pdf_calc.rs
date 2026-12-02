@@ -95,9 +95,11 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
         for height in &heights {
             row_boundaries.push(row_boundaries.last().copied().unwrap_or(0.) + height);
         }
-        if dense.saturating_mul((natural_height / page_height).ceil().max(1.) as u64) > 2_000_000 {
-            return Err("PDF repeated-page cell budget exceeded".into());
+        let mut column_boundaries = vec![0.];
+        for width in &widths {
+            column_boundaries.push(column_boundaries.last().copied().unwrap_or(0.) + width);
         }
+        let mut cell_visits_left = 2_000_000u64;
         let mut page_top = 0.;
         while page_top < natural_height {
             budget_pages = budget_pages
@@ -105,12 +107,9 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
                 .ok_or("PDF workbook exceeds the 500-page print budget")?;
             let mut page_bottom = (page_top + page_height).min(natural_height);
             if page_bottom < natural_height {
-                if let Some(boundary) = row_boundaries
-                    .iter()
-                    .rev()
-                    .find(|boundary| **boundary <= page_bottom && **boundary > page_top)
-                {
-                    page_bottom = *boundary;
+                let last = row_boundaries.partition_point(|y| *y <= page_bottom) - 1;
+                if row_boundaries[last] > page_top {
+                    page_bottom = row_boundaries[last];
                 }
                 for merged in &sheet.merged_cells {
                     let top = row_boundaries
@@ -137,9 +136,20 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
                     escape(&sheet.name)
                 ));
             }
+            let first = row_boundaries
+                .partition_point(|y| *y <= page_top)
+                .saturating_sub(1)
+                .min(rows as usize);
+            let end = row_boundaries
+                .partition_point(|y| *y < page_bottom)
+                .min(rows as usize);
+            cell_visits_left = cell_visits_left
+                .checked_sub((end - first) as u64 * u64::from(columns))
+                .ok_or("PDF repeated-page cell budget exceeded")?;
+            let slice_height = page_bottom - page_top;
             body.push_str(&format!(
-                "<div class=\"sheet-page\" style=\"height:{}px;overflow:hidden\"><div class=\"sheet-surface\" style=\"zoom:{scale};width:{natural_width}px;height:{natural_height}px;top:-{page_top}px\"><table style=\"width:{grid_width}px\"><colgroup>",
-                (page_bottom - page_top) * scale
+                "<div class=\"sheet-page\" style=\"height:{}px;overflow:hidden\"><div class=\"sheet-surface\" style=\"zoom:{scale};width:{natural_width}px;height:{slice_height}px\"><table style=\"position:absolute;top:{}px;width:{grid_width}px\"><colgroup>",
+                slice_height * scale, row_boundaries[first] - page_top
             ));
             if reader {
                 body.push_str(&format!("<col style=\"width:{header_width}px\">"));
@@ -161,7 +171,8 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
                 body.push_str("</tr></thead>");
             }
             body.push_str("<tbody>");
-            for row in 0..rows {
+            let mut crossing_merges = String::new();
+            for row in first as u32..end as u32 {
                 body.push_str(&format!(
                     "<tr style=\"height:{}px\">",
                     heights[row as usize]
@@ -176,20 +187,23 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
                             && column >= r.start.col
                             && column <= r.end.col
                     });
-                    if merged.is_some_and(|r| row != r.start.row || column != r.start.col) {
+                    if merged.is_some_and(|r| {
+                        row != r.start.row.max(first as u32) || column != r.start.col
+                    }) {
                         continue;
                     }
                     let spans = merged
                         .map(|r| {
                             format!(
                                 " rowspan=\"{}\" colspan=\"{}\"",
-                                r.end.row - r.start.row + 1,
+                                (r.end.row + 1).min(end as u32) - row,
                                 r.end.col - r.start.col + 1
                             )
                         })
                         .unwrap_or_default();
-                    let cell = sheet.get_cell(row, column);
-                    let mut format = sheet.effective_format(row, column);
+                    let source_row = merged.map_or(row, |r| r.start.row);
+                    let cell = sheet.get_cell(source_row, column);
+                    let mut format = sheet.effective_format(source_row, column);
                     let display = cell
                         .map(|c| format_cell_value(&c.value, c.format.number_format.as_deref()));
                     if let Some(color) = display.as_ref().and_then(|d| d.color.clone()) {
@@ -204,29 +218,61 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
                         },
                         _ => ("", display.as_ref().map(|d| d.text.as_str()).unwrap_or("")),
                     };
-                    body.push_str(&format!(
-                        "<td{spans}{short_date} style=\"{}\">{}</td>",
-                        cell_style(&format),
-                        escape(text)
-                    ));
+                    let style = cell_style(&format);
+                    let text = escape(text);
+                    if let Some(r) =
+                        merged.filter(|r| r.start.row < first as u32 || r.end.row >= end as u32)
+                    {
+                        // Keep a merge taller than one page at its real size.
+                        // The page clips its borders and vertically aligned text.
+                        let left = column_boundaries[column as usize] + header_width;
+                        let top = row_boundaries[source_row as usize] + header_height - page_top;
+                        let width = column_boundaries[r.end.col as usize + 1]
+                            - column_boundaries[column as usize];
+                        let height = row_boundaries[r.end.row as usize + 1]
+                            - row_boundaries[source_row as usize];
+                        let justify = match format.vertical_align {
+                            VAlign::Top => "flex-start",
+                            VAlign::Middle => "center",
+                            VAlign::Bottom => "flex-end",
+                        };
+                        body.push_str(&format!("<td{spans}></td>"));
+                        crossing_merges.push_str(&format!("<div class=\"sheet-merge\" style=\"position:absolute;left:{left}px;top:{top}px;width:{width}px;height:{height}px;display:flex;flex-direction:column;justify-content:{justify};overflow:hidden;padding:1px;line-height:1.2;{style}\"><div{short_date}>{text}</div></div>"));
+                    } else {
+                        body.push_str(&format!(
+                            "<td{spans}{short_date} style=\"{style}\">{text}</td>"
+                        ));
+                    }
                 }
                 body.push_str("</tr>");
             }
             body.push_str("</tbody></table>");
+            body.push_str(&crossing_merges);
             for (index, picture) in sheet.images.iter().enumerate() {
                 let (x, y, w, h) = layout.drawing_bounds(&picture.anchor_start, &picture.drawing);
                 let (x, y) = (x + header_width, y + header_height);
+                let rotation = finite(f64::from(picture.rotation), 0., -360000., 360000.);
+                let (sin, cos) = rotation.to_radians().sin_cos();
+                let half_height = (w * sin.abs() + h * cos.abs()) / 2.;
+                let middle = y + h / 2.;
+                if middle + half_height <= page_top || middle - half_height >= page_bottom {
+                    continue;
+                }
+                let y = y - page_top;
                 let clip = format!("sheet-image-{sheet_index}-{budget_pages}-{index}");
                 let url = image(&picture.data_url)?;
                 let [left, top, right, bottom] = picture.crop.map(|v| f64::from(v).clamp(0., 0.99));
                 let iw = w / (1. - left - right).max(0.01);
                 let ih = h / (1. - top - bottom).max(0.01);
-                let rotation = finite(f64::from(picture.rotation), 0., -360000., 360000.);
                 body.push_str(&format!("<svg class=\"sheet-drawing sheet-image\" aria-label=\"{}\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" style=\"left:{x}px;top:{y}px;width:{w}px;height:{h}px;overflow:visible\"><defs><clipPath id=\"{clip}\"><rect width=\"{w}\" height=\"{h}\"/></clipPath></defs><g transform=\"rotate({rotation} {} {})\"><g clip-path=\"url(#{clip})\"><image href=\"{url}\" x=\"{}\" y=\"{}\" width=\"{iw}\" height=\"{ih}\" preserveAspectRatio=\"none\"/></g></g></svg>",escape(&picture.name),w/2.,h/2.,-iw*left,-ih*top));
             }
             for chart in &sheet.charts {
                 let (x, y, w, h) = layout.chart_bounds(chart);
                 let (x, y) = (x + header_width, y + header_height);
+                if y + h <= page_top || y >= page_bottom {
+                    continue;
+                }
+                let y = y - page_top;
                 let data = chart_data(sheet, chart)?;
                 let value = serde_json::json!({"chart_type":chart.chart_type,"data":data,"title":chart.title});
                 body.push_str(&format!("<svg class=\"sheet-drawing sheet-chart\" aria-label=\"{}\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" style=\"left:{x}px;top:{y}px;width:{w}px;height:{h}px\"><rect class=\"worksheet-chart-background\" width=\"{w}\" height=\"{h}\" fill=\"#FFFFFF\"/>{}</svg>",escape(&chart.title),canvas::chart_svg(&value,0.,0.,w,h)?));
@@ -456,6 +502,67 @@ mod tests {
         let data = chart_data(sheet, &chart).unwrap();
         assert_eq!(data.labels, vec!["Fresh label"]);
         assert_eq!(data.datasets[0].values, vec![42.]);
+    }
+
+    #[test]
+    fn long_worksheet_prints_each_cell_once() {
+        let mut workbook = Workbook::new("Long worksheet".into());
+        let sheet = &mut workbook.sheets[0];
+        sheet.set_cell(0, 0, CellValue::Text("First row".into()));
+        sheet.set_cell(2999, 9, CellValue::Text("Last row".into()));
+        let html = render(&serde_json::to_value(workbook).unwrap(), false)
+            .unwrap()
+            .html;
+        assert!(html.matches("class=\"sheet-page\"").count() > 100);
+        assert_eq!(html.matches("<td").count(), 30_000);
+        assert_eq!(html.matches("First row").count(), 1);
+        assert_eq!(html.matches("Last row").count(), 1);
+    }
+
+    #[test]
+    fn tall_merge_keeps_alignment_and_borders_across_pages() {
+        let mut workbook = Workbook::new("Merged".into());
+        let sheet = &mut workbook.sheets[0];
+        sheet.set_cell(0, 0, CellValue::Text("Merged label".into()));
+        sheet
+            .cells
+            .get_mut(&CellRef::new(0, 0))
+            .unwrap()
+            .format
+            .borders
+            .bottom = Some(Border {
+            style: BorderStyle::Thick,
+            color: "#123456".into(),
+        });
+        sheet.merged_cells.push(MergedRange {
+            start: CellRef::new(0, 0),
+            end: CellRef::new(40, 1),
+        });
+        sheet.images.push(SheetImage {
+            id: uuid::Uuid::new_v4(),
+            name: "Boundary image".into(),
+            data_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC".into(),
+            anchor_start: CellRef::new(28, 2),
+            drawing: SheetDrawingPosition { offset_x: 0., offset_y: 0., width: 48., height: 64. },
+            crop: [0.; 4],
+            rotation: 0.,
+        });
+        sheet.set_cell(65, 2, CellValue::Text("Tail".into()));
+        let html = render(&serde_json::to_value(workbook).unwrap(), false)
+            .unwrap()
+            .html;
+        let pages: Vec<_> = html.split("class=\"sheet-page\"").skip(1).collect();
+        assert_eq!(pages.len(), 3);
+        for page in &pages[..2] {
+            assert!(page.contains("height:984px"));
+            assert!(page.contains("border-bottom:"));
+            assert!(page.contains("#123456"));
+            assert!(page.contains("Merged label"));
+            assert!(page.contains("Boundary image"));
+        }
+        assert!(!pages[2].contains("Merged label"));
+        assert!(!pages[2].contains("Boundary image"));
+        assert!(pages[2].contains("Tail"));
     }
 
     #[test]

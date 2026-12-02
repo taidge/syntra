@@ -99,7 +99,7 @@ pub fn format_display_value(raw: &str, pattern: &str) -> FormattedCell {
         .char_indices()
         .filter(|(_, c)| matches!(c, '0' | '#' | '?'))
         .map(|(i, c)| i + c.len_utf8())
-        .last()
+        .next_back()
         .unwrap_or(first);
     let prefix = literal(&pattern[..first]);
     let mut suffix = literal(&pattern[last..]);
