@@ -3,18 +3,17 @@ use crate::{
     state::{AuthState, FileResponse, UserProfile},
 };
 use glory::prelude::*;
-fn document_kind(document: &FileResponse) -> &'static str {
-    match document.mime_type.as_deref() {
-        Some(value) if value.contains("spreadsheet") || value.contains("calc") => "calc",
-        Some(value) if value.contains("presentation") || value.contains("slides") => "slides",
-        Some(value) if value.contains("whiteboard") => "whiteboard",
-        _ => "writer",
-    }
+mod templates;
+fn opened_at(file: &FileResponse) -> String {
+    file.accessed_at.as_ref().map_or_else(String::new, |when| {
+        crate::i18n::t("dashboard.opened_at").replace("{when}", when)
+    })
 }
 #[allow(non_snake_case)]
 pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
     let feedback = scope.cage(String::new());
     let busy = scope.cage(false);
+    let templates_open = scope.cage(false);
     let recent = scope.cage(None);
     let profile = scope.cage(None);
     load::<Vec<FileResponse>>(&scope, "/recent".into(), auth, recent);
@@ -42,8 +41,8 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
     let header = view().class("dashboard-header").fill((
         heading(crate::i18n::t("nav.dashboard")),
         view().class("quick-actions").fill(quick).fill(
-            link()
-                .target("/files")
+            action("", move || set(templates_open, true))
+                .unstyled()
                 .class("quick-action-btn")
                 .name(crate::i18n::t("dashboard.from_template"))
                 .fill((
@@ -56,14 +55,12 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
         let item = item_row.value;
         widget(move |scope| {
             let doc = item.get();
-            let kind = document_kind(&doc);
+            let kind = super::file_manager::file_kind(&doc);
+            let destination = super::file_manager::editor_target(&doc)
+                .unwrap_or_else(|| super::search::url("/files", &doc.name, 1, doc.parent_id));
             link()
                 .class("doc-card")
-                .target(
-                    doc.document_id
-                        .map(|id| format!("/documents/{id}"))
-                        .unwrap_or_else(|| "/files".into()),
-                )
+                .target(destination)
                 .name(item.map(|doc| doc.name.clone()))
                 .fill((
                     view()
@@ -76,19 +73,42 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                         text()
                             .kind(TextKind::Paragraph)
                             .class("doc-meta")
-                            .content(item.map(|doc| {
-                                crate::i18n::t("dashboard.modified")
-                                    .replace("{when}", &doc.updated_at)
-                            })),
+                            .content(item.map(opened_at)),
                     )),
                 ))
                 .build(scope)
         })
     });
+    let clearing = scope.cage(false);
+    let recent_scope = scope.downgrade();
     let recents = view().class("recent-documents").fill((
-        text()
-            .kind(TextKind::Heading(2))
-            .content(crate::i18n::t("dashboard.recent")),
+        row().class("recent-heading").fill((
+            text()
+                .kind(TextKind::Heading(2))
+                .content(crate::i18n::t("dashboard.recent")),
+            when(scope.bond(move || !docs.get().is_empty()), move || {
+                let weak = recent_scope.clone();
+                action(crate::i18n::t("dashboard.clear_history"), move || {
+                    let Some(scope) = weak.upgrade() else { return };
+                    if clearing.get() {
+                        return;
+                    }
+                    set(clearing, true);
+                    let token = token(auth);
+                    let _ = scope.spawn(async move {
+                        match crate::state::api_delete("/recent", &token).await {
+                            Ok(()) => {
+                                set(recent, Some(Ok(Vec::new())));
+                                set(feedback, String::new());
+                            }
+                            Err(error) => set(feedback, error),
+                        }
+                        set(clearing, false);
+                    });
+                })
+                .enabled(clearing.map(|busy| !busy))
+            }),
+        )),
         result_text(&scope, recent, |docs| {
             if docs.is_empty() {
                 crate::i18n::t("dashboard.recent_empty")
@@ -125,9 +145,10 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
         text()
             .kind(TextKind::Heading(3))
             .content(crate::i18n::t("dashboard.activity")),
-        when(scope.bond(move || docs.get().is_empty()), || {
-            label(crate::i18n::t("dashboard.activity_empty")).class("doc-meta")
-        }),
+        when(
+            scope.bond(move || matches!(recent.get(), Some(Ok(files)) if files.is_empty())),
+            || label(crate::i18n::t("dashboard.activity_empty")).class("doc-meta"),
+        ),
         view().class("activity-list").fill(
             each(scope.bond(move || docs.get().into_iter().take(5).collect::<Vec<_>>()))
                 .key(|doc| doc.id)
@@ -136,11 +157,9 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                     view().class("activity-item").fill((
                         view().class("activity-dot"),
                         text().content(item.map(|doc| {
-                            crate::i18n::t("dashboard.activity_edited").replace("{name}", &doc.name)
+                            crate::i18n::t("dashboard.activity_opened").replace("{name}", &doc.name)
                         })),
-                        text().class("activity-time").content(item.map(|doc| {
-                            crate::i18n::t("dashboard.modified").replace("{when}", &doc.updated_at)
-                        })),
+                        text().class("activity-time").content(item.map(opened_at)),
                     ))
                 }),
         ),
@@ -150,5 +169,6 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
         view()
             .class("dashboard")
             .fill((header, status(feedback), recents, storage, activity)),
+        templates::picker(templates_open, auth),
     ))
 }

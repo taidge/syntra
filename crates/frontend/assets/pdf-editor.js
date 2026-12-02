@@ -250,6 +250,9 @@ async function initialize(editor) {
   editor.name = metadata.data.name;
   editor.root.querySelector('.pdf-title').textContent = editor.name;
   await loadCurrent(editor);
+  if (editor.destroyed) return;
+  // Track only the initial successful open. Edits and page navigation also render the PDF.
+  void api(editor, `/recent/${editor.fileId}`, { method: 'POST' }).catch(() => {});
   editor.resize = new ResizeObserver(() => {
     if (editor.fit && editor.pdf && !editor.busy) {
       clearTimeout(editor.resizeTimer);

@@ -49,10 +49,17 @@ test.describe('PDF workflows @ui', () => {
     const uploadResponse = await uploaded;
     expect(uploadResponse.status()).toBe(201);
     const file = (await uploadResponse.json()).data;
+    let opens = 0;
+    const recentUrl = `/api/v1/recent/${file.id}`;
+    page.on('request', req => {
+      if (req.method() === 'POST' && req.url().endsWith(recentUrl)) opens++;
+    });
+    const opened = page.waitForResponse(reply => reply.url().endsWith(recentUrl) && reply.request().method() === 'POST');
     await page.getByRole('link', { name: 'PDF workflow.pdf', exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/pdf/${file.id}$`));
     await expect(page.locator('.textLayer')).toContainText('PDF source first page');
     await expect(page.locator('.pdf-page-count')).toHaveText('/ 2');
+    expect((await opened).ok()).toBe(true);
     const initial = await request.get(`/api/v1/files/${file.id}/pdf`, { headers: auth.headers });
     const originalEtag = initial.headers().etag;
     expect(initial.headers()['x-pdf-can-edit']).toBe('true');
@@ -85,6 +92,7 @@ test.describe('PDF workflows @ui', () => {
     await expect(page.locator('.pdf-page-count')).toHaveText('/ 2');
     await page.getByRole('button', { name: 'Save PDF', exact: true }).click();
     await expect(page.locator('.pdf-message')).toHaveText('PDF saved.');
+    expect(opens).toBe(1);
     await page.reload();
     await expect(page.locator('.textLayer')).toContainText('PDF annotation 中文');
     current = await request.get(`/api/v1/files/${file.id}/pdf`, { headers: auth.headers });
@@ -171,12 +179,21 @@ test.describe('PDF workflows @ui', () => {
     expect(response.headers()['x-pdf-encrypted']).toBe('true');
     await page.goto(`/pdf/${file.id}`);
     await expect(page.getByLabel('PDF password', { exact: true })).toBeVisible();
+    const history = () => request.get('/api/v1/recent', { headers: auth.headers });
+    expect((await (await history()).json()).data).toEqual([]);
     await page.getByLabel('PDF password', { exact: true }).fill('reader123');
+    const opened = page.waitForResponse(reply =>
+      reply.request().method() === 'POST' && reply.url().endsWith('/api/v1/recent/' + file.id));
     await page.getByRole('button', { name: 'Unlock PDF', exact: true }).click();
     await expect(page.locator('.textLayer')).toContainText('Password protected PDF reader');
     await expect(page.getByRole('button', { name: 'Add text', exact: true })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Save PDF', exact: true })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Convert to Writer', exact: true })).toBeDisabled();
+    expect((await opened).ok()).toBe(true);
+    await page.goto('/dashboard');
+    await expect(page.getByRole('link', { name: 'Password reader.pdf', exact: true }))
+      .toHaveAttribute('href', '/pdf/' + file.id);
+    await expect(page.locator('.activity-item')).toContainText('You opened Password reader.pdf');
   });
 
   test('PDF background conversion exports DOCX and preserves original PDF bytes', async ({ page, request }) => {

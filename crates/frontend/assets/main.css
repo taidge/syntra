@@ -604,7 +604,11 @@ button:disabled {
 .recent-documents {
     margin-bottom: var(--space-xl);
 }
-.recent-documents h2 {
+.recent-heading {
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    flex-wrap: wrap;
     margin-bottom: var(--space-md);
 }
 
@@ -628,6 +632,7 @@ button:disabled {
 }
 
 .doc-card-preview {
+    background: var(--text-muted);
     height: 140px;
     display: flex;
     align-items: center;
@@ -640,6 +645,7 @@ button:disabled {
 .calc-preview { background: linear-gradient(135deg, #22c55e, #16a34a); }
 .slides-preview { background: linear-gradient(135deg, #f59e0b, #d97706); }
 .whiteboard-preview { background: linear-gradient(135deg, #8b5cf6, #7c3aed); }
+.pdf-preview { background: linear-gradient(135deg, #dc2626, #991b1b); }
 
 .doc-card-info {
     padding: var(--space-md);
