@@ -34,7 +34,65 @@ pub fn authorize(
     if file.is_trashed {
         return Err(AppError::NotFound("Document not found".into()));
     }
-    authorize_including_trashed(conn, file, user, role)
+    authorize_with_grant_role(conn, file, user, role, role)
+}
+
+/// File removal retains existing room-editor rights and requires admin on
+/// a directed grant. Only native rights can apply to already-trashed items.
+pub fn authorize_with_grant_role(
+    conn: &mut SqliteConnection,
+    file: &File,
+    user: &str,
+    native_role: &str,
+    grant_role: &str,
+) -> Result<(), AppError> {
+    let denied = match authorize_including_trashed(conn, file, user, native_role) {
+        Err(error @ (AppError::Forbidden(_) | AppError::NotFound(_))) if !file.is_trashed => error,
+        result => return result,
+    };
+    let allowed = direct_grant_query(&file.id, user).get_result::<DirectGrant>(conn)?;
+    allowed.require(grant_role, denied)
+}
+
+#[derive(QueryableByName)]
+pub(crate) struct DirectGrant {
+    #[diesel(sql_type = Integer)]
+    level: i32,
+}
+
+impl DirectGrant {
+    pub fn require(&self, role: &str, denied: AppError) -> Result<(), AppError> {
+        if self.level == 0 {
+            return Err(denied);
+        }
+        let required = match role {
+            "viewer" => 1,
+            "editor" => 2,
+            "admin" => 3,
+            _ => return Err(denied),
+        };
+        if self.level >= required {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden("Insufficient share permission".into()))
+        }
+    }
+}
+
+pub(crate) fn direct_grant_query(
+    file_id: &str,
+    user: &str,
+) -> diesel::query_builder::BoxedSqlQuery<
+    'static,
+    diesel::sqlite::Sqlite,
+    diesel::query_builder::SqlQuery,
+> {
+    diesel::sql_query(
+        "SELECT COALESCE(MAX(CASE permission WHEN 'admin' THEN 3 WHEN 'write' THEN 2 WHEN 'read' THEN 1 END), 0) AS level
+         FROM active_direct_file_grants WHERE file_id = ? AND user_id = ?"
+    ).into_boxed::<diesel::sqlite::Sqlite>()
+        .bind::<Text, _>(file_id.to_owned())
+        .bind::<Text, _>(user.to_owned())
 }
 
 /// Trash restoration and purge still obey current room membership.
@@ -49,6 +107,23 @@ pub fn authorize_including_trashed(
         authorize_room(conn, room, user, role)?;
     } else if file.owner_id != user {
         return Err(AppError::NotFound("Document not found".into()));
+    }
+    Ok(())
+}
+
+/// New children must belong to the destination's owner or room namespace.
+pub fn authorize_destination(
+    conn: &mut SqliteConnection,
+    folder: &File,
+    user: &str,
+    role: &str,
+) -> Result<(), AppError> {
+    if folder.is_trashed {
+        return Err(AppError::NotFound("Folder not found".into()));
+    }
+    authorize_including_trashed(conn, folder, user, role)?;
+    if !folder.is_folder {
+        return Err(AppError::Validation("Target is not a folder".into()));
     }
     Ok(())
 }

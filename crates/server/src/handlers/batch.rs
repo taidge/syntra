@@ -18,43 +18,13 @@ use syntra_core::schema::tags::dsl as t;
 
 use crate::handlers::access::{load_accessible_file, load_accessible_target_folder};
 use crate::middleware::auth::get_user_id;
-use crate::services::{StorageBackend, StorageService};
+use crate::services::StorageService;
 
 fn render_error(res: &mut Response, error: AppError) {
     res.status_code(
         StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
     );
     res.render(Json(ApiResponse::<()>::err(error.to_response())));
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-async fn read_file_with_document_fallback(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    storage: &StorageBackend,
-    file_id: &str,
-    file_path: &str,
-) -> Result<Vec<u8>, AppError> {
-    match storage.read_file(file_path).await {
-        Ok(data) => Ok(data),
-        Err(storage_err) => {
-            let document_content = d::documents
-                .filter(d::file_id.eq(file_id))
-                .select(d::content)
-                .first::<Option<String>>(conn)
-                .await
-                .optional()
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
-            if let Some(Some(content)) = document_content {
-                Ok(content.into_bytes())
-            } else {
-                Err(storage_err)
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -553,27 +523,23 @@ pub async fn batch_download(req: &mut Request, depot: &mut Depot, res: &mut Resp
         .compression_method(zip::CompressionMethod::Deflated);
 
     for file_id in &body.file_ids {
-        let (resolved_file_id, file_name, file_path) =
-            match load_accessible_file(&mut conn, file_id, &uid, "viewer").await {
-                Ok(Some(row)) if !row.is_folder && !row.is_trashed => (row.id, row.name, row.path),
-                Ok(Some(_)) => continue,
-                Ok(None) => continue, // Skip files not found or not owned
-                Err(_) => continue,
-            };
-
-        let data = match read_file_with_document_fallback(
-            &mut conn,
-            &state.storage,
-            &resolved_file_id,
-            &file_path,
-        )
-        .await
-        {
-            Ok(d) => d,
-            Err(_) => continue, // Skip unreadable files
+        let file = match load_accessible_file(&mut conn, file_id, &uid, "viewer").await {
+            Ok(Some(row)) if !row.is_folder && !row.is_trashed => row,
+            Ok(_) | Err(AppError::Forbidden(_) | AppError::NotFound(_)) => continue,
+            Err(error) => {
+                render_error(res, error);
+                return;
+            }
         };
-
-        let file_name = StorageService::sanitize_file_name(&file_name);
+        let data = match super::file_content::download(&mut conn, &state.storage, &file).await {
+            Ok((bytes, _)) => bytes,
+            Err(AppError::Storage(_) | AppError::NotFound(_)) => continue,
+            Err(error) => {
+                render_error(res, error);
+                return;
+            }
+        };
+        let file_name = StorageService::sanitize_file_name(&file.name);
         if zip_writer.start_file(&file_name, options).is_ok() {
             let _ = zip_writer.write_all(&data);
         }
@@ -810,13 +776,7 @@ pub async fn batch_duplicate(req: &mut Request, depot: &mut Depot, res: &mut Res
                 return;
             }
         };
-        let data = match read_file_with_document_fallback(
-            &mut conn,
-            &state.storage,
-            &original.id,
-            &original.path,
-        )
-        .await
+        let content = match super::file_content::stored(&mut conn, &state.storage, &original).await
         {
             Ok(data) => data,
             Err(error) => {
@@ -826,9 +786,15 @@ pub async fn batch_duplicate(req: &mut Request, depot: &mut Depot, res: &mut Res
         };
         let copy_name = format!("Copy of {}", original.name);
         let new_file_id = Uuid::new_v4().to_string();
+        let stored_name = if content.native {
+            format!("{new_file_id}.syntra.json")
+        } else {
+            copy_name.clone()
+        };
+        let data = content.bytes;
         let storage_path = match state
             .storage
-            .save_file(&owner_uuid, &copy_name, &data)
+            .save_file(&owner_uuid, &stored_name, &data)
             .await
         {
             Ok(path) => path,
@@ -878,10 +844,24 @@ pub async fn batch_duplicate(req: &mut Request, depot: &mut Depot, res: &mut Res
                             "Source changed; reload before duplicating".into(),
                         ));
                     }
-                    if let Some(parent) = &current.parent_id {
+                    // A grant on a single file does not grant access to its
+                    // siblings. Put the recipient's copy in their private root.
+                    match crate::services::persistence::authorize_including_trashed(
+                        conn, &current, &actor, "editor",
+                    ) {
+                        Ok(()) => {}
+                        Err(AppError::Forbidden(_) | AppError::NotFound(_)) => {
+                            new_file.parent_id = None;
+                            new_file.room_id = None;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    if let Some(parent) = &new_file.parent_id {
                         let parent =
                             diesel::RunQueryDsl::first::<File>(f::files.find(parent), conn)?;
-                        crate::services::persistence::authorize(conn, &parent, &actor, "editor")?;
+                        crate::services::persistence::authorize_destination(
+                            conn, &parent, &actor, "editor",
+                        )?;
                         if !parent.is_folder || parent.room_id != current.room_id {
                             return Err(AppError::Conflict("Destination folder changed".into()));
                         }
@@ -895,8 +875,8 @@ pub async fn batch_duplicate(req: &mut Request, depot: &mut Depot, res: &mut Res
                         match crate::handlers::folders::ensure_available_name(
                             conn,
                             &actor,
-                            current.parent_id.as_deref(),
-                            current.room_id.as_deref(),
+                            new_file.parent_id.as_deref(),
+                            new_file.room_id.as_deref(),
                             &name,
                             None,
                         ) {

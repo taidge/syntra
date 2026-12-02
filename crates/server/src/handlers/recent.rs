@@ -1,170 +1,114 @@
-use chrono::Utc;
 use diesel::prelude::*;
+use diesel::sql_types::{Nullable, Text};
 use horme::RunQueryDsl;
 use salvo::prelude::*;
+use serde::Serialize;
 use syntra_core::dto::{ApiResponse, FileResponse};
 use syntra_core::error::AppError;
-use syntra_core::models::File;
-use syntra_core::schema::files::dsl as f;
 use syntra_core::schema::recent_files::dsl as rf;
+use uuid::Uuid;
 
+use super::file_listing::{ListedFile, SELECT_METADATA, VISIBLE_TO_ACTOR};
 use crate::middleware::auth::get_user_id;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+fn actor(depot: &Depot) -> Result<String, AppError> {
+    get_user_id(depot).ok_or_else(|| AppError::Auth("Not authenticated".into()))
+}
 
-fn file_model_to_response(row: File) -> FileResponse {
-    FileResponse {
-        id: row.id.parse().unwrap_or_default(),
-        name: row.name,
-        mime_type: row.mime_type,
-        size: row.size,
-        owner_id: row.owner_id.parse().unwrap_or_default(),
-        parent_id: row.parent_id.as_deref().and_then(|s| s.parse().ok()),
-        is_folder: row.is_folder,
-        is_trashed: row.is_trashed,
-        trashed_at: row
-            .trashed_at
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc)),
-        created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-        shared_with_count: 0,
-        document_id: None,
+fn respond<T: Serialize + Send>(res: &mut Response, result: Result<T, AppError>) {
+    match result {
+        Ok(data) => res.render(Json(ApiResponse::ok(data))),
+        Err(error) => {
+            res.status_code(
+                StatusCode::from_u16(error.status_code())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            );
+            res.render(Json(ApiResponse::<()>::err(error.to_response())));
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// GET /recent
-// ---------------------------------------------------------------------------
+#[derive(QueryableByName)]
+struct RecentRow {
+    #[diesel(embed)]
+    file: ListedFile,
+    #[diesel(sql_type = Nullable<Text>)]
+    accessed_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RecentFileResponse {
+    #[serde(flatten)]
+    file: FileResponse,
+    accessed_at: Option<String>,
+}
 
 #[handler]
 pub async fn list_recent(depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
-    let uid = match get_user_id(depot) {
-        Some(val) => val,
-        None => {
-            res.status_code(StatusCode::UNAUTHORIZED);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth("Not authenticated".into()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    // Get recent file IDs ordered by accessed_at DESC, limit 50.
-    let recent_file_ids: Vec<String> = match rf::recent_files
-        .filter(rf::user_id.eq(&uid))
-        .order(rf::accessed_at.desc())
-        .limit(50)
-        .select(rf::file_id)
-        .load::<String>(&mut conn)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    if recent_file_ids.is_empty() {
-        res.status_code(StatusCode::OK);
-        res.render(Json(ApiResponse::ok(Vec::<FileResponse>::new())));
-        return;
+    let result = async {
+        let uid = actor(depot)?;
+        let rows = diesel::sql_query(format!(
+            "SELECT files.*, strftime('%Y-%m-%dT%H:%M:%fZ', r.accessed_at) AS accessed_at
+             FROM ({SELECT_METADATA}) AS files JOIN recent_files r ON r.file_id = files.id
+             WHERE r.user_id = ?1 AND files.is_trashed = 0 AND files.is_folder = 0 AND {VISIBLE_TO_ACTOR}
+             ORDER BY julianday(r.accessed_at) DESC, r.rowid DESC LIMIT 50"
+        ))
+        .bind::<Text, _>(uid)
+        .load::<RecentRow>(&mut state.db.clone())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RecentFileResponse {
+                file: row.file.into_response(),
+                accessed_at: row.accessed_at,
+            })
+            .collect::<Vec<_>>())
     }
-
-    match f::files
-        .filter(f::id.eq_any(&recent_file_ids))
-        .load::<File>(&mut conn)
-        .await
-    {
-        Ok(rows) => {
-            // Preserve the recent ordering by building a lookup and sorting.
-            let mut file_map: std::collections::HashMap<String, File> =
-                rows.into_iter().map(|row| (row.id.clone(), row)).collect();
-            let mut file_list: Vec<FileResponse> = recent_file_ids
-                .into_iter()
-                .filter_map(|id| file_map.remove(&id))
-                .map(file_model_to_response)
-                .collect();
-            for r in &mut file_list {
-                r.shared_with_count =
-                    crate::handlers::access::count_shares_for_file(&mut conn, &r.id.to_string())
-                        .await;
-            }
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(file_list)));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
-    }
+    .await;
+    respond(res, result);
 }
 
-// ---------------------------------------------------------------------------
-// DELETE /recent
-// ---------------------------------------------------------------------------
+#[handler]
+pub async fn record_recent(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let state = crate::require_app_state!(depot, res);
+    let result = async {
+        let uid = actor(depot)?;
+        let file_id = req
+            .param::<Uuid>("file_id")
+            .ok_or_else(|| AppError::Validation("Invalid file ID".into()))?;
+        // Advance the rowid on every visit to break ties between opens in the same millisecond.
+        let recorded = diesel::sql_query(format!(
+            "INSERT INTO recent_files(id, user_id, file_id, accessed_at)
+             SELECT ?3, ?1, files.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM files
+             WHERE files.id = ?2 AND files.is_trashed = 0 AND files.is_folder = 0 AND {VISIBLE_TO_ACTOR}
+             ON CONFLICT(user_id, file_id) DO UPDATE SET
+                 accessed_at = excluded.accessed_at, rowid = excluded.rowid"
+        ))
+        .bind::<Text, _>(uid)
+        .bind::<Text, _>(file_id.to_string())
+        .bind::<Text, _>(Uuid::new_v4().to_string())
+        .execute(&mut state.db.clone())
+        .await?;
+        if recorded == 0 {
+            return Err(AppError::NotFound("File not found".into()));
+        }
+        Ok(serde_json::json!({ "file_id": file_id }))
+    }
+    .await;
+    respond(res, result);
+}
 
 #[handler]
 pub async fn clear_recent(depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
-    let uid = match get_user_id(depot) {
-        Some(val) => val,
-        None => {
-            res.status_code(StatusCode::UNAUTHORIZED);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth("Not authenticated".into()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    match diesel::delete(rf::recent_files.filter(rf::user_id.eq(&uid)))
-        .execute(&mut conn)
-        .await
-    {
-        Ok(count) => {
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(
-                serde_json::json!({ "message": "Recent files cleared", "count": count }),
-            )));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
+    let result = async {
+        let uid = actor(depot)?;
+        let count = diesel::delete(rf::recent_files.filter(rf::user_id.eq(uid)))
+            .execute(&mut state.db.clone())
+            .await?;
+        Ok(serde_json::json!({ "message": "Recent files cleared", "count": count }))
     }
+    .await;
+    respond(res, result);
 }

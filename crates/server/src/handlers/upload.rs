@@ -224,7 +224,7 @@ pub async fn create_upload_session(req: &mut Request, depot: &mut Depot, res: &m
                     if !parent.is_folder || parent.room_id != new_session.room_id {
                         return Err(AppError::Conflict("Upload destination changed".into()));
                     }
-                    crate::services::persistence::authorize(
+                    crate::services::persistence::authorize_destination(
                         conn,
                         &parent,
                         &new_session.user_id,
@@ -889,7 +889,9 @@ async fn complete_upload_work(
                     if !parent.is_folder || parent.room_id != room {
                         return Err(AppError::Conflict("Upload destination changed".into()));
                     }
-                    crate::services::persistence::authorize(conn, &parent, &uid, "editor")?;
+                    crate::services::persistence::authorize_destination(
+                        conn, &parent, &uid, "editor",
+                    )?;
                 } else if let Some(room_id) = &room {
                     crate::services::persistence::authorize_room(conn, room_id, &uid, "editor")?;
                 }

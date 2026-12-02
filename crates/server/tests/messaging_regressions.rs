@@ -1507,3 +1507,411 @@ struct ReceiptCount {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     count: i64,
 }
+
+async fn status(request: reqwest::RequestBuilder) -> u16 {
+    request.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn directed_shares_control_read_write_and_live_collaboration() {
+    let server = TestServer::new().await;
+    let (owner, _) = server
+        .register("grantor", "grantor@test.com", "password123")
+        .await;
+    let (member, registration) = server
+        .register("recipient", "recipient@test.com", "password123")
+        .await;
+    let recipient = registration["data"]["user"]["id"].as_str().unwrap();
+    let (doc, file, _) = server
+        .create_document(&owner, "Private budget", "writer", None)
+        .await;
+    let share = create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({
+            "file_id": file, "shared_with_user_id": recipient, "permission": "read"
+        }),
+    )
+    .await;
+    let share_url = server.url(&format!("/api/v1/shares/{}", share["id"].as_str().unwrap()));
+    let download = server.url(&format!("/api/v1/files/{file}/download"));
+    let save = server.url(&format!("/api/v1/documents/{doc}"));
+    let initial = get_document(&server, &member, &doc).await;
+    assert_eq!(
+        status(server.client.get(&download).bearer_auth(&member)).await,
+        200
+    );
+    assert_eq!(
+        status(
+            server
+                .client
+                .put(&save)
+                .bearer_auth(&member)
+                .json(&json!({"content":initial["content"],"expected_version":1}))
+        )
+        .await,
+        403
+    );
+    assert_eq!(
+        status(
+            server
+                .client
+                .put(&share_url)
+                .bearer_auth(&owner)
+                .json(&json!({"permission":"write"}))
+        )
+        .await,
+        200
+    );
+    let mut socket = connect(&server, &doc, &member).await;
+    let (base, version) = snapshot(&mut socket).await;
+    let edit = replacement(&base, version, "Recipient edited the file");
+    send_operation(&mut socket, &edit).await;
+    ack(&mut socket, &edit).await;
+    assert_eq!(
+        get_document(&server, &owner, &doc).await["version"],
+        version + 1
+    );
+
+    assert_eq!(
+        status(
+            server
+                .client
+                .put(&share_url)
+                .bearer_auth(&owner)
+                .json(&json!({"expires_at":"2000-01-01T00:00:00Z"}))
+        )
+        .await,
+        200
+    );
+    assert_revoked(&mut socket, version + 1).await;
+    assert_eq!(
+        status(server.client.get(&download).bearer_auth(&member)).await,
+        403
+    );
+    assert_eq!(
+        status(server.client.delete(&share_url).bearer_auth(&owner)).await,
+        200
+    );
+
+    let group = create(
+        &server,
+        &owner,
+        "/api/v1/groups",
+        json!({"name":"Reviewers"}),
+    )
+    .await;
+    let group_id = group["id"].as_str().unwrap();
+    let members = format!("/api/v1/groups/{group_id}/members");
+    let group_share = create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({
+            "file_id":file, "shared_with_group_id":group_id, "permission":"write"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status(server.client.get(&download).bearer_auth(&member)).await,
+        403
+    );
+    create(&server, &owner, &members, json!({"user_id":recipient})).await;
+    let updated = get_document(&server, &member, &doc).await;
+    rest_save(&server, &member, &doc, &updated["content"], version + 1).await;
+    assert_eq!(
+        status(
+            server
+                .client
+                .delete(server.url(&format!("{members}/{recipient}")))
+                .bearer_auth(&owner)
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        status(server.client.get(&download).bearer_auth(&member)).await,
+        403
+    );
+    create(&server, &owner, &members, json!({"user_id":recipient})).await;
+    assert_eq!(
+        status(
+            server
+                .client
+                .delete(server.url(&format!(
+                    "/api/v1/shares/{}",
+                    group_share["id"].as_str().unwrap()
+                )))
+                .bearer_auth(&owner)
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        status(server.client.get(&save).bearer_auth(&member)).await,
+        404
+    );
+    create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({
+            "file_id":file, "shared_with_group_id":group_id, "permission":"read"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status(
+            server
+                .client
+                .delete(server.url(&format!("/api/v1/groups/{group_id}")))
+                .bearer_auth(&owner)
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        status(server.client.get(save).bearer_auth(&member)).await,
+        404
+    );
+}
+
+#[tokio::test]
+async fn notification_preferences_control_real_comment_and_share_events() {
+    let server = TestServer::new().await;
+    let (owner, owner_registration) = server
+        .register("notices", "notices@test.com", "password123")
+        .await;
+    let (member, member_registration) = server
+        .register("colleague", "colleague@test.com", "password123")
+        .await;
+    let owner_id = owner_registration["data"]["user"]["id"].as_str().unwrap();
+    let member_id = member_registration["data"]["user"]["id"].as_str().unwrap();
+    let (doc, file, _) = server
+        .create_document(&owner, "Notes", "writer", None)
+        .await;
+    let mut comments = server.notifications.subscribe(owner_id).await;
+    let mut shares = server.notifications.subscribe(member_id).await;
+    for enabled in [false, true] {
+        for (actor, event_type) in [(&owner, "comment"), (&member, "share")] {
+            let response = server
+                .client
+                .put(server.url(&format!("/api/v1/notification-preferences/{event_type}")))
+                .bearer_auth(actor)
+                .json(&json!({"enabled":enabled}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+        }
+        create(
+            &server,
+            &owner,
+            "/api/v1/shares",
+            json!({"file_id":file,"shared_with_user_id":member_id,"permission":"read"}),
+        )
+        .await;
+        create(
+            &server,
+            &member,
+            &format!("/api/v1/documents/{doc}/comments"),
+            json!({"content":"Please review"}),
+        )
+        .await;
+        for (actor, event_type, receiver) in [
+            (&owner, "comment", &mut comments),
+            (&member, "share", &mut shares),
+        ] {
+            let history: Value = server
+                .client
+                .get(server.url("/api/v1/notifications"))
+                .bearer_auth(actor)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let notifications = history["data"].as_array().unwrap();
+            let count = notifications
+                .iter()
+                .filter(|row| row["notification_type"] == event_type)
+                .count();
+            assert_eq!(count, usize::from(enabled));
+            if enabled {
+                let event: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+                assert_eq!(event["notification_type"], event_type);
+                if event_type == "share" {
+                    assert_eq!(event["link"], format!("/documents/{doc}"));
+                }
+            } else {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn directed_folder_and_file_grants_follow_individual_items_through_trash() {
+    let server = TestServer::new().await;
+    let (owner, _) = server
+        .register("folderowner", "folderowner@test.com", "password123")
+        .await;
+    let (reader, registration) = server
+        .register("folderreader", "folderreader@test.com", "password123")
+        .await;
+    let recipient = registration["data"]["user"]["id"].as_str().unwrap();
+    let (folder, _) = server.create_folder(&owner, "Budget", None).await;
+    let (doc, file, _) = server
+        .create_document(&owner, "Approved", "writer", Some(&folder))
+        .await;
+    server
+        .create_document(&owner, "Private draft", "writer", Some(&folder))
+        .await;
+    let children = server.url(&format!("/api/v1/folders/{folder}/children"));
+    create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({"file_id":file, "shared_with_user_id":recipient, "permission":"read"}),
+    )
+    .await;
+    assert_eq!(
+        status(server.client.get(&children).bearer_auth(&reader)).await,
+        404
+    );
+    create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({"file_id":folder, "shared_with_user_id":recipient, "permission":"write"}),
+    )
+    .await;
+    let listed: Value = server
+        .client
+        .get(&children)
+        .bearer_auth(&reader)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = listed["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], file);
+    let add_child = server
+        .client
+        .post(server.url("/api/v1/documents"))
+        .bearer_auth(&reader)
+        .json(&json!({"name":"New child","document_type":"writer","parent_id":folder}));
+    assert_eq!(status(add_child).await, 403);
+    let rename = server
+        .client
+        .put(server.url(&format!("/api/v1/folders/{folder}")))
+        .bearer_auth(&reader)
+        .json(&json!({"name":"Updated budget"}));
+    assert_eq!(status(rename).await, 200);
+    let public_folder = server
+        .client
+        .post(server.url("/api/v1/shares"))
+        .bearer_auth(&owner)
+        .json(&json!({"file_id":folder,"permission":"read"}));
+    assert_eq!(status(public_folder).await, 400);
+
+    let source = server.url(&format!("/api/v1/documents/{doc}"));
+    let trash = server.url(&format!("/api/v1/folders/{folder}"));
+    assert_eq!(
+        status(server.client.delete(&trash).bearer_auth(&owner)).await,
+        200
+    );
+    assert_eq!(
+        status(server.client.get(&source).bearer_auth(&reader)).await,
+        404
+    );
+    assert_eq!(
+        status(server.client.get(&children).bearer_auth(&reader)).await,
+        404
+    );
+    assert_eq!(
+        status(
+            server
+                .client
+                .post(server.url(&format!("/api/v1/trash/{folder}/restore")))
+                .bearer_auth(&owner)
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        status(server.client.get(&source).bearer_auth(&reader)).await,
+        200
+    );
+    let item = server.url(&format!("/api/v1/files/{file}"));
+    create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({
+            "file_id":file, "shared_with_user_id":recipient, "permission":"write"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status(server.client.delete(&item).bearer_auth(&reader)).await,
+        403
+    );
+    create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({
+            "file_id":file, "shared_with_user_id":recipient, "permission":"admin"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status(server.client.delete(&item).bearer_auth(&reader)).await,
+        200
+    );
+    assert_eq!(
+        status(server.client.get(&source).bearer_auth(&reader)).await,
+        404
+    );
+    assert_eq!(
+        status(
+            server
+                .client
+                .post(server.url(&format!("/api/v1/trash/{file}/restore")))
+                .bearer_auth(&owner)
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        status(server.client.delete(&trash).bearer_auth(&owner)).await,
+        200
+    );
+    assert_eq!(
+        status(
+            server
+                .client
+                .delete(server.url(&format!("/api/v1/trash/{folder}")))
+                .bearer_auth(&owner)
+        )
+        .await,
+        200
+    );
+    assert_eq!(
+        status(server.client.get(source).bearer_auth(&reader)).await,
+        404
+    );
+}

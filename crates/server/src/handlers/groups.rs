@@ -428,6 +428,14 @@ pub async fn delete_group(req: &mut Request, depot: &mut Depot, res: &mut Respon
     };
 
     let deletion: Result<usize, AppError> = horme::transaction(&mut conn, async |conn| {
+        use syntra_core::schema::shares::dsl as shares;
+        let owned_group = g::groups
+            .filter(g::id.eq(&group_id_param))
+            .filter(g::created_by.eq(&uid))
+            .select(g::id.nullable());
+        diesel::delete(shares::shares.filter(shares::shared_with_group.eq_any(owned_group)))
+            .execute(conn)
+            .await?;
         diesel::delete(
             gm::group_members.filter(
                 gm::group_id.eq_any(

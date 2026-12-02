@@ -138,6 +138,7 @@ impl WopiSession {
         &self,
         source: &syntra_core::models::File,
         lock_token: Option<&str>,
+        relative: bool,
     ) -> Result<WopiWriteAuthorization, AppError> {
         if source.id != self.file_id {
             return Err(AppError::Forbidden("WOPI source binding mismatch".into()));
@@ -147,6 +148,7 @@ impl WopiSession {
             source_parent: source.parent_id.clone(),
             source_room: source.room_id.clone(),
             source_lock: lock_token.map(str::to_owned),
+            relative,
         })
     }
 }
@@ -157,6 +159,7 @@ pub struct WopiWriteAuthorization {
     source_parent: Option<String>,
     source_room: Option<String>,
     source_lock: Option<String>,
+    relative: bool,
 }
 
 impl WopiWriteAuthorization {
@@ -169,6 +172,14 @@ impl WopiWriteAuthorization {
         conn: &mut diesel::SqliteConnection,
     ) -> Result<(), AppError> {
         let source = self.session.authorized_source_in_transaction(conn)?;
+        if self.relative {
+            crate::services::persistence::authorize_including_trashed(
+                conn,
+                &source,
+                &self.session.user_id,
+                "editor",
+            )?;
+        }
         if source.parent_id != self.source_parent || source.room_id != self.source_room {
             return Err(AppError::Conflict(
                 "File moved; reload before saving".into(),

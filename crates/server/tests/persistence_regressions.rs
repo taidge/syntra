@@ -1839,3 +1839,212 @@ async fn cancelling_a_staged_s3_write_retains_capacity_until_the_real_worker_ret
     wait_for_gc(&server, &path).await;
     assert_eq!(semaphore.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn edited_office_downloads_and_copies_deliver_standard_parts() {
+    use std::io::{Cursor, Read};
+    use syntra_export::ExportFormat;
+
+    fn assert_marker(bytes: &[u8], standard_parts: &[&str], marker: &str) {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("Office ZIP package");
+        assert!(archive.by_name("[Content_Types].xml").is_ok());
+        let mut visible_xml = String::new();
+        for part in standard_parts {
+            if let Ok(mut xml) = archive.by_name(part) {
+                xml.read_to_string(&mut visible_xml).unwrap();
+            }
+        }
+        assert!(
+            visible_xml.contains(marker),
+            "missing edited text in {standard_parts:?}"
+        );
+    }
+
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("delivery", "delivery@test.com", "password123")
+        .await;
+    let formats: &[(ExportFormat, &[u8], &[&str])] = &[
+        (
+            ExportFormat::Docx,
+            include_bytes!("../../export/tests/fixtures/render-audit.docx"),
+            &["word/document.xml"],
+        ),
+        (
+            ExportFormat::Xlsx,
+            include_bytes!("../../export/tests/fixtures/render-audit.xlsx"),
+            &["xl/sharedStrings.xml", "xl/worksheets/sheet1.xml"],
+        ),
+        (
+            ExportFormat::Pptx,
+            include_bytes!("../../export/tests/fixtures/render-audit.pptx"),
+            &["ppt/notesSlides/notesSlide1.xml"],
+        ),
+    ];
+    for &(format, original, parts) in formats {
+        let name = format!("review.{}", format.extension());
+        let file_part = reqwest::multipart::Part::bytes(original.to_vec())
+            .file_name(name.clone())
+            .mime_str(format.mime_type())
+            .unwrap();
+        let uploaded: Value = server
+            .client
+            .post(server.url("/api/v1/files/upload"))
+            .bearer_auth(&token)
+            .multipart(reqwest::multipart::Form::new().part("file", file_part))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let file = uploaded["data"]["id"].as_str().unwrap();
+        let doc = uploaded["data"]["document_id"].as_str().unwrap();
+        let snapshot = document(&server, &token, doc).await;
+        let marker = format!("Changed-{}-content", format.extension());
+        let model = match format {
+            ExportFormat::Docx => {
+                syntra_doc_engine::writer::writer_content_with_text(&snapshot["content"], &marker)
+            }
+            ExportFormat::Xlsx => {
+                let mut model: syntra_doc_engine::Workbook =
+                    serde_json::from_value(snapshot["content"].clone()).unwrap();
+                model.sheets[0].set_cell(
+                    0,
+                    0,
+                    syntra_doc_engine::calc::CellValue::Text(marker.clone()),
+                );
+                serde_json::to_value(model).unwrap()
+            }
+            ExportFormat::Pptx => {
+                let mut model = snapshot["content"].clone();
+                model["slides"][0]["notes"] = json!(marker);
+                model
+            }
+            _ => unreachable!(),
+        };
+        server
+            .client
+            .put(server.url(&format!("/api/v1/documents/{doc}")))
+            .bearer_auth(&token)
+            .json(&json!({"expected_version":snapshot["version"],"content":model}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let share: Value = server
+            .client
+            .post(server.url("/api/v1/shares"))
+            .bearer_auth(&token)
+            .json(&json!({"file_id":file,"permission":"read"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let copies: Value = server
+            .client
+            .post(server.url("/api/v1/files/batch/duplicate"))
+            .bearer_auth(&token)
+            .json(&json!({"file_ids":[file]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let copy = copies["data"]["new_file_ids"][0].as_str().unwrap();
+        for request in [
+            server
+                .client
+                .get(server.url(&format!("/api/v1/files/{file}/download")))
+                .bearer_auth(&token),
+            server
+                .client
+                .get(server.url(&format!("/api/v1/files/{copy}/download")))
+                .bearer_auth(&token),
+            server.client.get(server.url(&format!(
+                "/api/v1/public/shares/{}",
+                share["data"]["public_token"].as_str().unwrap()
+            ))),
+        ] {
+            let response = request.send().await.unwrap().error_for_status().unwrap();
+            assert_eq!(response.headers()["content-type"], format.mime_type());
+            assert_marker(&response.bytes().await.unwrap(), parts, &marker);
+        }
+        let bytes = server
+            .client
+            .post(server.url("/api/v1/files/batch/download"))
+            .bearer_auth(&token)
+            .json(&json!({"file_ids":[file]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut archived = Vec::new();
+        zip.by_name(&name)
+            .unwrap()
+            .read_to_end(&mut archived)
+            .unwrap();
+        assert_marker(&archived, parts, &marker);
+        if format == ExportFormat::Docx {
+            // Older duplicates saved native JSON under their visible .docx name.
+            let legacy = "legacy/Copy of review.docx";
+            server
+                .state
+                .storage
+                .write_file(
+                    legacy,
+                    &serde_json::to_vec(&model).unwrap(),
+                    "application/octet-stream",
+                )
+                .await
+                .unwrap();
+            sql(
+                &server,
+                format!("UPDATE files SET path='{legacy}' WHERE id='{copy}'"),
+            )
+            .await;
+            let restored = server
+                .client
+                .get(server.url(&format!("/api/v1/files/{copy}/download")))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_marker(&restored, parts, &marker);
+        }
+        let source = server
+            .client
+            .get(server.url(&format!("/api/v1/files/{file}/download?original=true")))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(source.as_ref(), original);
+    }
+}

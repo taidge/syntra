@@ -8,7 +8,6 @@ use uuid::Uuid;
 use syntra_core::dto::{ApiResponse, CreateFolderRequest, FileResponse};
 use syntra_core::error::AppError;
 use syntra_core::models::{File, NewFile};
-use syntra_core::schema::documents::dsl as d;
 use syntra_core::schema::files::dsl as f;
 
 use crate::handlers::access::{
@@ -69,8 +68,8 @@ pub async fn trash_file_tree(
             let mut active_ids = Vec::new();
             for id in &ids {
                 let file = load_existing_file(conn, id)?;
-                crate::services::persistence::authorize_including_trashed(
-                    conn, &file, &user, "editor",
+                crate::services::persistence::authorize_with_grant_role(
+                    conn, &file, &user, "editor", "admin",
                 )?;
                 crate::services::persistence::check_file_lock(conn, id, &user, None)?;
                 if !file.is_trashed {
@@ -135,7 +134,7 @@ pub async fn move_file_tree(
                     "Target must be an active folder".into(),
                 ));
             }
-            crate::services::persistence::authorize(conn, &target, &user, "editor")?;
+            crate::services::persistence::authorize_destination(conn, &target, &user, "editor")?;
             let role = if source.room_id == target.room_id {
                 "editor"
             } else {
@@ -227,21 +226,6 @@ pub(crate) fn ensure_available_name(
 // ---------------------------------------------------------------------------
 // POST /folders
 // ---------------------------------------------------------------------------
-
-async fn document_id_for_file(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    file_id: &str,
-) -> Option<Uuid> {
-    d::documents
-        .filter(d::file_id.eq(file_id))
-        .select(d::id)
-        .first::<String>(conn)
-        .await
-        .optional()
-        .ok()
-        .flatten()
-        .and_then(|id| id.parse().ok())
-}
 
 #[handler]
 pub async fn create_folder(req: &mut Request, depot: &mut Depot, res: &mut Response) {
@@ -379,7 +363,7 @@ pub async fn create_folder(req: &mut Request, depot: &mut Depot, res: &mut Respo
                             "Parent folder changed; reload before creating".into(),
                         ));
                     }
-                    crate::services::persistence::authorize(
+                    crate::services::persistence::authorize_destination(
                         conn,
                         &parent,
                         &new_file.owner_id,
@@ -464,27 +448,13 @@ pub async fn get_folder(req: &mut Request, depot: &mut Depot, res: &mut Response
     };
 
     match load_accessible_folder(&mut conn, &folder_id_param, &uid, "viewer").await {
-        Ok(Some(row)) => {
-            let shared_with_count =
-                crate::handlers::access::count_shares_for_file(&mut conn, &row.id).await;
-            let resp = FileResponse {
-                id: row.id.parse().unwrap_or_default(),
-                name: row.name,
-                mime_type: None,
-                size: 0,
-                owner_id: uid.parse().unwrap_or_default(),
-                parent_id: row.parent_id.as_deref().and_then(|s| s.parse().ok()),
-                is_folder: true,
-                is_trashed: row.is_trashed,
-                trashed_at: None,
-                created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
-                updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-                shared_with_count,
-                document_id: None,
-            };
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(resp)));
-        }
+        Ok(Some(_)) => match super::file_listing::get(&mut conn, &folder_id_param, &uid).await {
+            Ok(folder) => {
+                res.status_code(StatusCode::OK);
+                res.render(Json(ApiResponse::ok(folder)));
+            }
+            Err(error) => render_error(res, error),
+        },
         Ok(None) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
@@ -534,75 +504,24 @@ pub async fn list_folder_children(req: &mut Request, depot: &mut Depot, res: &mu
         }
     };
 
-    let folder = match load_accessible_folder(&mut conn, &folder_id_param, &uid, "viewer").await {
-        Ok(Some(row)) => row,
+    match load_accessible_folder(&mut conn, &folder_id_param, &uid, "viewer").await {
+        Ok(Some(_)) => {}
         Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::NotFound("Folder not found".into()).to_response(),
-            )));
+            render_error(res, AppError::NotFound("Folder not found".into()));
             return;
         }
-        Err(e) => {
-            res.status_code(StatusCode::FORBIDDEN);
-            res.render(Json(ApiResponse::<()>::err(e.to_response())));
+        Err(error) => {
+            render_error(res, error);
             return;
         }
-    };
-
-    let mut query = f::files
-        .into_boxed()
-        .filter(f::parent_id.eq(&folder_id_param))
-        .filter(f::is_trashed.eq(false))
-        .order((f::is_folder.desc(), f::name.asc()));
-
-    if folder.room_id.is_none() {
-        query = query.filter(f::owner_id.eq(&uid));
     }
-
-    match query.load::<File>(&mut conn).await {
-        Ok(rows) => {
-            let mut children = Vec::with_capacity(rows.len());
-            for row in rows {
-                if authorize_file_access(&mut conn, &row, &uid, "viewer")
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                let document_id = document_id_for_file(&mut conn, &row.id).await;
-                let shared_with_count =
-                    crate::handlers::access::count_shares_for_file(&mut conn, &row.id).await;
-                children.push(FileResponse {
-                    id: row.id.parse().unwrap_or_default(),
-                    name: row.name,
-                    mime_type: row.mime_type,
-                    size: row.size,
-                    owner_id: row.owner_id.parse().unwrap_or_default(),
-                    parent_id: row.parent_id.as_deref().and_then(|s| s.parse().ok()),
-                    is_folder: row.is_folder,
-                    is_trashed: row.is_trashed,
-                    trashed_at: row
-                        .trashed_at
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|d| d.with_timezone(&Utc)),
-                    created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
-                    updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-                    shared_with_count,
-                    document_id,
-                });
-            }
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(children)));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
-    }
+    super::file_listing::render_collection(
+        &state.db,
+        &uid,
+        super::file_listing::Collection::Children(&folder_id_param),
+        res,
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------

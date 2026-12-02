@@ -75,7 +75,7 @@ pub struct NewUser {
 // ---------------------------------------------------------------------------
 
 /// A file or folder stored in the virtual filesystem.
-#[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable, QueryableByName)]
 #[diesel(table_name = crate::schema::files)]
 pub struct File {
     pub id: String,

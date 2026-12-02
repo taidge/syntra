@@ -6,12 +6,11 @@ use salvo::prelude::*;
 use uuid::Uuid;
 
 use syntra_core::dto::{
-    AddRoomMemberRequest, ApiResponse, CreateRoomRequest, FileResponse, RoomMemberResponse,
-    RoomResponse, UpdateRoomRequest,
+    AddRoomMemberRequest, ApiResponse, CreateRoomRequest, RoomMemberResponse, RoomResponse,
+    UpdateRoomRequest,
 };
 use syntra_core::error::AppError;
-use syntra_core::models::{File, NewRoom, NewRoomMember, Room, RoomType};
-use syntra_core::schema::files::dsl as f;
+use syntra_core::models::{NewRoom, NewRoomMember, Room, RoomType};
 use syntra_core::schema::room_members::dsl as rm;
 use syntra_core::schema::rooms::dsl as r;
 use syntra_core::schema::users::dsl as u;
@@ -76,28 +75,6 @@ fn room_model_to_response(row: Room, member_count: u32) -> RoomResponse {
         member_count,
         created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-    }
-}
-
-fn file_model_to_response(row: File) -> FileResponse {
-    FileResponse {
-        id: row.id.parse().unwrap_or_default(),
-        name: row.name,
-        mime_type: row.mime_type,
-        size: row.size,
-        owner_id: row.owner_id.parse().unwrap_or_default(),
-        parent_id: row.parent_id.as_deref().and_then(|s| s.parse().ok()),
-        is_folder: row.is_folder,
-        is_trashed: row.is_trashed,
-        trashed_at: row
-            .trashed_at
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc)),
-        created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-        shared_with_count: 0,
-        document_id: None,
     }
 }
 
@@ -992,38 +969,13 @@ pub async fn list_room_files(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     }
 
-    match f::files
-        .filter(f::room_id.eq(&room_id_param))
-        .filter(f::is_trashed.eq(false))
-        .order((f::is_folder.desc(), f::name.asc()))
-        .load::<File>(&mut conn)
-        .await
-    {
-        Ok(rows) => {
-            let mut file_list = Vec::with_capacity(rows.len());
-            for row in rows {
-                if crate::handlers::access::authorize_file_access(&mut conn, &row, &uid, "viewer")
-                    .await
-                    .is_ok()
-                {
-                    file_list.push(file_model_to_response(row));
-                }
-            }
-            for r in &mut file_list {
-                r.shared_with_count =
-                    crate::handlers::access::count_shares_for_file(&mut conn, &r.id.to_string())
-                        .await;
-            }
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(file_list)));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
-    }
+    super::file_listing::render_collection(
+        &state.db,
+        &uid,
+        super::file_listing::Collection::Room(&room_id_param),
+        res,
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------

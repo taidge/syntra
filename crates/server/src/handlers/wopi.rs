@@ -15,7 +15,7 @@ use syntra_core::schema::file_locks::dsl as fl;
 use syntra_core::schema::files::dsl as f;
 use syntra_core::schema::users::dsl as u;
 
-use crate::handlers::access::{authorize_file_access, load_accessible_file};
+use crate::handlers::access::{file_access_is_native, load_accessible_file};
 use crate::services::StorageBackend;
 use crate::services::wopi_sessions::{
     WopiSession, validate_active_jwt_session, validate_session_hash,
@@ -388,7 +388,8 @@ async fn save_file_bytes(
             "A folder already uses the requested target name".into(),
         ));
     }
-    let authorization = session.write_authorization(source, Some(lock_token))?;
+    let authorization =
+        session.write_authorization(source, Some(lock_token), source.id != file_row.id)?;
     let actor_id = session.user_id.as_str();
     let linked_document = d::documents
         .filter(d::file_id.eq(&file_row.id))
@@ -976,9 +977,15 @@ pub async fn check_file_info(req: &mut Request, depot: &mut Depot, res: &mut Res
     let base_file_name = file_row.name.clone();
     let owner_id = file_row.owner_id.clone();
     let version = file_row.updated_at.clone();
-    let can_write = authorize_file_access(&mut conn, &file_row, &uid, "editor")
-        .await
-        .is_ok();
+    let (can_write, can_write_relative) =
+        match file_access_is_native(&mut conn, &file_row, &uid, "editor").await {
+            Ok(native) => (true, native),
+            Err(AppError::Forbidden(_) | AppError::NotFound(_)) => (false, false),
+            Err(error) => {
+                render_wopi_error(res, error);
+                return;
+            }
+        };
 
     let info = serde_json::json!({
         "BaseFileName": base_file_name.clone(),
@@ -992,7 +999,7 @@ pub async fn check_file_info(req: &mut Request, depot: &mut Depot, res: &mut Res
         "ReadOnly": !can_write,
         "UserCanWrite": can_write,
         "UserCanRename": can_write,
-        "UserCanNotWriteRelative": !can_write,
+        "UserCanNotWriteRelative": !can_write_relative,
         "SupportsLocks": true,
         "SupportsGetLock": true,
         "SupportsUpdate": true,
@@ -1262,6 +1269,12 @@ pub async fn wopi_file_operation(req: &mut Request, depot: &mut Depot, res: &mut
             }
         },
         "PUT_RELATIVE" => {
+            if let Err(error) =
+                super::access::authorize_namespace(&mut conn, &file_row, &uid, "editor").await
+            {
+                render_wopi_error(res, error);
+                return;
+            }
             match load_active_lock(&mut conn, &file_row.id).await {
                 Ok(Some(existing_lock)) if existing_lock.lock_token != request_lock => {
                     render_lock_conflict(res, &existing_lock.lock_token, "Lock mismatch");
@@ -1456,7 +1469,9 @@ pub async fn wopi_file_operation(req: &mut Request, depot: &mut Depot, res: &mut
                         session.validate_write_in_transaction(conn)?;
                         let current =
                             diesel::RunQueryDsl::first::<File>(f::files.find(&original.id), conn)?;
-                        crate::services::persistence::authorize(conn, &current, &actor, "editor")?;
+                        crate::services::persistence::authorize_including_trashed(
+                            conn, &current, &actor, "editor",
+                        )?;
                         crate::services::persistence::check_file_lock(
                             conn,
                             &current.id,

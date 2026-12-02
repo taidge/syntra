@@ -11,7 +11,7 @@ use syntra_core::models::{File, NewShare, SharePermission};
 use syntra_core::schema::files::dsl as f;
 use syntra_core::schema::shares::dsl as s;
 
-use crate::handlers::access::{authorize_file_access, load_accessible_file};
+use crate::handlers::access::authorize_namespace;
 use crate::middleware::auth::get_user_id;
 use crate::services::StorageService;
 
@@ -49,10 +49,26 @@ async fn authorize_share_management(
     } else {
         "editor"
     };
-    match load_accessible_file(conn, &file_id, user_id, role).await? {
-        Some(file) if !file.is_trashed => Ok(()),
-        _ => Err(AppError::NotFound("File not found".into())),
-    }
+    load_shareable_file(conn, &file_id, user_id, role)
+        .await
+        .map(|_| ())
+}
+
+async fn load_shareable_file(
+    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    file_id: &str,
+    user: &str,
+    role: &str,
+) -> Result<File, AppError> {
+    let file = f::files
+        .find(file_id)
+        .filter(f::is_trashed.eq(false))
+        .first::<File>(conn)
+        .await
+        .optional()?
+        .ok_or_else(|| AppError::NotFound("File not found".into()))?;
+    authorize_namespace(conn, &file, user, role).await?;
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -102,16 +118,34 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
     } else {
         "editor"
     };
-    match load_accessible_file(&mut conn, &body.file_id.to_string(), &uid, required_role).await {
-        Ok(Some(file)) if !file.is_trashed => {}
-        Ok(_) => {
-            render_error(res, AppError::NotFound("File not found".into()));
-            return;
-        }
+    let file = match load_shareable_file(&mut conn, &body.file_id.to_string(), &uid, required_role)
+        .await
+    {
+        Ok(file) => file,
         Err(error) => {
             render_error(res, error);
             return;
         }
+    };
+    let targeted = body.shared_with_user_id.is_some() || body.shared_with_group_id.is_some();
+    if file.is_folder && !targeted {
+        render_error(
+            res,
+            AppError::Validation("Choose a file to create a public download link".into()),
+        );
+        return;
+    }
+    if targeted
+        && body
+            .password
+            .as_ref()
+            .is_some_and(|password| !password.is_empty())
+    {
+        render_error(
+            res,
+            AppError::Validation("Passwords apply to public share links".into()),
+        );
+        return;
     }
     if body.shared_with_user_id.is_some() && body.shared_with_group_id.is_some() {
         render_error(
@@ -158,7 +192,7 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let share_id_val = Uuid::new_v4();
     let now = Utc::now();
     let shared_with_str = body.shared_with_user_id.map(|sw| sw.to_string());
-    let pub_token = if body.shared_with_user_id.is_none() && body.shared_with_group_id.is_none() {
+    let pub_token = if !targeted {
         Some(Uuid::new_v4().to_string().replace('-', ""))
     } else {
         None
@@ -223,7 +257,21 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
                     .first::<String>(&mut conn)
                     .await
                     .unwrap_or_else(|_| "Someone".to_string());
-                let file_id = body.file_id.to_string();
+                use syntra_core::schema::documents::dsl as d;
+                let document_id = d::documents
+                    .filter(d::file_id.eq(&file.id))
+                    .select(d::id)
+                    .first::<String>(&mut conn)
+                    .await
+                    .optional()
+                    .unwrap_or(None);
+                let link = if let Some(id) = document_id {
+                    format!("/documents/{id}")
+                } else if file.mime_type.as_deref() == Some("application/pdf") {
+                    format!("/pdf/{}", file.id)
+                } else {
+                    "/files".to_owned()
+                };
                 crate::services::NotificationService::create(
                     &state.db,
                     &state.notifications,
@@ -231,7 +279,7 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
                     "share",
                     "New share",
                     &format!("{from_username} shared a file with you"),
-                    Some(&format!("/files/{file_id}")),
+                    Some(&link),
                 )
                 .await;
             }
@@ -584,12 +632,8 @@ pub async fn list_file_shares(req: &mut Request, depot: &mut Depot, res: &mut Re
         }
     };
 
-    match load_accessible_file(&mut conn, &file_id_param, &uid, "editor").await {
-        Ok(Some(file)) if !file.is_trashed => {}
-        Ok(_) => {
-            render_error(res, AppError::NotFound("File not found".into()));
-            return;
-        }
+    match load_shareable_file(&mut conn, &file_id_param, &uid, "editor").await {
+        Ok(_) => {}
         Err(error) => {
             render_error(res, error);
             return;
@@ -786,7 +830,7 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
     } else {
         "editor"
     };
-    if let Err(error) = authorize_file_access(&mut conn, &file_row, &shared_by, role).await {
+    if let Err(error) = authorize_namespace(&mut conn, &file_row, &shared_by, role).await {
         let error = if matches!(error, AppError::Forbidden(_) | AppError::NotFound(_)) {
             AppError::NotFound("Share is no longer available".into())
         } else {
@@ -795,37 +839,21 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
         render_error(res, error);
         return;
     }
-    let data = match state.storage.read_file(&file_row.path).await {
-        Ok(d) => d,
-        Err(_) => {
-            // Documents are stored as JSON blobs; fall back to the document row.
-            use syntra_core::schema::documents::dsl as d;
-            let content = d::documents
-                .filter(d::file_id.eq(&file_row.id))
-                .select(d::content)
-                .first::<Option<String>>(&mut conn)
-                .await
-                .optional()
-                .ok()
-                .flatten()
-                .flatten();
-            match content {
-                Some(c) => c.into_bytes(),
-                None => {
-                    res.status_code(StatusCode::NOT_FOUND);
-                    res.render(Json(ApiResponse::<()>::err(
-                        AppError::NotFound("Shared file content is unavailable".into())
-                            .to_response(),
-                    )));
-                    return;
-                }
-            }
+    let (data, ct) = match super::file_content::download(&mut conn, &state.storage, &file_row).await
+    {
+        Ok(content) => content,
+        Err(AppError::Storage(_) | AppError::NotFound(_)) => {
+            render_error(
+                res,
+                AppError::NotFound("Shared file content is unavailable".into()),
+            );
+            return;
+        }
+        Err(error) => {
+            render_error(res, error);
+            return;
         }
     };
-
-    let ct = file_row
-        .mime_type
-        .unwrap_or_else(|| "application/octet-stream".to_string());
     res.status_code(StatusCode::OK);
     if let Ok(ct_val) = ct.parse() {
         res.headers_mut().insert("content-type", ct_val);

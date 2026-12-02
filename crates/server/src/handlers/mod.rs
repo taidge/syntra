@@ -32,6 +32,8 @@ pub mod comments;
 pub mod convert;
 pub mod documents;
 pub mod favorites;
+mod file_content;
+mod file_listing;
 pub mod file_locks;
 pub mod file_properties;
 pub mod file_versions;

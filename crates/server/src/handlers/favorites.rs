@@ -4,39 +4,11 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
-use syntra_core::dto::{ApiResponse, FavoriteRequest, FileResponse};
+use syntra_core::dto::{ApiResponse, FavoriteRequest};
 use syntra_core::error::AppError;
-use syntra_core::models::{File, NewFavorite};
 use syntra_core::schema::favorites::dsl as fav;
-use syntra_core::schema::files::dsl as f;
 
 use crate::middleware::auth::get_user_id;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn file_model_to_response(row: File) -> FileResponse {
-    FileResponse {
-        id: row.id.parse().unwrap_or_default(),
-        name: row.name,
-        mime_type: row.mime_type,
-        size: row.size,
-        owner_id: row.owner_id.parse().unwrap_or_default(),
-        parent_id: row.parent_id.as_deref().and_then(|s| s.parse().ok()),
-        is_folder: row.is_folder,
-        is_trashed: row.is_trashed,
-        trashed_at: row
-            .trashed_at
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc)),
-        created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-        shared_with_count: 0,
-        document_id: None,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // POST /favorites
@@ -79,20 +51,25 @@ pub async fn add_favorite(req: &mut Request, depot: &mut Depot, res: &mut Respon
     };
 
     let fav_id_val = Uuid::new_v4();
-    let now = Utc::now();
-
-    let new_fav = NewFavorite {
-        id: fav_id_val.to_string(),
-        user_id: uid.clone(),
-        file_id: body.file_id.to_string(),
-        created_at: now.to_rfc3339(),
-    };
-
-    match diesel::insert_into(fav::favorites)
-        .values(&new_fav)
-        .execute(&mut conn)
-        .await
+    use diesel::sql_types::Text;
+    let visible = super::file_listing::VISIBLE_TO_ACTOR;
+    match diesel::sql_query(format!(
+        "INSERT INTO favorites(id,user_id,file_id,created_at)
+        SELECT ?3,?1,files.id,?4 FROM files WHERE files.id=?2 AND files.is_trashed=0 AND {visible}"
+    ))
+    .bind::<Text, _>(&uid)
+    .bind::<Text, _>(body.file_id.to_string())
+    .bind::<Text, _>(fav_id_val.to_string())
+    .bind::<Text, _>(Utc::now().to_rfc3339())
+    .execute(&mut conn)
+    .await
     {
+        Ok(0) => {
+            res.status_code(StatusCode::NOT_FOUND);
+            res.render(Json(ApiResponse::<()>::err(
+                AppError::NotFound("File not found".into()).to_response(),
+            )));
+        }
         Ok(_) => {
             res.status_code(StatusCode::CREATED);
             res.render(Json(ApiResponse::ok(
@@ -100,10 +77,12 @@ pub async fn add_favorite(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            let error = AppError::from(e);
+            res.status_code(
+                StatusCode::from_u16(error.status_code())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            );
+            res.render(Json(ApiResponse::<()>::err(error.to_response())));
         }
     }
 }
@@ -186,62 +165,11 @@ pub async fn list_favorites(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    // Get favorite file IDs for this user.
-    let fav_file_ids: Vec<String> = match fav::favorites
-        .filter(fav::user_id.eq(&uid))
-        .select(fav::file_id)
-        .order(fav::created_at.desc())
-        .load::<String>(&mut conn)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    if fav_file_ids.is_empty() {
-        res.status_code(StatusCode::OK);
-        res.render(Json(ApiResponse::ok(Vec::<FileResponse>::new())));
-        return;
-    }
-
-    match f::files
-        .filter(f::id.eq_any(&fav_file_ids))
-        .load::<File>(&mut conn)
-        .await
-    {
-        Ok(rows) => {
-            let mut file_list: Vec<FileResponse> =
-                rows.into_iter().map(file_model_to_response).collect();
-            for r in &mut file_list {
-                r.shared_with_count =
-                    crate::handlers::access::count_shares_for_file(&mut conn, &r.id.to_string())
-                        .await;
-            }
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(file_list)));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
-    }
+    super::file_listing::render_collection(
+        &state.db,
+        &uid,
+        super::file_listing::Collection::Favorites,
+        res,
+    )
+    .await;
 }

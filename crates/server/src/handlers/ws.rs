@@ -93,14 +93,7 @@ async fn authorized_once(
                     .first::<File>(conn)
                     .optional()?
                     .ok_or_else(|| AppError::NotFound("Document not found".into()))?;
-                // The prior async ACL did not exclude trashed files. Current
-                // room membership remains required even for a file's owner.
-                crate::services::persistence::authorize_including_trashed(
-                    conn,
-                    &file,
-                    &credential.user_id,
-                    "editor",
-                )
+                crate::services::persistence::authorize(conn, &file, &credential.user_id, "editor")
             })
         })
         .await

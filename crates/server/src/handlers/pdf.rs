@@ -220,7 +220,6 @@ pub async fn get_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 
 async fn commit_pdf(
     state: &AppState,
-    actor: String,
     credential: AuthenticatedCredential,
     request_path: String,
     request_method: salvo::http::Method,
@@ -233,7 +232,7 @@ async fn commit_pdf(
         .parse()
         .map_err(|_| AppError::Validation("Invalid file owner".into()))?;
     let size = bytes.len() as i64;
-    let actor_for_quota = actor.clone();
+    let actor_for_quota = credential.user_id.clone();
     let original_for_quota = original.clone();
     state
         .db
@@ -257,6 +256,7 @@ async fn commit_pdf(
         let _permit = permit;
         conn.immediate_transaction::<_, AppError, _>(|conn| {
             crate::middleware::auth::validate_credential_in_transaction(conn, &credential, &request_method, &request_path)?;
+            let actor = credential.user_id;
             let current = diesel::RunQueryDsl::first::<File>(f::files.find(&original.id), conn)?;
             persistence::authorize(conn, &current, &actor, "editor")?;
             persistence::check_file_lock(conn, &current.id, &actor, None)?;
@@ -289,11 +289,10 @@ async fn commit_pdf(
 pub async fn save_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
     let result = async {
-        let actor = user(depot)?;
         let credential =
             get_credential(depot).ok_or_else(|| AppError::Auth("Not authenticated".into()))?;
         let id = req.param::<String>("id").unwrap_or_default();
-        let original = source(&state, &id, &actor, "editor").await?;
+        let original = source(&state, &id, &credential.user_id, "editor").await?;
         let expected = expected_etag(
             req.headers()
                 .get("if-match")
@@ -345,7 +344,6 @@ pub async fn save_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) 
         }
         commit_pdf(
             &state,
-            actor,
             credential,
             req.uri().path().to_owned(),
             salvo::http::Method::PUT,
@@ -373,11 +371,10 @@ struct RestoreRequest {
 pub async fn restore_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
     let result = async {
-        let actor = user(depot)?;
         let credential =
             get_credential(depot).ok_or_else(|| AppError::Auth("Not authenticated".into()))?;
         let id = req.param::<String>("id").unwrap_or_default();
-        let original = source(&state, &id, &actor, "editor").await?;
+        let original = source(&state, &id, &credential.user_id, "editor").await?;
         let permit = capacity()?;
         let payload = body(req, res, &state, 64 * 1024).await?;
         let request: RestoreRequest = serde_json::from_slice(&payload).map_err(|error| {
@@ -406,7 +403,6 @@ pub async fn restore_pdf(req: &mut Request, depot: &mut Depot, res: &mut Respons
         inspect(bytes.clone(), permit.clone()).await?;
         commit_pdf(
             &state,
-            actor,
             credential,
             req.uri().path().to_owned(),
             salvo::http::Method::POST,

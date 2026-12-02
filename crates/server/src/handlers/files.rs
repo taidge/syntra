@@ -8,14 +8,13 @@ use uuid::Uuid;
 use syntra_core::dto::{ApiResponse, FileResponse, MoveFileRequest};
 use syntra_core::error::AppError;
 use syntra_core::models::{File, NewFile};
-use syntra_core::schema::documents::dsl as d;
 use syntra_core::schema::files::dsl as f;
 
 use crate::handlers::access::{
     check_room_access, load_accessible_file, load_accessible_folder, load_accessible_target_folder,
 };
 use crate::middleware::auth::get_user_id;
-use crate::services::{StorageBackend, StorageService};
+use crate::services::StorageService;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -37,74 +36,6 @@ fn render_access_error(res: &mut Response, error: AppError) {
         other => AppError::Forbidden(other.to_string()),
     };
     render_error(res, error);
-}
-
-async fn document_id_for_file(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    file_id: &str,
-) -> Option<Uuid> {
-    d::documents
-        .filter(d::file_id.eq(file_id))
-        .select(d::id)
-        .first::<String>(conn)
-        .await
-        .optional()
-        .ok()
-        .flatten()
-        .and_then(|id| id.parse().ok())
-}
-
-async fn file_model_to_response(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    row: File,
-) -> FileResponse {
-    let document_id = document_id_for_file(conn, &row.id).await;
-    let shared_with_count = crate::handlers::access::count_shares_for_file(conn, &row.id).await;
-    FileResponse {
-        id: row.id.parse().unwrap_or_default(),
-        name: row.name,
-        mime_type: row.mime_type,
-        size: row.size,
-        owner_id: row.owner_id.parse().unwrap_or_default(),
-        parent_id: row.parent_id.as_deref().and_then(|s| s.parse().ok()),
-        is_folder: row.is_folder,
-        is_trashed: row.is_trashed,
-        trashed_at: row
-            .trashed_at
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc)),
-        created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-        shared_with_count,
-        document_id,
-    }
-}
-
-async fn read_file_with_document_fallback(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    storage: &StorageBackend,
-    file_id: &str,
-    file_path: &str,
-) -> Result<Vec<u8>, AppError> {
-    match storage.read_file(file_path).await {
-        Ok(data) => Ok(data),
-        Err(storage_err) => {
-            let document_content = d::documents
-                .filter(d::file_id.eq(file_id))
-                .select(d::content)
-                .first::<Option<String>>(conn)
-                .await
-                .optional()
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
-            if let Some(Some(content)) = document_content {
-                Ok(content.into_bytes())
-            } else {
-                Err(storage_err)
-            }
-        }
-    }
 }
 
 fn max_upload_bytes(max_upload_size_mb: u64) -> i64 {
@@ -148,77 +79,44 @@ pub async fn list_files(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
 
-    let result: Result<Vec<File>, AppError> = if let Some(pid) = parent_id_param {
-        let parent = match load_accessible_folder(&mut conn, &pid, &uid, "viewer").await {
-            Ok(Some(row)) => row,
+    if let Some(parent) = parent_id_param.as_deref() {
+        match load_accessible_folder(&mut conn, parent, &uid, "viewer").await {
+            Ok(Some(_)) => {}
             Ok(None) => {
-                res.status_code(StatusCode::NOT_FOUND);
-                res.render(Json(ApiResponse::<()>::err(
-                    AppError::NotFound("Folder not found".into()).to_response(),
-                )));
+                render_error(res, AppError::NotFound("Folder not found".into()));
                 return;
             }
-            Err(e) => {
-                render_access_error(res, e);
+            Err(error) => {
+                render_access_error(res, error);
                 return;
             }
-        };
-
-        let mut query = f::files
-            .into_boxed()
-            .filter(f::parent_id.eq(&pid))
-            .filter(f::is_trashed.eq(false))
-            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>("((files.room_id IS NULL AND files.owner_id = ")
-                .bind::<diesel::sql_types::Text,_>(&uid)
-                .sql(") OR EXISTS (SELECT 1 FROM room_members JOIN rooms ON rooms.id=room_members.room_id JOIN users room_owner ON room_owner.id=rooms.owner_id WHERE room_members.room_id=files.room_id AND room_owner.tenant_id IS (SELECT tenant_id FROM users WHERE id=room_members.user_id) AND room_members.user_id = ")
-                .bind::<diesel::sql_types::Text,_>(&uid)
-                .sql(")) AND EXISTS (SELECT 1 FROM users owner_user JOIN users actor_user ON actor_user.id = ")
-                .bind::<diesel::sql_types::Text,_>(&uid)
-                .sql(" WHERE owner_user.id=files.owner_id AND owner_user.tenant_id IS actor_user.tenant_id)"))
-            .order((f::sort_order.asc(), f::is_folder.desc(), f::name.asc()))
-            .limit(limit_val)
-            .offset(offset_val);
-
-        if parent.room_id.is_none() {
-            query = query.filter(f::owner_id.eq(&uid));
         }
-
-        query
-            .load::<File>(&mut conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))
-    } else {
-        f::files
-            .filter(f::owner_id.eq(&uid))
-            .filter(f::parent_id.is_null())
-            .filter(f::is_trashed.eq(false))
-            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>("((files.room_id IS NULL AND files.owner_id = ")
-                .bind::<diesel::sql_types::Text,_>(&uid)
-                .sql(") OR EXISTS (SELECT 1 FROM room_members JOIN rooms ON rooms.id=room_members.room_id JOIN users room_owner ON room_owner.id=rooms.owner_id WHERE room_members.room_id=files.room_id AND room_owner.tenant_id IS (SELECT tenant_id FROM users WHERE id=room_members.user_id) AND room_members.user_id = ")
-                .bind::<diesel::sql_types::Text,_>(&uid)
-                .sql(")) AND EXISTS (SELECT 1 FROM users owner_user JOIN users actor_user ON actor_user.id = ")
-                .bind::<diesel::sql_types::Text,_>(&uid)
-                .sql(" WHERE owner_user.id=files.owner_id AND owner_user.tenant_id IS actor_user.tenant_id)"))
-            .order((f::sort_order.asc(), f::is_folder.desc(), f::name.asc()))
-            .limit(limit_val)
-            .offset(offset_val)
-            .load::<File>(&mut conn)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))
-    };
-
-    match result {
-        Ok(rows) => {
-            let mut file_list = Vec::with_capacity(rows.len());
-            for row in rows {
-                file_list.push(file_model_to_response(&mut conn, row).await);
-            }
+    }
+    let pagination = req.query::<bool>("pagination").unwrap_or(false);
+    let filter = req.query::<String>("q").unwrap_or_default();
+    match super::file_listing::page(
+        &mut conn,
+        &uid,
+        parent_id_param.as_deref(),
+        filter.trim(),
+        limit_val + i64::from(pagination),
+        offset_val,
+    )
+    .await
+    {
+        Ok(mut rows) => {
             res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(file_list)));
+            if pagination {
+                let has_more = rows.len() > per_page as usize;
+                rows.truncate(per_page as usize);
+                res.render(Json(ApiResponse::ok(
+                    serde_json::json!({"files":rows,"has_more":has_more}),
+                )));
+            } else {
+                res.render(Json(ApiResponse::ok(rows)));
+            }
         }
-        Err(e) => {
-            render_error(res, e);
-        }
+        Err(error) => render_error(res, error),
     }
 }
 
@@ -551,7 +449,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 if let Some(parent) = commit_parent {
                     let folder =
                         diesel::RunQueryDsl::first::<File>(f::files.find(parent), connection)?;
-                    crate::services::persistence::authorize(
+                    crate::services::persistence::authorize_destination(
                         connection,
                         &folder,
                         &commit_owner,
@@ -812,12 +710,13 @@ pub async fn get_file(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     };
 
     match load_accessible_file(&mut conn, &file_id_param, &uid, "viewer").await {
-        Ok(Some(row)) => {
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(
-                file_model_to_response(&mut conn, row).await,
-            )));
-        }
+        Ok(Some(row)) => match super::file_listing::get(&mut conn, &row.id, &uid).await {
+            Ok(metadata) => {
+                res.status_code(StatusCode::OK);
+                res.render(Json(ApiResponse::ok(metadata)));
+            }
+            Err(error) => render_error(res, error),
+        },
         Ok(None) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
@@ -1161,9 +1060,9 @@ pub async fn download_file(req: &mut Request, depot: &mut Depot, res: &mut Respo
 
     let resolved_file_id = file_row.id.clone();
     let file_name = file_row.name.clone();
-    let file_path = if req.query::<bool>("original").unwrap_or(false) {
+    let read_result = if req.query::<bool>("original").unwrap_or(false) {
         use syntra_core::schema::file_versions::dsl as fv;
-        match fv::file_versions
+        let path = match fv::file_versions
             .filter(fv::file_id.eq(&resolved_file_id))
             .filter(fv::version_number.eq(0))
             .select(fv::path)
@@ -1183,87 +1082,26 @@ pub async fn download_file(req: &mut Request, depot: &mut Depot, res: &mut Respo
                 render_error(res, AppError::from(error));
                 return;
             }
-        }
+        };
+        state.storage.read_file(&path).await.map(|bytes| {
+            (
+                bytes,
+                file_row
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+            )
+        })
     } else {
-        file_row.path.clone()
+        super::file_content::download(&mut conn, &state.storage, &file_row).await
     };
-    let mime_type_val = file_row.mime_type.clone();
-
-    let read_result = if req.query::<bool>("original").unwrap_or(false) {
-        state.storage.read_file(&file_path).await
-    } else {
-        read_file_with_document_fallback(&mut conn, &state.storage, &resolved_file_id, &file_path)
-            .await
-    };
-    let mut data = match read_result {
-        Ok(d) => d,
-        Err(e) => {
-            render_access_error(res, e);
+    let (data, ct) = match read_result {
+        Ok(content) => content,
+        Err(error) => {
+            render_error(res, error);
             return;
         }
     };
-
-    let mut ct = mime_type_val
-        .clone()
-        .unwrap_or_else(|| "application/octet-stream".to_owned());
-    // Edited imports are stored as native JSON. Download their current Office
-    // representation rather than returning JSON with an Office MIME/filename.
-    if !req.query::<bool>("original").unwrap_or(false)
-        && (file_path.ends_with(".syntra.json") || file_path.ends_with(".\x63ontrix.json"))
-    {
-        use syntra_export::ExportFormat;
-        let extension = std::path::Path::new(&file_name)
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let choices = [
-            mime_type_val.as_deref().and_then(ExportFormat::from_mime),
-            ExportFormat::from_extension(extension),
-        ];
-        let document = d::documents
-            .filter(d::file_id.eq(&resolved_file_id))
-            .select((d::doc_type, d::content))
-            .first::<(String, Option<String>)>(&mut conn)
-            .await
-            .optional();
-        match document {
-            Ok(Some((kind, Some(content)))) => {
-                let format = choices.into_iter().flatten().find(|format| {
-                    matches!(
-                        (kind.as_str(), format),
-                        ("writer", ExportFormat::Docx)
-                            | ("calc", ExportFormat::Xlsx)
-                            | ("slides", ExportFormat::Pptx)
-                    )
-                });
-                if let Some(format) = format {
-                    ct = format.mime_type().to_owned();
-                    match crate::handlers::convert::export_content(
-                        content,
-                        kind,
-                        format,
-                        format.extension().to_owned(),
-                    )
-                    .await
-                    {
-                        Ok(bytes) => data = bytes,
-                        Err(error) => {
-                            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                            res.render(Json(ApiResponse::<()>::err(
-                                AppError::Internal(error).to_response(),
-                            )));
-                            return;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                render_error(res, AppError::from(error));
-                return;
-            }
-            _ => {}
-        }
-    }
     res.status_code(StatusCode::OK);
     res.headers_mut().insert(
         "content-type",

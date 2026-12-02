@@ -1,5 +1,4 @@
 use diesel::prelude::*;
-use horme::OptionalExtension;
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
@@ -142,74 +141,33 @@ pub async fn set_preference(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    // Check if preference already exists (upsert).
-    let existing = np::notification_preferences
-        .filter(np::user_id.eq(&uid))
-        .filter(np::event_type.eq(&event_type_param))
-        .first::<NotificationPreference>(&mut conn)
+    let preference = NewNotificationPreference {
+        id: Uuid::new_v4().to_string(),
+        user_id: uid,
+        event_type: event_type_param.clone(),
+        enabled: body.enabled,
+    };
+    match diesel::insert_into(np::notification_preferences)
+        .values(&preference)
+        .on_conflict((np::user_id, np::event_type))
+        .do_update()
+        .set(np::enabled.eq(body.enabled))
+        .execute(&mut conn)
         .await
-        .optional();
-
-    match existing {
-        Ok(Some(_)) => {
-            // Update existing preference.
-            match diesel::update(
-                np::notification_preferences
-                    .filter(np::user_id.eq(&uid))
-                    .filter(np::event_type.eq(&event_type_param)),
-            )
-            .set(np::enabled.eq(body.enabled))
-            .execute(&mut conn)
-            .await
-            {
-                Ok(_) => {
-                    res.status_code(StatusCode::OK);
-                    res.render(Json(ApiResponse::ok(serde_json::json!({
-                        "event_type": event_type_param,
-                        "enabled": body.enabled,
-                    }))));
-                }
-                Err(e) => {
-                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                    res.render(Json(ApiResponse::<()>::err(
-                        AppError::Database(e.to_string()).to_response(),
-                    )));
-                }
-            }
-        }
-        Ok(None) => {
-            // Insert new preference.
-            let new_pref = NewNotificationPreference {
-                id: Uuid::new_v4().to_string(),
-                user_id: uid.clone(),
-                event_type: event_type_param.clone(),
-                enabled: body.enabled,
-            };
-            match diesel::insert_into(np::notification_preferences)
-                .values(&new_pref)
-                .execute(&mut conn)
-                .await
-            {
-                Ok(_) => {
-                    res.status_code(StatusCode::OK);
-                    res.render(Json(ApiResponse::ok(serde_json::json!({
-                        "event_type": event_type_param,
-                        "enabled": body.enabled,
-                    }))));
-                }
-                Err(e) => {
-                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                    res.render(Json(ApiResponse::<()>::err(
-                        AppError::Database(e.to_string()).to_response(),
-                    )));
-                }
-            }
+    {
+        Ok(_) => {
+            res.render(Json(ApiResponse::ok(serde_json::json!({
+                "event_type": event_type_param,
+                "enabled": body.enabled,
+            }))));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            let error = AppError::from(e);
+            res.status_code(
+                StatusCode::from_u16(error.status_code())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            );
+            res.render(Json(ApiResponse::<()>::err(error.to_response())));
         }
     }
 }

@@ -67,7 +67,8 @@ A full-featured, open-source office suite built entirely in Rust. Syntra Office 
 - Upload, download, move, rename, delete files
 - Folder hierarchy with nested navigation
 - Trash / recycle bin with restore
-- File sharing (user-to-user and public links)
+- Share individual files with users or groups, or create public file download links. A recipient who opens a shared folder sees the children they have access to. A write grant permits renaming that folder. Creating children requires private folder ownership or room editing rights.
+- Moving an item to Trash suspends its directed shares. Restoring the item reactivates grants that are still valid.
 - Permission levels: Read, Write, Admin
 - Storage quotas per user
 

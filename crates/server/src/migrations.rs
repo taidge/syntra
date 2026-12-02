@@ -34,6 +34,7 @@ pub const MIGRATION_FILES: &[&str] = &[
     "027_operation_history_retention.sql",
     "028_trash_deletion_batches.sql",
     "029_syntra_branding.sql",
+    "030_direct_file_grants.sql",
 ];
 
 #[derive(Clone, Copy, PartialEq)]

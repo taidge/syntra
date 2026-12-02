@@ -242,7 +242,7 @@ pub async fn create_document(req: &mut Request, depot: &mut Depot, res: &mut Res
                     if !parent.is_folder || parent.room_id != new_file.room_id {
                         return Err(AppError::Conflict("Parent folder changed".into()));
                     }
-                    crate::services::persistence::authorize(
+                    crate::services::persistence::authorize_destination(
                         conn,
                         &parent,
                         &creating_user,

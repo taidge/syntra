@@ -2,39 +2,13 @@ use chrono::Utc;
 use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::prelude::*;
-use syntra_core::dto::{ApiResponse, FileResponse};
+use syntra_core::dto::ApiResponse;
 use syntra_core::error::AppError;
 use syntra_core::models::File;
 use syntra_core::schema::files::dsl as f;
 use syntra_core::schema::room_members::dsl as rm;
 
 use crate::middleware::auth::get_user_id;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn file_model_to_response(row: File) -> FileResponse {
-    FileResponse {
-        id: row.id.parse().unwrap_or_default(),
-        name: row.name,
-        mime_type: row.mime_type,
-        size: row.size,
-        owner_id: row.owner_id.parse().unwrap_or_default(),
-        parent_id: row.parent_id.as_deref().and_then(|s| s.parse().ok()),
-        is_folder: row.is_folder,
-        is_trashed: row.is_trashed,
-        trashed_at: row
-            .trashed_at
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc)),
-        created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
-        updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-        shared_with_count: 0,
-        document_id: None,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // GET /trash
@@ -54,49 +28,13 @@ pub async fn list_trashed(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    match f::files
-        .filter(f::owner_id.eq(&uid))
-        .filter(
-            f::room_id.is_null().or(f::room_id.eq_any(
-                rm::room_members
-                    .filter(rm::user_id.eq(&uid))
-                    .select(rm::room_id.nullable()),
-            )),
-        )
-        .filter(f::is_trashed.eq(true))
-        .order(f::trashed_at.desc())
-        .load::<File>(&mut conn)
-        .await
-    {
-        Ok(rows) => {
-            let mut file_list: Vec<FileResponse> =
-                rows.into_iter().map(file_model_to_response).collect();
-            for r in &mut file_list {
-                r.shared_with_count =
-                    crate::handlers::access::count_shares_for_file(&mut conn, &r.id.to_string())
-                        .await;
-            }
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(file_list)));
-        }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-        }
-    }
+    super::file_listing::render_collection(
+        &state.db,
+        &uid,
+        super::file_listing::Collection::Trash,
+        res,
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------

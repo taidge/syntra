@@ -11,25 +11,6 @@ use syntra_core::models::File;
 use syntra_core::schema::files::dsl as f;
 use syntra_core::schema::room_members::dsl as rm;
 
-/// Count the number of active (non-expired) share rows for a file. Used to
-/// populate `FileResponse.shared_with_count` with a real value.
-pub async fn count_shares_for_file(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    file_id: &str,
-) -> u32 {
-    use syntra_core::schema::shares::dsl as s;
-
-    let now = chrono::Utc::now().to_rfc3339();
-    s::shares
-        .filter(s::file_id.eq(file_id))
-        .filter(s::expires_at.is_null().or(s::expires_at.gt(now)))
-        .count()
-        .get_result::<i64>(conn)
-        .await
-        .unwrap_or(0)
-        .max(0) as u32
-}
-
 /// Check if user has at least `required_role` access to a room.
 pub async fn check_room_access(
     conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
@@ -73,9 +54,9 @@ pub async fn check_room_access(
     }
 }
 
-/// Authorize access to an already-loaded file row: room membership wins,
-/// otherwise the user must be the owner.
-pub async fn authorize_file_access(
+/// Native owner/room rights are required when delegating access or operating
+/// on the surrounding namespace. An individual file grant cannot confer them.
+pub(crate) async fn authorize_namespace(
     conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
     row: &File,
     user_id: &str,
@@ -95,6 +76,35 @@ pub async fn authorize_file_access(
     } else {
         Err(AppError::NotFound("File not found".into()))
     }
+}
+
+pub async fn authorize_file_access(
+    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    row: &File,
+    user_id: &str,
+    required_role: &str,
+) -> Result<(), AppError> {
+    file_access_is_native(conn, row, user_id, required_role)
+        .await
+        .map(|_| ())
+}
+
+/// A successful native grant also permits namespace-level operations under
+/// the existing room or owner role. A directed grant is limited to this file.
+pub(crate) async fn file_access_is_native(
+    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    row: &File,
+    user_id: &str,
+    required_role: &str,
+) -> Result<bool, AppError> {
+    let denied = match authorize_namespace(conn, row, user_id, required_role).await {
+        Err(error @ (AppError::Forbidden(_) | AppError::NotFound(_))) if !row.is_trashed => error,
+        result => return result.map(|()| true),
+    };
+    let allowed = crate::services::persistence::direct_grant_query(&row.id, user_id)
+        .get_result::<crate::services::persistence::DirectGrant>(conn)
+        .await?;
+    allowed.require(required_role, denied).map(|()| false)
 }
 
 /// Load a file by id and authorize the user for `required_role`.
@@ -167,16 +177,25 @@ pub async fn load_accessible_document(
     }
 }
 
-/// Like [`load_accessible_folder`] but excludes trashed folders. Use when the
-/// folder is the destination or parent of new content.
+/// Creating a child requires rights in the destination namespace. A direct
+/// grant on a private folder lets its recipient access that folder's metadata.
 pub async fn load_accessible_target_folder(
     conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
     folder_id: &str,
     user_id: &str,
     required_role: &str,
 ) -> Result<Option<File>, AppError> {
-    match load_accessible_folder(conn, folder_id, user_id, required_role).await? {
-        Some(row) if row.is_trashed => Ok(None),
-        other => Ok(other),
+    let row = f::files
+        .find(folder_id)
+        .first::<File>(conn)
+        .await
+        .optional()?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    authorize_namespace(conn, &row, user_id, required_role).await?;
+    if !row.is_folder {
+        return Err(AppError::Validation("Target is not a folder".into()));
     }
+    Ok((!row.is_trashed).then_some(row))
 }

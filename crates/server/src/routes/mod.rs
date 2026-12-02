@@ -436,6 +436,7 @@ fn recent_routes() -> Router {
     Router::with_path("recent")
         .get(handlers::recent::list_recent)
         .delete(handlers::recent::clear_recent)
+        .push(Router::with_path("{file_id}").post(handlers::recent::record_recent))
 }
 
 fn trash_routes() -> Router {
