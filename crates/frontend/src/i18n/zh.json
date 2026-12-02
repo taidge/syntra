@@ -1,4 +1,10 @@
 {
+  "search.results": "搜索结果",
+  "file_mgr.no_matching_files": "当前文件夹中没有匹配的文件",
+  "search.enter_query": "请输入搜索词",
+  "search.no_results": "没有匹配的文档",
+  "search.previous": "上一页",
+  "search.next": "下一页",
   "common.save": "保存",
   "common.cancel": "取消",
   "common.delete": "删除",

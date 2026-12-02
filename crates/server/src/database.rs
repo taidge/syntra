@@ -27,6 +27,7 @@ use syntra_core::{config::DatabaseConfig, error::AppError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 mod memory;
+mod search_excerpt;
 pub(crate) mod telemetry;
 mod worker;
 
@@ -589,6 +590,8 @@ impl deadpool::managed::Manager for SqliteManager {
                     .batch_execute(sql)
                     .map_err(|error| diesel::ConnectionError::BadConnection(error.to_string()))?;
             }
+            search_excerpt::register(&mut connection)
+                .map_err(diesel::ConnectionError::CouldntSetupConfiguration)?;
             advance("pool checkout completion");
             connection.set_instrumentation(SqliteObservation {
                 query_started: None,

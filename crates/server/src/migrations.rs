@@ -35,6 +35,7 @@ pub const MIGRATION_FILES: &[&str] = &[
     "028_trash_deletion_batches.sql",
     "029_syntra_branding.sql",
     "030_direct_file_grants.sql",
+    "031_document_search.sql",
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -318,6 +319,54 @@ mod tests {
                 "SELECT COUNT(*) AS total FROM pragma_table_info('users') WHERE name='tenant_id'"
             ),
             1
+        );
+    }
+
+    #[test]
+    fn document_search_backfills_existing_content_once_and_maintains_native_formats() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let search_migration = "031_document_search.sql";
+        for name in MIGRATION_FILES
+            .iter()
+            .copied()
+            .take_while(|name| *name != search_migration)
+        {
+            let sql = std::fs::read_to_string(directory.join(name)).unwrap();
+            run_migration_file(&mut conn, name, &sql).unwrap();
+        }
+        conn.batch_execute(r#"INSERT INTO users(id,username,email,password_hash) VALUES ('owner','owner','owner@example.org','unused');
+            INSERT INTO files(id,name,path,owner_id) VALUES ('w','old','','owner'),('c','sheet','','owner'),('s','slides','','owner'),('b','board','','owner');
+            INSERT INTO documents(id,file_id,doc_type,content) VALUES
+              ('w','w','writer','{"body":[{"runs":[{"text":"inter"},{"text":"national","bold":true}]}]}'),
+              ('c','c','calc','{"sheets":[{"name":"Sheet1","cells":[[{"row":0,"col":0},{"value":{"type":"Text","value":"international"}}]]}]}'),
+              ('s','s','slides','{"slides":[{"elements":[{"content":[{"text":"inter"},{"text":"national"}]}]}]}'),
+              ('b','b','whiteboard','{"layers":[{"elements":[{"type":"Text","text":"international"}]}]}');"#).unwrap();
+        for _ in 0..2 {
+            run_directory(&mut conn, &directory).unwrap();
+            assert_eq!(
+                count(
+                    &mut conn,
+                    "SELECT count(*) AS total FROM document_search_fts WHERE document_search_fts MATCH 'international'"
+                ),
+                4
+            );
+            assert_eq!(
+                count(
+                    &mut conn,
+                    "SELECT count(*) AS total FROM document_search_fts WHERE document_search_fts MATCH 'bold'"
+                ),
+                0
+            );
+        }
+        conn.batch_execute("DELETE FROM documents WHERE id='w'")
+            .unwrap();
+        assert_eq!(
+            count(
+                &mut conn,
+                "SELECT count(*) AS total FROM document_search_fts WHERE document_search_fts MATCH 'international'"
+            ),
+            3
         );
     }
 

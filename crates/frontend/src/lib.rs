@@ -17,6 +17,7 @@ pub enum Route {
     Register {},
     Dashboard {},
     FileManager {},
+    Search {},
     DocumentEditor { id: String },
     Writer { id: String },
     Calc { id: String },
@@ -43,6 +44,7 @@ impl Route {
             "/register" => Self::Register {},
             "/dashboard" => Self::Dashboard {},
             "/files" => Self::FileManager {},
+            "/search" => Self::Search {},
             "/admin" => Self::Admin {},
             "/profile" => Self::Profile {},
             path => match path.rsplit_once('/') {
@@ -70,6 +72,7 @@ impl Route {
             Self::Register {} => "/register".into(),
             Self::Dashboard {} => "/dashboard".into(),
             Self::FileManager {} => "/files".into(),
+            Self::Search {} => "/search".into(),
             Self::Admin {} => "/admin".into(),
             Self::Profile {} => "/profile".into(),
             Self::DocumentEditor { id } => format!("/documents/{id}"),
@@ -104,6 +107,7 @@ pub fn app(route: Route, initial_auth: state::AuthState) -> impl Widget {
             Route::Register {} => Box::new(pages::Register(scope.clone(), auth)),
             Route::Dashboard {} => Box::new(pages::Dashboard(scope.clone(), auth)),
             Route::FileManager {} => Box::new(pages::FileManager(scope.clone(), auth)),
+            Route::Search {} => Box::new(pages::search::results_page(scope.clone(), auth)),
             Route::Admin {} => Box::new(pages::Admin(scope.clone(), auth)),
             Route::Profile {} => Box::new(pages::Profile(scope.clone(), auth)),
             Route::DocumentEditor { id } => {

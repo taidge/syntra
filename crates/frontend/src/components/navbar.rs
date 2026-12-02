@@ -16,7 +16,15 @@ pub fn set_theme(value: &str) {
 }
 #[allow(non_snake_case)]
 pub fn Navbar(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
-    let query = scope.cage(String::new());
+    navbar_with_query(scope, auth, String::new())
+}
+
+pub(crate) fn navbar_with_query(
+    scope: Scope,
+    auth: Cage<AuthState>,
+    initial_query: String,
+) -> impl Widget {
+    let query = scope.cage(initial_query);
     let language = if crate::i18n::current_locale() == "zh" {
         "EN"
     } else {
@@ -52,7 +60,12 @@ pub fn Navbar(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                     .purpose(Purpose::Search)
                     .value(query)
                     .on_value_change(move |value| set(query, value))
-                    .on_commit(|_| go("/files")),
+                    .on_commit(move |value| {
+                        let value = value.trim();
+                        if !value.is_empty() {
+                            go(&crate::pages::search::url("/search", value, 1, None));
+                        }
+                    }),
             )),
             crate::components::notification_center::NotificationCenter(scope.clone(), auth),
             view().class("navbar-user").fill((

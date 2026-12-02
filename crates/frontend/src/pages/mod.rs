@@ -8,6 +8,7 @@ pub mod login;
 pub mod pdf;
 pub mod profile;
 pub mod register;
+pub mod search;
 pub mod slides;
 pub mod whiteboard;
 pub mod writer;

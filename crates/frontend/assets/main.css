@@ -879,6 +879,27 @@ button:disabled {
     font-size: 0.875rem;
 }
 
+.search-results {
+    overflow-y: auto;
+}
+.search-result {
+    display: grid;
+    gap: var(--space-xs);
+    padding: var(--space-md) 0;
+    border-bottom: 1px solid var(--border);
+    overflow-wrap: anywhere;
+}
+.search-result a {
+    font-weight: 600;
+}
+.file-pagination {
+    display: flex;
+    flex-shrink: 0;
+    gap: var(--space-md);
+    align-items: center;
+    margin-top: var(--space-sm);
+}
+
 .breadcrumb-item {
     background: none;
     border: none;

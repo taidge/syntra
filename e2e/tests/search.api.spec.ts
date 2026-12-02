@@ -51,11 +51,79 @@ test.describe('Search API @api', () => {
     expect(body.data.total).toBe(0);
   });
 
+  test('indexes visible runs, respects grants, and updates on restore and rename', async ({ request }) => {
+    const headers = authHeaders(token);
+    const peer = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Test@12345');
+    const created = (await createDocument(request, token, 'Index sample', 'writer')).body.data;
+    const path = `/api/v1/documents/${created.id}`;
+    const lookup = async (q: string, actor = token, page = 1) => {
+      const response = await request.get('/api/v1/search', {params: {q, page}, headers: authHeaders(actor)});
+      expect(response.status()).toBe(200);
+      return (await response.json()).data;
+    };
+    const save = async (content: unknown, version: number) => {
+      const response = await request.put(path, {headers, data: {content, expected_version: version}});
+      expect(response.status()).toBe(200);
+    };
+    await save({body: [{type:'Paragraph', runs: [{text:'quarter'}, {text:'ly 春天 50% off_A', bold:true}]}]}, 1);
+    const result = await lookup('quarterly');
+    expect(result.results[0].snippet).toBe('quarterly 春天 50% off_A');
+    for (const term of ['春', '春天', '%', '_', '% off']) expect((await lookup(term)).total).toBe(1);
+    expect((await lookup('bold')).total).toBe(0);
+    expect((await lookup('quarterly',token,3))).toMatchObject({results: [], total:1, page:3});
+    expect((await lookup('quarterly',peer.token)).total).toBe(0);
+    const share = await request.post('/api/v1/shares', {headers, data: {
+      file_id:created.file_id, shared_with_user_id:peer.userId, permission:'read'
+    }});
+    expect(share.ok()).toBeTruthy();
+    expect((await lookup('quarterly',peer.token)).total).toBe(1);
+    await save({text:'second draft'}, 2);
+    expect((await lookup('quarterly')).total).toBe(0);
+    const versions = (await (await request.get(path+'/versions',{headers})).json()).data;
+    const previous = versions.find((v: {version_number: number}) => v.version_number === 2);
+    expect(previous).toBeDefined();
+    const restore = await request.post(path+'/restore/'+previous.id, {headers,data:{expected_version:3}});
+    expect(restore.status()).toBe(200);
+    expect((await lookup('quarterly')).total).toBe(1);
+    expect((await lookup('second draft')).total).toBe(0);
+    const renamed = await request.put('/api/v1/files/'+created.file_id,{headers,data:{name:'Renamed sample'}});
+    expect(renamed.ok()).toBeTruthy();
+    expect((await lookup('Renamed sample')).total).toBe(1);
+    const trash = await request.delete(path, {headers});
+    expect(trash.ok()).toBeTruthy();
+    expect((await lookup('quarterly',peer.token)).total).toBe(0);
+  });
+
   test('should reject search without query parameter', async ({ request }) => {
     const response = await request.get('/api/v1/search?q=', {
       headers: authHeaders(token),
     });
     expect(response.status()).toBe(400);
+  });
+
+  test('returns the full matching title or a bounded excerpt around a late Unicode body match', async ({ request }) => {
+    const headers = authHeaders(token);
+    const title = 'Winter ÜBER plan';
+    const document = (await createDocument(request, token, title, 'writer')).body.data;
+    const text = '前'.repeat(32_768) + 'İstanbul ÜBER 方案' + '后'.repeat(1_024);
+    const saved = await request.put('/api/v1/documents/' + document.id, {
+      headers, data: { expected_version: 1, content: { text } },
+    });
+    expect(saved.ok()).toBe(true);
+    for (const [q, expected] of [
+      ['über', title],
+      ['über 方案', /^…前+İstanbul ÜBER 方案后+…$/],
+      ['方案', /^…前+İstanbul ÜBER 方案后+…$/],
+    ] as const) {
+      const response = await request.get('/api/v1/search', { headers, params: { q } });
+      expect(response.ok()).toBe(true);
+      const { results, total } = (await response.json()).data;
+      expect(total).toBe(1);
+      expect(results[0].id).toBe(document.id);
+      if (typeof expected === 'string') expect(results[0].snippet).toBe(expected);
+      else expect(results[0].snippet).toMatch(expected);
+      expect([...results[0].snippet].length).toBeLessThanOrEqual(163);
+    }
   });
 
   test('should support pagination in search', async ({ request }) => {

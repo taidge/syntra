@@ -38,7 +38,10 @@ test('navbar SVG icons share aligned controls and files fit the mobile viewport'
     await expectCenteredIcon(page.locator('.navbar .notification-button'));
     await expectCenteredIcon(page.locator('.navbar .theme-toggle'));
     await expect(page.locator('.navbar .lang-toggle')).toHaveCSS('height', '32px');
-    await expect(page.locator('.navbar .brand-icon svg.ui-icon')).toBeVisible();
+    const brand = page.locator('.navbar img.brand-icon');
+    await expect(brand).toBeVisible();
+    await expect(brand).toHaveAttribute('src', '/icons/syntra.svg');
+    await expect.poll(() => brand.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
     expect(await page.locator('.navbar .theme-toggle').evaluate(element => parseFloat(getComputedStyle(element).fontSize)))
       .toBeGreaterThan(0);
     const navbar = (await page.locator('.navbar').boundingBox())!;

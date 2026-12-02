@@ -84,9 +84,10 @@ test.describe('Open files from their cards @ui', () => {
     const listed = await folderListing;
     expect(listed.ok()).toBe(true);
     const listing = await listed.json();
-    expect(listing.data.some((file: { document_id: string }) => file.document_id === childId)).toBe(true);
+    expect(listing.data.files.some((file: { document_id: string }) => file.document_id === childId)).toBe(true);
+    expect(listing.data.has_more).toBe(false);
 
-    await expect(page).toHaveURL(/\/files$/);
+    await expect(page).toHaveURL(url => url.pathname === '/files' && url.searchParams.get('parent_id') === folderId);
     await expect(page.locator('.breadcrumb')).toContainText('My Files');
     await expect(page.locator('.breadcrumb')).toContainText(folderName);
     await expect(folderCard).toHaveCount(0);

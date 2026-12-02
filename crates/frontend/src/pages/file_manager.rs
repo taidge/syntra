@@ -18,38 +18,83 @@ struct ImportNotice {
     original_url: Option<String>,
 }
 
-fn refresh(
-    scope: &Scope,
+#[derive(Clone, Copy)]
+struct Directory {
     auth: Cage<AuthState>,
     parent: Cage<Option<Uuid>>,
     files: Cage<Vec<FileResponse>>,
     feedback: Cage<String>,
-) {
-    let requested_parent = parent.get();
-    let path = requested_parent
-        .map(|id| format!("/files?parent_id={id}"))
-        .unwrap_or_else(|| "/files".into());
-    let token = token(auth);
-    let _ = scope.spawn(async move {
-        let result = state::api_get::<Vec<FileResponse>>(&path, &token).await;
-        if parent.get() != requested_parent {
-            return;
-        }
-        match result {
-            Ok(value) => {
-                set(files, value);
-                set(feedback, String::new());
-            }
-            Err(error) => set(feedback, error),
-        }
-    });
+    page: Cage<u32>,
+    query: Cage<String>,
+    has_more: Cage<bool>,
+    request: Cage<u64>,
 }
+#[derive(serde::Deserialize)]
+struct FilePage {
+    files: Vec<FileResponse>,
+    has_more: bool,
+}
+impl Directory {
+    fn refresh(self, scope: &Scope, debounce: bool) {
+        let ticket = self.request.get().wrapping_add(1);
+        set(self.request, ticket);
+        let mut path = super::search::url(
+            "/files",
+            &self.query.get(),
+            self.page.get(),
+            self.parent.get(),
+        );
+        #[cfg(target_arch = "wasm32")]
+        if let Some(window) = web_sys::window()
+            && let Ok(history) = window.history()
+        {
+            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+        }
+        path.push_str(if path.contains('?') {
+            "&pagination=true"
+        } else {
+            "?pagination=true"
+        });
+        let token = token(self.auth);
+        let _ = scope.spawn(async move {
+            if debounce {
+                #[cfg(target_arch = "wasm32")]
+                gloo_timers::future::TimeoutFuture::new(200).await;
+                if self.request.get() != ticket {
+                    return;
+                }
+            }
+            let result = state::api_get::<FilePage>(&path, &token).await;
+            if self.request.get() != ticket {
+                return;
+            }
+            match result {
+                Ok(reply) => {
+                    set(self.files, reply.files);
+                    set(self.has_more, reply.has_more);
+                    set(self.feedback, String::new());
+                }
+                Err(error) => {
+                    set(self.files, Vec::new());
+                    set(self.has_more, false);
+                    set(self.feedback, error);
+                }
+            }
+        });
+    }
+    fn change_folder(self, parent: Option<Uuid>) {
+        set(self.parent, parent);
+        set(self.query, String::new());
+        set(self.page, 1);
+        set(self.files, Vec::new());
+        set(self.has_more, false);
+        set(self.feedback, crate::i18n::t("common.loading"));
+    }
+}
+
 struct UploadContext {
     weak: glory::ui::WeakScope,
-    auth: Cage<AuthState>,
-    parent: Cage<Option<Uuid>>,
-    files: Cage<Vec<FileResponse>>,
-    feedback: Cage<String>,
+    directory: Directory,
     import_notices: Cage<Vec<ImportNotice>>,
 }
 
@@ -62,12 +107,15 @@ fn read_upload(
 ) {
     let UploadContext {
         weak,
-        auth,
-        parent,
-        files,
-        feedback,
+        directory,
         import_notices,
     } = context;
+    let Directory {
+        auth,
+        parent,
+        feedback,
+        ..
+    } = directory;
     let request = glory::render::FileRead {
         file: file.token,
         offset,
@@ -100,10 +148,7 @@ fn read_upload(
                 data,
                 UploadContext {
                     weak: next_weak,
-                    auth,
-                    parent,
-                    files,
-                    feedback,
+                    directory,
                     import_notices,
                 },
             );
@@ -145,7 +190,7 @@ fn read_upload(
                                 })
                             });
                         }
-                        refresh(&scope, auth, parent, files, feedback);
+                        directory.refresh(&scope, false);
                     }
                 }
                 Err(error) => set(feedback, error),
@@ -158,11 +203,22 @@ fn read_upload(
 }
 #[allow(non_snake_case)]
 pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
-    let parent = scope.cage(None::<Uuid>);
+    let parent =
+        scope.cage(super::search::location_param("parent_id").and_then(|v| v.parse::<Uuid>().ok()));
     let files = scope.cage(Vec::<FileResponse>::new());
     let feedback = scope.cage(crate::i18n::t("common.loading"));
     let import_notices = scope.cage(Vec::<ImportNotice>::new());
-    let query = scope.cage(String::new());
+    let query = scope.cage(super::search::location_param("q").unwrap_or_default());
+    let directory = Directory {
+        auth,
+        parent,
+        files,
+        feedback,
+        query,
+        page: scope.cage(super::search::location_page()),
+        has_more: scope.cage(false),
+        request: scope.cage(0),
+    };
     let grid_view = scope.cage(true);
     let folder_name = scope.cage(String::new());
     let folder_open = scope.cage(false);
@@ -179,15 +235,42 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
         id: None,
         name: crate::i18n::t("file_mgr.my_files"),
     }]);
-    refresh(&scope, auth, parent, files, feedback);
-    let shown = scope.bond(move || {
-        let query = query.get().to_lowercase();
-        files
-            .get()
-            .into_iter()
-            .filter(|file| file.name.to_lowercase().contains(&query))
-            .collect::<Vec<_>>()
-    });
+    directory.refresh(&scope, false);
+    if let Some(current) = parent.get() {
+        let token = token(auth);
+        let _ = scope.spawn(async move {
+            let mut id = Some(current);
+            let mut chain = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            while let Some(folder) = id {
+                if !visited.insert(folder) {
+                    break;
+                }
+                let Ok(file) =
+                    state::api_get::<FileResponse>(&format!("/files/{folder}"), &token).await
+                else {
+                    break;
+                };
+                chain.push(Breadcrumb {
+                    id: Some(folder),
+                    name: file.name,
+                });
+                id = file.parent_id;
+            }
+            if parent.get() == Some(current) {
+                chain.reverse();
+                crumbs.revise(|items| {
+                    items.truncate(1);
+                    items.extend(chain)
+                });
+            }
+        });
+    }
+    let shown = files;
+    let navigation_scope = scope.downgrade();
+    let search_scope = scope.downgrade();
+    let previous_scope = scope.downgrade();
+    let next_scope = scope.downgrade();
     let folder_weak = scope.downgrade();
     let upload_weak = scope.downgrade();
     let breadcrumb_weak = scope.downgrade();
@@ -214,10 +297,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                         Default::default(),
                         UploadContext {
                             weak: upload_weak.clone(),
-                            auth,
-                            parent,
-                            files,
-                            feedback,
+                            directory,
                             import_notices,
                         },
                     );
@@ -263,7 +343,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                                     set(folder_name, String::new());
                                     set(folder_open, false);
                                     if let Some(scope) = weak.upgrade() {
-                                        refresh(&scope, auth, parent, files, feedback);
+                                        directory.refresh(&scope, false);
                                     }
                                 }
                                 Err(error) => set(feedback, error),
@@ -317,7 +397,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                             Ok(_) => {
                                 set(rename_open, false);
                                 if let Some(scope) = weak.upgrade() {
-                                    refresh(&scope, auth, parent, files, feedback);
+                                    directory.refresh(&scope, false);
                                 }
                             }
                             Err(error) => set(rename_feedback, error),
@@ -383,7 +463,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                                 Ok(_) => {
                                     set(delete_open, false);
                                     if let Some(scope) = weak.upgrade() {
-                                        refresh(&scope, auth, parent, files, feedback);
+                                        directory.refresh(&scope, false);
                                     }
                                 }
                                 Err(error) => set(delete_feedback, error),
@@ -425,11 +505,11 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                             view().class("breadcrumb-step").fill((
                                 icon(Icon::ChevronRight),
                                 action(crumb.get().name, move || {
-                                    set(parent, crumb.get().id);
+                                    directory.change_folder(crumb.get().id);
                                     let _ =
                                         crumbs.try_revise(|items| items.truncate(index.get() + 1));
                                     if let Some(scope) = weak.upgrade() {
-                                        refresh(&scope, auth, parent, files, feedback);
+                                        directory.refresh(&scope, false);
                                     }
                                 })
                                 .variant(sapid::ButtonVariant::Secondary)
@@ -461,7 +541,13 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                         .purpose(Purpose::Search)
                         .placeholder(crate::i18n::t("file_mgr.search_files"))
                         .value(query)
-                        .on_value_change(move |value| set(query, value)),
+                        .on_value_change(move |value| {
+                            set(query, value);
+                            set(directory.page, 1);
+                            if let Some(scope) = search_scope.upgrade() {
+                                directory.refresh(&scope, true);
+                            }
+                        }),
                 )),
                 status(feedback),
                 each(import_notices)
@@ -521,14 +607,33 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                         }
                     })),
                 )),
-                when(scope.bond(move || shown.get().is_empty()), || {
-                    col().class("empty-state").fill((
+                when(
+                    scope.bond(move || {
+                        shown.get().is_empty()
+                            && feedback.get().is_empty()
+                            && query.get().is_empty()
+                    }),
+                    || {
+                        col().class("empty-state").fill((
+                            text()
+                                .kind(TextKind::Heading(3))
+                                .content(crate::i18n::t("file_list.empty_title")),
+                            text().content(crate::i18n::t("file_list.empty_hint")),
+                        ))
+                    },
+                ),
+                when(
+                    scope.bond(move || {
+                        shown.get().is_empty()
+                            && feedback.get().is_empty()
+                            && !query.get().is_empty()
+                    }),
+                    || {
                         text()
-                            .kind(TextKind::Heading(3))
-                            .content(crate::i18n::t("file_list.empty_title")),
-                        text().content(crate::i18n::t("file_list.empty_hint")),
-                    ))
-                }),
+                            .class("empty-state")
+                            .content(crate::i18n::t("file_mgr.no_matching_files"))
+                    },
+                ),
                 when(grid_view.map(|grid| !*grid), || {
                     row().class("file-list-heading").fill((
                         text().content("Name"),
@@ -556,8 +661,9 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                     }))
                     .fill(each(shown).key(|file| file.id).children(move |item_row| {
                         let item = item_row.value;
+                        let open_weak = navigation_scope.clone();
                         widget(move |row_scope| {
-                            let open_weak = row_scope.downgrade();
+                            let open_weak = open_weak.clone();
                             let filename = row_scope.bond(move || item.get().name);
                             let metadata = row_scope.bond(move || {
                                 let file = item.get();
@@ -591,13 +697,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                             // target. Keep rename/delete outside it so actions cannot open
                             // the document as a side effect.
                             let file = item.get();
-                            let destination = if !file.is_folder && is_pdf(&file) {
-                                Some(format!("/pdf/{}", file.id))
-                            } else {
-                                file.document_id
-                                    .filter(|_| !file.is_folder)
-                                    .map(|id| format!("/documents/{id}"))
-                            };
+                            let destination = editor_target(&file);
                             let open: Box<dyn Widget> = if let Some(destination) = destination {
                                 Box::new(
                                     link()
@@ -616,7 +716,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                                             .on_press(move || {
                                                 let open_file = item.get();
                                                 if open_file.is_folder {
-                                                    set(parent, Some(open_file.id));
+                                                    directory.change_folder(Some(open_file.id));
                                                     let _ = crumbs.try_revise(|items| {
                                                         items.push(Breadcrumb {
                                                             id: Some(open_file.id),
@@ -624,9 +724,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                                                         })
                                                     });
                                                     if let Some(scope) = open_weak.upgrade() {
-                                                        refresh(
-                                                            &scope, auth, parent, files, feedback,
-                                                        );
+                                                        directory.refresh(&scope, false);
                                                     }
                                                 } else {
                                                     set(
@@ -691,6 +789,29 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                                 .build(row_scope)
                         })
                     })),
+                row().class("file-pagination").fill((
+                    when(directory.page.map(|page| *page > 1), move || {
+                        let weak = previous_scope.clone();
+                        action(crate::i18n::t("search.previous"), move || {
+                            set(
+                                directory.page,
+                                directory.page.get().saturating_sub(1).max(1),
+                            );
+                            if let Some(scope) = weak.upgrade() {
+                                directory.refresh(&scope, false);
+                            }
+                        })
+                    }),
+                    when(directory.has_more, move || {
+                        let weak = next_scope.clone();
+                        action(crate::i18n::t("search.next"), move || {
+                            set(directory.page, directory.page.get().saturating_add(1));
+                            if let Some(scope) = weak.upgrade() {
+                                directory.refresh(&scope, false);
+                            }
+                        })
+                    }),
+                )),
             )),
         )),
         folder_dialog,
@@ -708,18 +829,35 @@ fn format_size(bytes: i64) -> String {
         format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
     }
 }
-fn file_kind(file: &FileResponse) -> &'static str {
+pub(super) fn editor_target(file: &FileResponse) -> Option<String> {
+    if file.is_folder {
+        None
+    } else if is_pdf(file) {
+        Some(format!("/pdf/{}", file.id))
+    } else {
+        file.document_id.map(|id| format!("/documents/{id}"))
+    }
+}
+
+pub(super) fn file_kind(file: &FileResponse) -> &'static str {
     if file.is_folder {
         return "folder";
     }
     let mime = file.mime_type.as_deref().unwrap_or_default();
     if is_pdf(file) {
         "pdf"
-    } else if mime.contains("writer") || file.name.ends_with(".docx") {
+    } else if mime.contains("writer")
+        || mime.contains("wordprocessing")
+        || file.name.ends_with(".docx")
+    {
         "writer"
-    } else if mime.contains("calc") || file.name.ends_with(".xlsx") {
+    } else if mime.contains("calc") || mime.contains("spreadsheet") || file.name.ends_with(".xlsx")
+    {
         "calc"
-    } else if mime.contains("slides") || file.name.ends_with(".pptx") {
+    } else if mime.contains("slides")
+        || mime.contains("presentation")
+        || file.name.ends_with(".pptx")
+    {
         "slides"
     } else if mime.contains("whiteboard") {
         "whiteboard"

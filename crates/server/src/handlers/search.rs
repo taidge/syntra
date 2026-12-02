@@ -1,14 +1,12 @@
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel::sql_types::{Bool, Text};
+use diesel::sql_types::{BigInt, Nullable, Text};
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 
 use syntra_core::dto::{ApiResponse, SearchResponse, SearchResult};
 use syntra_core::error::AppError;
 use syntra_core::models::DocumentType;
-use syntra_core::schema::documents::dsl as d;
-use syntra_core::schema::files::dsl as f;
 
 use crate::middleware::auth::get_user_id;
 
@@ -52,187 +50,105 @@ pub async fn search(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         return;
     }
 
-    let like_pattern = literal_like_pattern(q);
-    let offset_val = i64::from(page.saturating_sub(1)) * i64::from(per_page);
-    let limit_val = per_page as i64;
-
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
-            return;
-        }
-    };
-
-    let (rows, total) = if let Some(ref dt) = doc_type_filter {
-        let count_matches = diesel::dsl::sql::<Bool>("(files.name LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\' OR COALESCE(documents.content, '') LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\')");
-        let count_val: i64 = d::documents
-            .inner_join(f::files.on(d::file_id.eq(f::id)))
-            .filter(diesel::dsl::sql::<Bool>("((files.room_id IS NULL AND files.owner_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(") OR EXISTS (SELECT 1 FROM room_members JOIN rooms ON rooms.id=room_members.room_id JOIN users room_owner ON room_owner.id=rooms.owner_id WHERE room_members.room_id=files.room_id AND room_owner.tenant_id IS (SELECT tenant_id FROM users WHERE id=room_members.user_id) AND room_members.user_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(")) AND EXISTS (SELECT 1 FROM users owner_user JOIN users actor_user ON actor_user.id = ")
-                .bind::<Text,_>(&uid)
-                .sql(" WHERE owner_user.id = files.owner_id AND owner_user.tenant_id IS actor_user.tenant_id)"))
-            .filter(f::is_trashed.eq(false))
-            .filter(d::doc_type.eq(dt))
-            .filter(count_matches)
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap_or(0);
-
-        let row_matches = diesel::dsl::sql::<Bool>("(files.name LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\' OR COALESCE(documents.content, '') LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\')");
-        let results = d::documents
-            .inner_join(f::files.on(d::file_id.eq(f::id)))
-            .filter(diesel::dsl::sql::<Bool>("((files.room_id IS NULL AND files.owner_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(") OR EXISTS (SELECT 1 FROM room_members JOIN rooms ON rooms.id=room_members.room_id JOIN users room_owner ON room_owner.id=rooms.owner_id WHERE room_members.room_id=files.room_id AND room_owner.tenant_id IS (SELECT tenant_id FROM users WHERE id=room_members.user_id) AND room_members.user_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(")) AND EXISTS (SELECT 1 FROM users owner_user JOIN users actor_user ON actor_user.id = ")
-                .bind::<Text,_>(&uid)
-                .sql(" WHERE owner_user.id = files.owner_id AND owner_user.tenant_id IS actor_user.tenant_id)"))
-            .filter(f::is_trashed.eq(false))
-            .filter(d::doc_type.eq(dt))
-            .filter(row_matches)
-            .order(d::updated_at.desc())
-            .limit(limit_val)
-            .offset(offset_val)
-            .select((d::id, f::name, d::doc_type, d::content, d::updated_at))
-            .load::<(String, String, String, Option<String>, String)>(&mut conn)
-            .await;
-
-        (results, count_val as u64)
+    let page = page.max(1);
+    let (predicate, needle) = if q.chars().count() >= 3 {
+        // Quoting the entire expression preserves literal punctuation and FTS keywords.
+        (
+            "t.id IN (SELECT rowid FROM document_search_fts WHERE document_search_fts MATCH ?2)",
+            format!("\"{}\"", q.replace('"', "\"\"")),
+        )
     } else {
-        let count_matches = diesel::dsl::sql::<Bool>("(files.name LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\' OR COALESCE(documents.content, '') LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\')");
-        let count_val: i64 = d::documents
-            .inner_join(f::files.on(d::file_id.eq(f::id)))
-            .filter(diesel::dsl::sql::<Bool>("((files.room_id IS NULL AND files.owner_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(") OR EXISTS (SELECT 1 FROM room_members JOIN rooms ON rooms.id=room_members.room_id JOIN users room_owner ON room_owner.id=rooms.owner_id WHERE room_members.room_id=files.room_id AND room_owner.tenant_id IS (SELECT tenant_id FROM users WHERE id=room_members.user_id) AND room_members.user_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(")) AND EXISTS (SELECT 1 FROM users owner_user JOIN users actor_user ON actor_user.id = ")
-                .bind::<Text,_>(&uid)
-                .sql(" WHERE owner_user.id = files.owner_id AND owner_user.tenant_id IS actor_user.tenant_id)"))
-            .filter(f::is_trashed.eq(false))
-            .filter(count_matches)
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap_or(0);
-
-        let row_matches = diesel::dsl::sql::<Bool>("(files.name LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\' OR COALESCE(documents.content, '') LIKE ")
-            .bind::<Text, _>(&like_pattern)
-            .sql(" ESCAPE '\\')");
-        let results = d::documents
-            .inner_join(f::files.on(d::file_id.eq(f::id)))
-            .filter(diesel::dsl::sql::<Bool>("((files.room_id IS NULL AND files.owner_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(") OR EXISTS (SELECT 1 FROM room_members JOIN rooms ON rooms.id=room_members.room_id JOIN users room_owner ON room_owner.id=rooms.owner_id WHERE room_members.room_id=files.room_id AND room_owner.tenant_id IS (SELECT tenant_id FROM users WHERE id=room_members.user_id) AND room_members.user_id = ")
-                .bind::<Text,_>(&uid)
-                .sql(")) AND EXISTS (SELECT 1 FROM users owner_user JOIN users actor_user ON actor_user.id = ")
-                .bind::<Text,_>(&uid)
-                .sql(" WHERE owner_user.id = files.owner_id AND owner_user.tenant_id IS actor_user.tenant_id)"))
-            .filter(f::is_trashed.eq(false))
-            .filter(row_matches)
-            .order(d::updated_at.desc())
-            .limit(limit_val)
-            .offset(offset_val)
-            .select((d::id, f::name, d::doc_type, d::content, d::updated_at))
-            .load::<(String, String, String, Option<String>, String)>(&mut conn)
-            .await;
-
-        (results, count_val as u64)
+        (
+            r"(t.name LIKE ?2 ESCAPE '\' OR t.body LIKE ?2 ESCAPE '\')",
+            literal_like_pattern(q),
+        )
     };
-
-    match rows {
+    let visible = super::file_listing::VISIBLE_TO_ACTOR;
+    // Keep full bodies out of the hit set, the final sort and Diesel's result
+    // vector. SQLite evaluates the body subquery only for page rows whose title misses.
+    let sql = format!(
+        "WITH hits AS MATERIALIZED (
+        SELECT t.id AS text_id, documents.id, files.name, documents.doc_type, documents.updated_at
+          FROM document_search_text t JOIN documents ON documents.id = t.document_id
+          JOIN files ON files.id = documents.file_id
+         WHERE {predicate} AND files.is_trashed = 0 AND {visible}
+           AND (?3 IS NULL OR documents.doc_type = ?3)
+    ), page AS (SELECT * FROM hits ORDER BY updated_at DESC, id LIMIT ?4 OFFSET ?5)
+    SELECT totals.total, page.id, page.name, page.doc_type, page.updated_at,
+           CASE WHEN page.id IS NULL THEN NULL
+                WHEN syntra_search_excerpt(page.name, ?6) IS NOT NULL THEN page.name
+                ELSE COALESCE((SELECT syntra_search_excerpt(body, ?6)
+                                 FROM document_search_text WHERE id = page.text_id), page.name)
+           END AS snippet
+      FROM (SELECT COUNT(*) AS total FROM hits) totals LEFT JOIN page ON 1
+      ORDER BY page.updated_at DESC, page.id"
+    );
+    let result = diesel::sql_query(sql)
+        .bind::<Text, _>(&uid)
+        .bind::<Text, _>(needle)
+        .bind::<Nullable<Text>, _>(doc_type_filter)
+        .bind::<BigInt, _>(i64::from(per_page))
+        .bind::<BigInt, _>(i64::from(page - 1) * i64::from(per_page))
+        .bind::<Text, _>(q)
+        .load::<Hit>(&mut state.db.clone())
+        .await;
+    match result {
         Ok(rows) => {
-            let results: Vec<SearchResult> = rows
+            // The count row also exists when the requested page lies past the final hit.
+            let total = rows.first().map_or(0, |row| row.total as u64);
+            let results = rows
                 .into_iter()
-                .map(
-                    |(id_val, name_val, doc_type_str, content, updated_val)| SearchResult {
-                        id: id_val.parse().unwrap_or_default(),
-                        name: name_val.clone(),
-                        document_type: DocumentType::parse_lossy(&doc_type_str),
-                        snippet: search_snippet(&name_val, content.as_deref(), q),
+                .filter_map(|row| {
+                    let id = row.id?;
+                    let name = row.name?;
+                    Some(SearchResult {
+                        id: id.parse().unwrap_or_default(),
+                        snippet: row.snippet?,
+                        name,
+                        document_type: DocumentType::parse_lossy(
+                            row.doc_type.as_deref().unwrap_or_default(),
+                        ),
                         score: 1.0,
-                        updated_at: updated_val.parse().unwrap_or_else(|_| Utc::now()),
-                    },
-                )
+                        updated_at: row
+                            .updated_at
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or_else(Utc::now),
+                    })
+                })
                 .collect();
-
-            let resp = SearchResponse {
+            res.status_code(StatusCode::OK);
+            res.render(Json(ApiResponse::ok(SearchResponse {
                 results,
                 total,
                 page,
                 per_page,
-            };
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(resp)));
+            })));
         }
-        Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+        Err(error) => {
+            let error = AppError::from(error);
+            res.status_code(
+                StatusCode::from_u16(error.status_code())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            );
+            res.render(Json(ApiResponse::<()>::err(error.to_response())));
         }
     }
 }
 
-fn search_snippet(name: &str, content: Option<&str>, query: &str) -> String {
-    if name.to_lowercase().contains(&query.to_lowercase()) {
-        return name.to_string();
-    }
-    let Some(content) = content else {
-        return name.to_string();
-    };
-    let byte_index = content.find(query).or_else(|| {
-        query
-            .is_ascii()
-            .then(|| {
-                content
-                    .to_ascii_lowercase()
-                    .find(&query.to_ascii_lowercase())
-            })
-            .flatten()
-    });
-    let Some(byte_index) = byte_index else {
-        return name.to_string();
-    };
-    let start = content[..byte_index]
-        .char_indices()
-        .rev()
-        .nth(40)
-        .map_or(0, |(index, _)| index);
-    let end = content[byte_index..]
-        .char_indices()
-        .nth(120)
-        .map_or(content.len(), |(index, _)| byte_index + index);
-    let excerpt = &content[start..end];
-    format!(
-        "{}{}{}",
-        if start > 0 { "…" } else { "" },
-        excerpt,
-        if end < content.len() { "…" } else { "" }
-    )
+#[derive(QueryableByName)]
+struct Hit {
+    #[diesel(sql_type=BigInt)]
+    total: i64,
+    #[diesel(sql_type=Nullable<Text>)]
+    id: Option<String>,
+    #[diesel(sql_type=Nullable<Text>)]
+    name: Option<String>,
+    #[diesel(sql_type=Nullable<Text>)]
+    snippet: Option<String>,
+    #[diesel(sql_type=Nullable<Text>)]
+    doc_type: Option<String>,
+    #[diesel(sql_type=Nullable<Text>)]
+    updated_at: Option<String>,
 }
 
 fn literal_like_pattern(query: &str) -> String {
@@ -250,16 +166,7 @@ fn literal_like_pattern(query: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{literal_like_pattern, search_snippet};
-
-    #[test]
-    fn snippets_use_content_matches_without_breaking_utf8() {
-        let content = format!("{}关键字{}", "前".repeat(80), "后".repeat(160));
-        let snippet = search_snippet("Untitled", Some(&content), "关键字");
-        assert!(snippet.contains("关键字"));
-        assert!(snippet.starts_with('…'));
-        assert!(snippet.ends_with('…'));
-    }
+    use super::literal_like_pattern;
 
     #[test]
     fn like_wildcards_are_escaped_as_literal_text() {

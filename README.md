@@ -106,10 +106,10 @@ The authenticated PDF API is `GET/PUT /api/v1/files/{id}/pdf` (use `If-Match` fo
 
 ### Search
 
-- Search document names and stored content
+- Search document names and visible text, including words split across formatting runs
 - Filter by document type
 - Content-aware search result snippets
-- Paginated results
+- Paginated global results and folder-specific filename filtering
 
 ### Notifications
 

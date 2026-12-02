@@ -1,4 +1,10 @@
 {
+  "search.results": "Search results",
+  "file_mgr.no_matching_files": "No matching files in this folder",
+  "search.enter_query": "Enter a search term",
+  "search.no_results": "No matching documents",
+  "search.previous": "Previous page",
+  "search.next": "Next page",
   "common.save": "Save",
   "common.cancel": "Cancel",
   "common.delete": "Delete",
