@@ -2,11 +2,11 @@
 
 更新于 2026-12-03。
 
-## Calc 公式与命名区域
+## Calc 跨工作表计算
 
-**优先修复行列编辑后的引用。** 原生工作簿中，`A1=7`、`B1=A1+1`，命名区域 `Input` 指向 `A1`。在首行插入一行后，数值移到 A2，B2 的公式仍引用 A1，重算结果从 8 变为 1。`Input` 也仍指向 A1。[结构编辑](crates/doc-engine/src/calc/structure.rs) · [工作簿模型](crates/doc-engine/src/calc.rs)
+编辑器逐张工作表重算，公式求值时无法读取另一张表的单元格。用 Chromium 加载实际计算 worker，将第一张表的 A1 设为 7，本表公式 `=A1+1` 得到 8，第二张表中的 `=Data!A1+1` 返回 `Unexpected character: '!'`。[编辑器重算](crates/frontend/src/pages/calc/calculation.rs) · [公式求值](crates/doc-engine/src/calc.rs)
 
-验收时应从编辑器分别插入和删除行、列，保存重开并检查标准 XLSX 中的公式、缓存值和名称定义。上述插行样例应得到 `B2=A2+1`、结果 8，`Input` 指向 A2。另需覆盖区域部分删除和被引用单元格全部删除。
+验收时把 `Data!A1` 改为 9，检查另一张表的显示值、保存重开后的值、标准 XLSX 中的公式缓存均为 10。再在 Data 表首行插行，检查引用移至 A2 后这三处仍为 10。跨表循环引用也应能终止并返回错误。
 
 ## Writer 修订
 
