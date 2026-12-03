@@ -1182,8 +1182,14 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
         drawings: MAX_WORKBOOK_DRAWINGS,
         media_bytes: syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 2,
     };
+    let mut uncached_alignment = Vec::new();
     for (name, root, relations) in &sheets {
-        let Some(sheet) = workbook.sheets.iter_mut().find(|s| &s.name == name) else {
+        let Some((sheet_index, sheet)) = workbook
+            .sheets
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| &s.name == name)
+        else {
             continue;
         };
         let digit_width = styles.digit_width.unwrap_or(7.);
@@ -1263,19 +1269,6 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
                 );
             }
         }
-        // A missing formula cache is evaluated on a disposable sheet. Alignment
-        // follows its true result type without replacing imported cached data.
-        let evaluated = if sheet
-            .cells
-            .values()
-            .any(|cell| cell.formula.is_some() && matches!(cell.value, CellValue::Empty))
-        {
-            let mut evaluated = sheet.clone();
-            evaluated.recalculate();
-            Some(evaluated)
-        } else {
-            None
-        };
         for cell in root.descendants("c") {
             let Some(reference) = cell.attr("r").and_then(CellRef::from_a1) else {
                 continue;
@@ -1315,17 +1308,9 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
                 stored.value = CellValue::Date(value);
             }
             if styles.general_alignments.contains(&index) || styles.formats.get(index).is_none() {
-                let value = if stored.formula.is_some() && matches!(stored.value, CellValue::Empty)
-                {
-                    evaluated
-                        .as_ref()
-                        .and_then(|sheet| sheet.get_cell(reference.row, reference.col))
-                        .map(|cell| &cell.value)
-                        .unwrap_or(&stored.value)
-                } else {
-                    &stored.value
-                };
-                if matches!(value, CellValue::Number(_) | CellValue::Date(_)) {
+                if stored.formula.is_some() && matches!(stored.value, CellValue::Empty) {
+                    uncached_alignment.push((sheet_index, reference));
+                } else if matches!(stored.value, CellValue::Number(_) | CellValue::Date(_)) {
                     stored.format.horizontal_align = HAlign::Right;
                 }
             }
@@ -1406,6 +1391,18 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
                 &mut workbook.metadata.import_warnings,
                 "Worksheet protection, legacy drawings or extension records may not be fully represented; the original file remains available.",
             );
+        }
+    }
+    // Infer alignment after reading every sheet, including later-sheet dependencies.
+    // Keep the cached values supplied by the external workbook intact.
+    if !uncached_alignment.is_empty() {
+        let values = evaluate_cells(&workbook.sheets, &uncached_alignment);
+        for ((index, reference), value) in uncached_alignment.into_iter().zip(values) {
+            if matches!(value, CellValue::Number(_) | CellValue::Date(_))
+                && let Some(cell) = workbook.sheets[index].cells.get_mut(&reference)
+            {
+                cell.format.horizontal_align = HAlign::Right;
+            }
         }
     }
     for name in root.descendants("definedName") {

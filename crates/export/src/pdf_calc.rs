@@ -13,8 +13,8 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
     let mut budget_drawings = MAX_WORKBOOK_DRAWINGS;
     let mut budget_pages = 500usize;
     let (header_width, header_height) = if reader { (28., 20.) } else { (0., 0.) };
-    for (sheet_index, sheet) in workbook.sheets.iter_mut().enumerate() {
-        sheet.recalculate();
+    workbook.recalculate();
+    for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
         let rows = sheet
             .cells
             .keys()
@@ -451,7 +451,7 @@ mod tests {
         let mut workbook = Workbook::new("账单".into());
         let sheet = &mut workbook.sheets[0];
         sheet.set_cell(0, 0, CellValue::Number(12.5));
-        sheet.set_formula(1, 0, "=A1*2".into());
+        sheet.set_formula(1, 0, "=A1*Factors!A1".into());
         sheet
             .cells
             .get_mut(&CellRef::new(1, 0))
@@ -462,6 +462,9 @@ mod tests {
             start: CellRef::new(0, 1),
             end: CellRef::new(0, 2),
         });
+        workbook
+            .add_sheet("Factors".into())
+            .set_cell(0, 0, CellValue::Number(2.0));
         let printed = render(&serde_json::to_value(workbook).unwrap(), false).unwrap();
         assert!(printed.html.contains("25.00"));
         assert!(printed.html.contains("colspan=\"2\""));

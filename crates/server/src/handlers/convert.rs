@@ -133,7 +133,7 @@ pub(super) async fn export_content(
             (DocumentType::Calc, ExportFormat::Csv) => {
                 match serde_json::from_value::<syntra_doc_engine::Workbook>(content) {
                     Ok(mut wb) => {
-                        for sheet in &mut wb.sheets { sheet.recalculate(); }
+                        wb.recalculate();
                         if let Some(sheet) = wb.sheets.first() {
                             let rows = sheet.cells.keys().map(|r| u64::from(r.row) + 1).max().unwrap_or(1);
                             let cols = sheet.cells.keys().map(|r| u64::from(r.col) + 1).max().unwrap_or(1);
@@ -158,7 +158,7 @@ pub(super) async fn export_content(
             (DocumentType::Calc, ExportFormat::Xlsx) => {
                 match serde_json::from_value::<syntra_doc_engine::Workbook>(content) {
                     Ok(mut wb) => {
-                        for sheet in &mut wb.sheets {sheet.recalculate();}
+                        wb.recalculate();
                         syntra_export::xlsx::workbook_to_xlsx(&wb)
                     },
                     Err(e) => Err(format!("Failed to parse workbook: {e}")),
@@ -183,6 +183,26 @@ pub(super) async fn export_content(
 #[cfg(test)]
 mod conversion_worker_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn csv_export_recalculates_formulas_using_later_sheets() {
+        use syntra_doc_engine::{CellValue, Workbook};
+
+        let mut book = Workbook::new("Totals".into());
+        book.sheets[0].set_formula(0, 0, "=SUM('Line items'!A1:A2)".into());
+        let items = book.add_sheet("Line items".into());
+        items.set_cell(0, 0, CellValue::Number(7.0));
+        items.set_formula(1, 0, "=A1+1".into());
+        let csv = export_content(
+            serde_json::to_string(&book).unwrap(),
+            "calc".into(),
+            ExportFormat::Csv,
+            "csv".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(csv, b"15\r\n");
+    }
 
     #[tokio::test]
     async fn cancelled_export_releases_its_slot_only_after_blocking_work_finishes() {

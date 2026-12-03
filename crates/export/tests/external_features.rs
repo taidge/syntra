@@ -42,6 +42,45 @@ fn replace(bytes: &[u8], path: &str, value: &str) -> Vec<u8> {
     output.finish().unwrap().into_inner()
 }
 #[test]
+fn cross_sheet_cycle_exports_readable_error_caches_without_losing_formulas() {
+    let mut book = Workbook::new("Circular".into());
+    book.sheets[0].set_formula(0, 0, "=Other!A1".into());
+    book.add_sheet("Other".into())
+        .set_formula(0, 0, "=Sheet1!A1".into());
+    book.recalculate();
+    let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    let native = syntra_export::xlsx::xlsx_to_workbook(&bytes).unwrap();
+    let standard = syntra_export::xlsx::xlsx_to_workbook(&replace(&bytes, "unused", "")).unwrap();
+    for (index, formula) in ["=Other!A1", "=Sheet1!A1"].iter().enumerate() {
+        let source = native.sheets[index].get_cell(0, 0).unwrap();
+        assert!(matches!(&source.value, CellValue::Error(e) if e == "Circular reference"));
+        let cell = standard.sheets[index].get_cell(0, 0).unwrap();
+        assert_eq!(cell.formula.as_deref(), Some(*formula));
+        assert!(matches!(&cell.value, CellValue::Error(e) if e == "#VALUE!"));
+    }
+}
+
+#[test]
+fn imported_general_alignment_uses_formula_results_from_other_sheets() {
+    let mut book = Workbook::new("Totals".into());
+    book.sheets[0].set_formula(0, 0, "=Data!A1+1".into());
+    book.sheets[0].set_formula(1, 0, "=Data!B1".into());
+    let data = book.add_sheet("Data".into());
+    data.set_cell(0, 0, CellValue::Number(7.0));
+    data.set_cell(0, 1, CellValue::Text("label".into()));
+    let raw = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    let styles =
+        part(&raw, "xl/styles.xml").replace("horizontal=\"left\"", "horizontal=\"general\"");
+    let standard = replace(&raw, "xl/styles.xml", &styles);
+    let imported = syntra_export::xlsx::xlsx_to_workbook(&standard).unwrap();
+    let numeric = imported.sheets[0].get_cell(0, 0).unwrap();
+    let text = imported.sheets[0].get_cell(1, 0).unwrap();
+    assert_eq!(numeric.format.horizontal_align, HAlign::Right);
+    assert_eq!(text.format.horizontal_align, HAlign::Left);
+    assert!(matches!(numeric.value, CellValue::Empty));
+}
+
+#[test]
 fn structural_edits_preserve_names_in_standard_xlsx() {
     let mut book = Workbook::new("References".into());
     let sheet = &mut book.sheets[0];

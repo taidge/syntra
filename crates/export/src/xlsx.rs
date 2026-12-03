@@ -660,10 +660,13 @@ fn sheet_to_xml(
                             CellValue::Number(n) => {
                                 xml.push_str(&format!("<v>{}</v>", n));
                             }
-                            CellValue::Text(s) | CellValue::Date(s) | CellValue::Error(s) => {
+                            CellValue::Text(s) | CellValue::Date(s) => {
                                 // For formula cells with text results, inline the
                                 // string rather than using the shared strings table.
                                 xml.push_str(&format!("<v>{}</v>", escape_xml(s)));
+                            }
+                            CellValue::Error(error) => {
+                                xml.push_str(&format!("<v>{}</v>", xlsx_error_value(error)));
                             }
                             CellValue::Boolean(value) => {
                                 xml.push_str(if *value { "<v>1</v>" } else { "<v>0</v>" })
@@ -706,7 +709,7 @@ fn sheet_to_xml(
                         xml.push_str(&format!(
                             "<c r=\"{}\" t=\"e\"><v>{}</v></c>",
                             cell_ref,
-                            escape_xml(e)
+                            xlsx_error_value(e)
                         ));
                     }
                     // Empty
@@ -1122,6 +1125,16 @@ fn sheet_chart_xml(
         return Err("Native chart XML exceeds the Office part expansion budget".into());
     }
     Ok(xml)
+}
+
+/// SpreadsheetML has no circular-reference error token. Keep the diagnostic
+/// in the native workbook and use a portable error for the worksheet cache.
+fn xlsx_error_value(error: &str) -> String {
+    if error == "Circular reference" {
+        "#VALUE!".into()
+    } else {
+        escape_xml(error)
+    }
 }
 
 /// Escape characters that are special in XML.
