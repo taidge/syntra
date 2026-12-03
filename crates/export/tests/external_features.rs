@@ -42,6 +42,60 @@ fn replace(bytes: &[u8], path: &str, value: &str) -> Vec<u8> {
     output.finish().unwrap().into_inner()
 }
 #[test]
+fn structural_edits_preserve_names_in_standard_xlsx() {
+    let mut book = Workbook::new("References".into());
+    let sheet = &mut book.sheets[0];
+    let id = sheet.id;
+    sheet.name = "Q1's plan!".into();
+    sheet.set_cell(0, 0, CellValue::Number(7.0));
+    sheet.set_formula(0, 1, "=A1+1".into());
+    // A name saved before structural edits tracked invalid references.
+    let name: NamedRange = serde_json::from_value(serde_json::json!({
+        "name": "Input", "sheet_id": id, "start": {"row":0, "col":0}, "end": {"row":0, "col":0}
+    }))
+    .unwrap();
+    let other = book.add_sheet("Other".into());
+    other.set_formula(0, 0, "='Q1''s plan!'!A1+B2".into());
+    let other_id = other.id;
+    book.named_ranges.push(NamedRange {
+        sheet_id: other_id,
+        name: "Local".into(),
+        ..name.clone()
+    });
+    book.named_ranges.push(name);
+
+    assert!(book.apply_axis_edit(id, AxisEdit::insert(SheetAxis::Row, 0, 1)));
+    book.sheets[0].recalculate();
+    let cached = book.sheets[0].get_cell(1, 1).unwrap();
+    assert_eq!(cached.formula.as_deref(), Some("=A2+1"));
+    assert!(matches!(cached.value, CellValue::Number(8.0)));
+    assert_eq!(
+        book.sheets[1].get_cell(0, 0).unwrap().formula.as_deref(),
+        Some("='Q1''s plan!'!A2+B2")
+    );
+    let exported = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    let standard = |bytes: &[u8]| {
+        syntra_export::xlsx::xlsx_to_workbook(&replace(bytes, "unused", "")).unwrap()
+    };
+    let reparsed = standard(&exported);
+    assert_eq!(reparsed.named_ranges[0].start, CellRef::new(0, 0));
+    assert_eq!(reparsed.named_ranges[1].start, CellRef::new(1, 0));
+    assert!(!reparsed.named_ranges[1].invalid_reference);
+    assert!(part(&exported, "xl/workbook.xml").contains("!$A$2:$A$2</definedName>"));
+
+    assert!(book.apply_axis_edit(id, AxisEdit::delete(SheetAxis::Column, 0, 1)));
+    book.sheets[0].recalculate();
+    let exported = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    assert!(part(&exported, "xl/workbook.xml").contains("!#REF!</definedName>"));
+    let reparsed = standard(&exported);
+    assert!(reparsed.named_ranges[1].invalid_reference);
+    assert!(!reparsed.named_ranges[0].invalid_reference);
+    let cached = reparsed.sheets[0].get_cell(1, 0).unwrap();
+    assert_eq!(cached.formula.as_deref(), Some("=#REF!+1"));
+    assert!(matches!(&cached.value, CellValue::Error(error) if error == "#REF!"));
+}
+
+#[test]
 fn xlsx_preserves_custom_height_on_an_otherwise_empty_row() {
     let mut book = Workbook::new("Row heights".into());
     let last = CellRef::WORKSHEET_ROWS - 1;

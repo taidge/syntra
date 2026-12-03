@@ -1,5 +1,6 @@
 //! Coordinate rules for inserting and deleting worksheet rows and columns.
 use super::{CellRef, MergedRange, Sheet};
+mod formula;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SheetAxis {
@@ -100,21 +101,17 @@ impl AxisEdit {
         Some(cell)
     }
 
-    /// Inserting inside a merge extends it. Deleting cells keeps the extent
-    /// of the surviving cells; a fully deleted or single-cell merge disappears.
-    pub fn merged(self, range: &MergedRange) -> Option<MergedRange> {
-        let mut start = CellRef::new(
-            range.start.row.min(range.end.row),
-            range.start.col.min(range.end.col),
-        );
-        let mut end = CellRef::new(
-            range.start.row.max(range.end.row),
-            range.start.col.max(range.end.col),
-        );
-        let first = self.axis.index(start.row, start.col);
-        let last = self.axis.index(end.row, end.col);
+    /// Transform an inclusive range, retaining surviving cells in the original
+    /// endpoint order. This also represents a range reduced to a single cell.
+    pub fn range(&self, start: &CellRef, end: &CellRef) -> Option<(CellRef, CellRef)> {
+        let a = self.axis.index(start.row, start.col);
+        let b = self.axis.index(end.row, end.col);
+        let (first, last) = (a.min(b), a.max(b));
         let (first, last) = if self.insert {
-            (self.index(first)?, self.index(last)?)
+            (
+                self.index(first)?,
+                self.index(last).unwrap_or(self.axis.limit() - 1),
+            )
         } else {
             // Map half-open boundaries to count the remaining rows/columns.
             let lo = self.anchor_index(u64::from(first));
@@ -124,8 +121,17 @@ impl AxisEdit {
             }
             (lo as u32, (hi - 1) as u32)
         };
-        self.axis.set(&mut start, first);
-        self.axis.set(&mut end, last);
+        let (mut start, mut end) = (start.clone(), end.clone());
+        self.axis.set(&mut start, if a <= b { first } else { last });
+        self.axis.set(&mut end, if a <= b { last } else { first });
+        Some((start, end))
+    }
+
+    /// A fully deleted or single-cell merge disappears.
+    pub fn merged(self, range: &MergedRange) -> Option<MergedRange> {
+        let (a, b) = self.range(&range.start, &range.end)?;
+        let start = CellRef::new(a.row.min(b.row), a.col.min(b.col));
+        let end = CellRef::new(a.row.max(b.row), a.col.max(b.col));
         (start != end).then_some(MergedRange { start, end })
     }
 }
@@ -171,7 +177,9 @@ impl Sheet {
         }
     }
 
-    /// Move sparse cells, merges, custom sizes and drawing references.
+    /// Move sparse cells and their layout, and update this sheet's formulas.
+    /// Use [`Workbook::apply_axis_edit`](super::Workbook::apply_axis_edit)
+    /// when names or formulas in other sheets can refer to this sheet.
     /// Returns false if an insertion would discard cells or custom layout.
     pub fn apply_axis_edit(&mut self, edit: AxisEdit) -> bool {
         if edit.count == 0 {
@@ -208,7 +216,13 @@ impl Sheet {
         }
         self.cells = std::mem::take(&mut self.cells)
             .into_iter()
-            .filter_map(|(key, cell)| Some((edit.cell(key)?, cell)))
+            .filter_map(|(key, mut cell)| {
+                let key = edit.cell(key)?;
+                if let Some(formula) = &mut cell.formula {
+                    *formula = edit.rewrite_formula(formula, &self.name, &self.name);
+                }
+                Some((key, cell))
+            })
             .collect();
         *sizes = std::mem::take(sizes)
             .into_iter()

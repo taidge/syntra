@@ -71,6 +71,32 @@ impl Workbook {
         self.sheets.last_mut().expect("just pushed")
     }
 
+    /// Edit the sheet and update references to it throughout this workbook.
+    pub fn apply_axis_edit(&mut self, sheet_id: Uuid, edit: AxisEdit) -> bool {
+        let Some(sheet) = self.sheets.iter_mut().find(|sheet| sheet.id == sheet_id) else {
+            return false;
+        };
+        if !sheet.apply_axis_edit(edit) {
+            return false;
+        }
+        let edited_name = sheet.name.clone();
+        for other in self.sheets.iter_mut().filter(|sheet| sheet.id != sheet_id) {
+            for cell in other.cells.values_mut() {
+                if let Some(formula) = &mut cell.formula {
+                    *formula = edit.rewrite_formula(formula, &other.name, &edited_name);
+                }
+            }
+        }
+        for range in self
+            .named_ranges
+            .iter_mut()
+            .filter(|r| r.sheet_id == sheet_id)
+        {
+            range.apply_axis_edit(edit);
+        }
+        true
+    }
+
     /// Recalculate one persisted pivot table and write a two-column
     /// key/value result into its target sheet.
     pub fn refresh_pivot(&mut self, pivot_id: Uuid) -> Result<(), String> {
@@ -445,8 +471,12 @@ impl CellRef {
 
     /// Convert to A1-style notation (e.g. `(0, 0) -> "A1"`).
     pub fn to_a1(&self) -> String {
+        self.to_a1_with_anchors(false, false)
+    }
+
+    pub fn to_a1_with_anchors(&self, absolute_column: bool, absolute_row: bool) -> String {
         let mut col_str = String::new();
-        let mut c = self.col + 1; // 1-based for conversion
+        let mut c = u64::from(self.col) + 1; // 1-based for conversion
         while c > 0 {
             c -= 1;
             col_str.push((b'A' + (c % 26) as u8) as char);
@@ -454,7 +484,12 @@ impl CellRef {
         }
         // The letters were pushed in reverse order.
         let col_str: String = col_str.chars().rev().collect();
-        format!("{}{}", col_str, self.row + 1)
+        let col_anchor = if absolute_column { "$" } else { "" };
+        let row_anchor = if absolute_row { "$" } else { "" };
+        format!(
+            "{col_anchor}{col_str}{row_anchor}{}",
+            u64::from(self.row) + 1
+        )
     }
 }
 
@@ -681,6 +716,22 @@ pub struct NamedRange {
     pub sheet_id: Uuid,
     pub start: CellRef,
     pub end: CellRef,
+    /// All referenced cells were deleted or moved outside the worksheet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid_reference: bool,
+}
+
+impl NamedRange {
+    pub fn apply_axis_edit(&mut self, edit: AxisEdit) {
+        if !self.invalid_reference {
+            if let Some((start, end)) = edit.range(&self.start, &self.end) {
+                self.start = start;
+                self.end = end;
+            } else {
+                self.invalid_reference = true;
+            }
+        }
+    }
 }
 
 /// Input constraint attached to a worksheet range.
@@ -1092,6 +1143,7 @@ use std::fmt;
 /// Tokens produced by the formula lexer.
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
+    RefError,
     Number(f64),
     StringLit(String),
     Bool(bool),
@@ -1119,6 +1171,7 @@ enum Token {
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Token::RefError => write!(f, "#REF!"),
             Token::Number(n) => write!(f, "{n}"),
             Token::StringLit(s) => write!(f, "\"{s}\""),
             Token::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
@@ -1158,6 +1211,15 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     while i < len {
         let ch = chars[i];
         match ch {
+            '#' if chars.get(i..i + 5).is_some_and(|s| {
+                s.iter()
+                    .zip("#REF!".chars())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+            }) =>
+            {
+                tokens.push(Token::RefError);
+                i += 5;
+            }
             // whitespace – skip
             ' ' | '\t' | '\r' | '\n' => {
                 i += 1;
@@ -1167,14 +1229,19 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             '"' => {
                 i += 1;
                 let mut s = String::new();
-                while i < len && chars[i] != '"' {
-                    s.push(chars[i]);
+                loop {
+                    let Some(&ch) = chars.get(i) else {
+                        return Err("Unterminated string literal".into());
+                    };
                     i += 1;
+                    if ch == '"' {
+                        if chars.get(i) != Some(&'"') {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    s.push(ch);
                 }
-                if i >= len {
-                    return Err("Unterminated string literal".into());
-                }
-                i += 1; // closing quote
                 tokens.push(Token::StringLit(s));
             }
 
@@ -1337,6 +1404,7 @@ fn strip_dollars(s: &str) -> String {
 
 #[derive(Debug, Clone)]
 enum Expr {
+    RefError,
     Number(f64),
     StringLit(String),
     Bool(bool),
@@ -1496,6 +1564,10 @@ impl Parser {
     /// primary = number | string | bool | function_call | cell_range | "(" expr ")"
     fn parse_primary(&mut self) -> Result<Expr, String> {
         match self.peek().cloned() {
+            Some(Token::RefError) => {
+                self.advance();
+                Ok(Expr::RefError)
+            }
             Some(Token::Number(n)) => {
                 self.advance();
                 Ok(Expr::Number(n))
@@ -2177,6 +2249,7 @@ impl Sheet {
 
     fn eval_expr_inner(&self, expr: &Expr) -> CellValue {
         match expr {
+            Expr::RefError => CellValue::Error("#REF!".into()),
             Expr::Number(n) => CellValue::Number(*n),
             Expr::StringLit(s) => CellValue::Text(s.clone()),
             Expr::Bool(b) => CellValue::Boolean(*b),
@@ -2184,6 +2257,9 @@ impl Sheet {
             Expr::Range(_, _) => CellValue::Error("Range used outside of function".into()),
             Expr::UnaryMinus(inner) => {
                 let val = self.eval_expr(inner);
+                if matches!(val, CellValue::Error(_)) {
+                    return val;
+                }
                 match val.as_number() {
                     Some(n) => CellValue::Number(-n),
                     None => CellValue::Error("Cannot negate non-number".into()),
@@ -2248,15 +2324,17 @@ impl Sheet {
 
     /// Evaluate a binary operation.
     fn eval_binop(&self, lhs: &Expr, op: BinOp, rhs: &Expr) -> CellValue {
-        // Concatenation
+        let l = self.eval_expr(lhs);
+        if matches!(l, CellValue::Error(_)) {
+            return l;
+        }
+        let r = self.eval_expr(rhs);
+        if matches!(r, CellValue::Error(_)) {
+            return r;
+        }
         if matches!(op, BinOp::Concat) {
-            let l = self.eval_expr(lhs);
-            let r = self.eval_expr(rhs);
             return CellValue::Text(format!("{}{}", l.as_text(), r.as_text()));
         }
-
-        let l = self.eval_expr(lhs);
-        let r = self.eval_expr(rhs);
 
         // Comparison operators work on numbers or strings
         match op {
@@ -2311,6 +2389,13 @@ impl Sheet {
     // -----------------------------------------------------------------------
 
     fn eval_function(&self, name: &str, args: &[Expr]) -> CellValue {
+        // These functions inspect range arguments without evaluating them.
+        // A deleted range is an error operand, rather than a malformed range.
+        if matches!(name, "COUNTIF" | "SUMIF" | "VLOOKUP")
+            && args.iter().any(|arg| matches!(arg, Expr::RefError))
+        {
+            return CellValue::Error("#REF!".into());
+        }
         match name {
             "SUM" => self.fn_sum(args),
             "AVG" | "AVERAGE" => self.fn_average(args),
@@ -2319,16 +2404,17 @@ impl Sheet {
             "MIN" => self.fn_min(args),
             "MAX" => self.fn_max(args),
             "IF" => self.fn_if(args),
-            "ABS" => self.fn_abs(args),
-            "ROUND" => self.fn_round(args),
+            "IFERROR" => self.fn_iferror(args),
+            "ABS" => self.eval_scalars(args, Self::fn_abs),
+            "ROUND" => self.eval_scalars(args, Self::fn_round),
             "CONCATENATE" => self.fn_concatenate(args),
-            "LEN" => self.fn_len(args),
-            "LEFT" => self.fn_left(args),
-            "RIGHT" => self.fn_right(args),
-            "MID" => self.fn_mid(args),
-            "UPPER" => self.fn_upper(args),
-            "LOWER" => self.fn_lower(args),
-            "TRIM" => self.fn_trim(args),
+            "LEN" => self.eval_scalars(args, Self::fn_len),
+            "LEFT" => self.eval_scalars(args, Self::fn_left),
+            "RIGHT" => self.eval_scalars(args, Self::fn_right),
+            "MID" => self.eval_scalars(args, Self::fn_mid),
+            "UPPER" => self.eval_scalars(args, Self::fn_upper),
+            "LOWER" => self.eval_scalars(args, Self::fn_lower),
+            "TRIM" => self.eval_scalars(args, Self::fn_trim),
             "NOW" => self.fn_now(args),
             "TODAY" => self.fn_today(args),
             "VLOOKUP" => self.fn_vlookup(args),
@@ -2336,6 +2422,33 @@ impl Sheet {
             "SUMIF" => self.fn_sumif(args),
             _ => CellValue::Error(format!("Unknown function: {name}")),
         }
+    }
+
+    fn fn_iferror(&self, args: &[Expr]) -> CellValue {
+        let [value, fallback] = args else {
+            return CellValue::Error("IFERROR requires 2 arguments".into());
+        };
+        match self.eval_expr(value) {
+            CellValue::Error(_) => self.eval_expr(fallback),
+            value => value,
+        }
+    }
+
+    fn eval_scalars(&self, args: &[Expr], apply: fn(&[CellValue]) -> CellValue) -> CellValue {
+        // The scalar builtins accept at most three arguments. Let each one
+        // report its own arity error without evaluating an oversized input.
+        if args.len() > 3 {
+            return apply(&[]);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.eval_expr(arg);
+            if matches!(value, CellValue::Error(_)) {
+                return value;
+            }
+            values.push(value);
+        }
+        apply(&values)
     }
 
     /// Collect numeric values from a mixed list of expressions that may
@@ -2471,26 +2584,26 @@ impl Sheet {
         }
     }
 
-    fn fn_abs(&self, args: &[Expr]) -> CellValue {
+    fn fn_abs(args: &[CellValue]) -> CellValue {
         if args.len() != 1 {
             return CellValue::Error("ABS requires 1 argument".into());
         }
-        match self.eval_expr(&args[0]).as_number() {
+        match args[0].as_number() {
             Some(n) => CellValue::Number(n.abs()),
             None => CellValue::Error("#VALUE!".into()),
         }
     }
 
-    fn fn_round(&self, args: &[Expr]) -> CellValue {
+    fn fn_round(args: &[CellValue]) -> CellValue {
         if args.is_empty() || args.len() > 2 {
             return CellValue::Error("ROUND requires 1 or 2 arguments".into());
         }
-        let n = match self.eval_expr(&args[0]).as_number() {
+        let n = match args[0].as_number() {
             Some(v) => v,
             None => return CellValue::Error("#VALUE!".into()),
         };
         let digits = if args.len() == 2 {
-            match self.eval_expr(&args[1]).as_number() {
+            match args[1].as_number() {
                 Some(d) => d as i32,
                 None => return CellValue::Error("#VALUE!".into()),
             }
@@ -2505,6 +2618,9 @@ impl Sheet {
         let mut result = String::new();
         for arg in args {
             let v = self.eval_expr(arg);
+            if matches!(v, CellValue::Error(_)) {
+                return v;
+            }
             if result.len() > 1024 * 1024 {
                 charge_calculation(MAX_CALCULATION_STEPS + 1);
                 return budget_error();
@@ -2514,22 +2630,22 @@ impl Sheet {
         CellValue::Text(result)
     }
 
-    fn fn_len(&self, args: &[Expr]) -> CellValue {
+    fn fn_len(args: &[CellValue]) -> CellValue {
         if args.len() != 1 {
             return CellValue::Error("LEN requires 1 argument".into());
         }
-        let s = self.eval_expr(&args[0]).as_text();
+        let s = args[0].as_text();
         // Excel LEN counts characters, not UTF-8 bytes.
         CellValue::Number(s.chars().count() as f64)
     }
 
-    fn fn_left(&self, args: &[Expr]) -> CellValue {
+    fn fn_left(args: &[CellValue]) -> CellValue {
         if args.is_empty() || args.len() > 2 {
             return CellValue::Error("LEFT requires 1 or 2 arguments".into());
         }
-        let s = self.eval_expr(&args[0]).as_text();
+        let s = args[0].as_text();
         let n = if args.len() == 2 {
-            match self.eval_expr(&args[1]).as_number() {
+            match args[1].as_number() {
                 Some(v) => v.max(0.0) as usize,
                 None => return CellValue::Error("#VALUE!".into()),
             }
@@ -2540,13 +2656,13 @@ impl Sheet {
         CellValue::Text(result)
     }
 
-    fn fn_right(&self, args: &[Expr]) -> CellValue {
+    fn fn_right(args: &[CellValue]) -> CellValue {
         if args.is_empty() || args.len() > 2 {
             return CellValue::Error("RIGHT requires 1 or 2 arguments".into());
         }
-        let s = self.eval_expr(&args[0]).as_text();
+        let s = args[0].as_text();
         let n = if args.len() == 2 {
-            match self.eval_expr(&args[1]).as_number() {
+            match args[1].as_number() {
                 Some(v) => v.max(0.0) as usize,
                 None => return CellValue::Error("#VALUE!".into()),
             }
@@ -2559,16 +2675,16 @@ impl Sheet {
         CellValue::Text(result)
     }
 
-    fn fn_mid(&self, args: &[Expr]) -> CellValue {
+    fn fn_mid(args: &[CellValue]) -> CellValue {
         if args.len() != 3 {
             return CellValue::Error("MID requires 3 arguments".into());
         }
-        let s = self.eval_expr(&args[0]).as_text();
-        let start = match self.eval_expr(&args[1]).as_number() {
+        let s = args[0].as_text();
+        let start = match args[1].as_number() {
             Some(v) => (v.max(1.0) as usize).saturating_sub(1), // 1-based
             None => return CellValue::Error("#VALUE!".into()),
         };
-        let n = match self.eval_expr(&args[2]).as_number() {
+        let n = match args[2].as_number() {
             Some(v) => v.max(0.0) as usize,
             None => return CellValue::Error("#VALUE!".into()),
         };
@@ -2576,27 +2692,27 @@ impl Sheet {
         CellValue::Text(result)
     }
 
-    fn fn_upper(&self, args: &[Expr]) -> CellValue {
+    fn fn_upper(args: &[CellValue]) -> CellValue {
         if args.len() != 1 {
             return CellValue::Error("UPPER requires 1 argument".into());
         }
-        CellValue::Text(self.eval_expr(&args[0]).as_text().to_uppercase())
+        CellValue::Text(args[0].as_text().to_uppercase())
     }
 
-    fn fn_lower(&self, args: &[Expr]) -> CellValue {
+    fn fn_lower(args: &[CellValue]) -> CellValue {
         if args.len() != 1 {
             return CellValue::Error("LOWER requires 1 argument".into());
         }
-        CellValue::Text(self.eval_expr(&args[0]).as_text().to_lowercase())
+        CellValue::Text(args[0].as_text().to_lowercase())
     }
 
-    fn fn_trim(&self, args: &[Expr]) -> CellValue {
+    fn fn_trim(args: &[CellValue]) -> CellValue {
         if args.len() != 1 {
             return CellValue::Error("TRIM requires 1 argument".into());
         }
         // Excel TRIM removes leading/trailing spaces and collapses internal
         // runs of spaces to a single space.
-        let s = self.eval_expr(&args[0]).as_text();
+        let s = args[0].as_text();
         let trimmed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
         CellValue::Text(trimmed)
     }

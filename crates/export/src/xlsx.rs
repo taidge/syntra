@@ -311,12 +311,19 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
         wbxml.push_str("<definedNames>");
         for range in &wb.named_ranges {
             if let Some(sheet) = wb.sheets.iter().find(|sheet| sheet.id == range.sheet_id) {
+                let reference = if range.invalid_reference {
+                    "#REF!".to_owned()
+                } else {
+                    format!(
+                        "{}:{}",
+                        range.start.to_a1_with_anchors(true, true),
+                        range.end.to_a1_with_anchors(true, true)
+                    )
+                };
                 wbxml.push_str(&format!(
-                    "<definedName name=\"{}\">'{}'!{}:{}</definedName>",
+                    "<definedName name=\"{}\">'{}'!{reference}</definedName>",
                     escape_xml(&range.name),
-                    escape_xml(&sheet.name.replace('\'', "''")),
-                    range.start.to_a1(),
-                    range.end.to_a1()
+                    escape_xml(&sheet.name.replace('\'', "''"))
                 ));
             }
         }
@@ -1224,7 +1231,7 @@ fn data_to_cell_value(data: &Data) -> Option<CellValue> {
         Data::DateTime(dt) => Some(CellValue::Text(dt.to_string())),
         Data::DateTimeIso(s) => Some(CellValue::Date(s.clone())),
         Data::DurationIso(s) => Some(CellValue::Text(s.clone())),
-        Data::Error(e) => Some(CellValue::Error(format!("{:?}", e))),
+        Data::Error(e) => Some(CellValue::Error(e.to_string())),
     }
 }
 
@@ -1472,6 +1479,7 @@ mod tests {
             sheet_id,
             start: CellRef::new(0, 0),
             end: CellRef::new(9, 0),
+            invalid_reference: false,
         });
 
         let bytes = workbook_to_xlsx(&wb).unwrap();

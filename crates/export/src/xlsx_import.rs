@@ -464,14 +464,41 @@ fn range(reference: &str) -> Option<(CellRef, CellRef)> {
     }
     Some((start, end))
 }
-fn qualified(reference: &str) -> Option<(String, CellRef, CellRef)> {
-    let (sheet, reference) = reference.trim().rsplit_once('!')?;
-    let sheet = sheet.trim_matches('\'').replace("''", "'");
+fn local_sheet_name(sheet: &str) -> Option<String> {
     if sheet.contains(['[', ']']) {
         return None;
     }
+    Some(match sheet.strip_prefix('\'') {
+        Some(quoted) => quoted.strip_suffix('\'')?.replace("''", "'"),
+        None => sheet.to_owned(),
+    })
+}
+fn qualified(reference: &str) -> Option<(String, CellRef, CellRef)> {
+    let (sheet, reference) = reference.trim().rsplit_once('!')?;
     let (start, end) = range(reference)?;
-    Some((sheet, start, end))
+    Some((local_sheet_name(sheet)?, start, end))
+}
+fn defined_range(name: &str, formula: &str, sheets: &[Sheet]) -> Option<NamedRange> {
+    let (sheet, start, end, invalid_reference) = if let Some(sheet) = formula.strip_suffix("!#REF!")
+    {
+        (
+            local_sheet_name(sheet)?,
+            CellRef::new(0, 0),
+            CellRef::new(0, 0),
+            true,
+        )
+    } else {
+        let (sheet, start, end) = qualified(formula)?;
+        (sheet, start, end, false)
+    };
+    let sheet_id = sheets.iter().find(|s| s.name == sheet)?.id;
+    Some(NamedRange {
+        name: name.to_owned(),
+        sheet_id,
+        start,
+        end,
+        invalid_reference,
+    })
 }
 fn date(serial: f64, date1904: bool) -> Option<String> {
     if !serial.is_finite() || serial.abs() > 3_000_000.0 {
@@ -1392,16 +1419,9 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
             );
             continue;
         }
-        if let Some((sheet, start, end)) = qualified(name.all_text().trim())
-            && let Some(sheet) = workbook.sheets.iter().find(|s| s.name == sheet)
-        {
+        if let Some(range) = defined_range(key, name.all_text().trim(), &workbook.sheets) {
             if !workbook.named_ranges.iter().any(|r| r.name == key) {
-                workbook.named_ranges.push(NamedRange {
-                    name: key.into(),
-                    sheet_id: sheet.id,
-                    start,
-                    end,
-                });
+                workbook.named_ranges.push(range);
             } else {
                 warn(
                     &mut workbook.metadata.import_warnings,
