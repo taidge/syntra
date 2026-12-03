@@ -9,6 +9,8 @@
 // will reuse the existing server when one is detected.
 
 import { test, expect, Page, Locator, APIRequestContext } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
 
 const APP_BASE = (process.env.API_URL || 'http://localhost:3000').replace(/\/$/, '');
 const API_BASE = `${APP_BASE}/api/v1`;
@@ -81,6 +83,99 @@ async function enterCell(page: Page, name: string, value: string, display = valu
     await page.getByRole('button', { name: 'Apply formula', exact: true }).click();
     await expect(namedCell(page, name)).toHaveText(display);
 }
+
+type Point = { row: number, col: number };
+type SavedCell = [Point, { formula?: string, value: { type: string, value?: number | string } }];
+
+// These small fixtures only use single-letter columns.
+function point(address: string): Point {
+    return { row: Number(address.slice(1)) - 1, col: address.charCodeAt(0) - 65 };
+}
+
+test.describe('Calc structural formula references @ui', () => {
+    test.use({ viewport: { width: 1600, height: 1100 }, locale: 'en-US' });
+    const scenarios = [
+        { command: 'Insert row', direct: 'D4', total: 'E4', input: 'A2', first: 'A2', last: 'B3', sum: 17 },
+        { command: 'Delete row', direct: 'D2', total: 'E2', input: '#REF!', first: 'A1', last: 'B1', sum: 7 },
+        { command: 'Insert column', direct: 'E3', total: 'F3', input: 'B1', first: 'B1', last: 'C2', sum: 17 },
+        { command: 'Delete column', direct: 'C3', total: 'D3', input: '#REF!', first: 'A1', last: 'A2', sum: 8 },
+    ];
+
+    for (const { command, direct, total, input, first, last, sum } of scenarios) {
+        test(command + ' updates saved formulas, cached results and XLSX names', async ({ request, page }, testInfo) => {
+            const fixture = await createCalcDoc(request);
+            const headers = { Authorization: 'Bearer ' + fixture.token };
+            const url = API_BASE + '/documents/' + fixture.id;
+            const load = async () => {
+                const response = await request.get(url, { headers });
+                expect(response.ok()).toBeTruthy();
+                return (await response.json()).data;
+            };
+            const { version, content } = await load();
+            const sheet = content.sheets[0];
+            const cell = (address: string, value: number, formula: string | null = null) =>
+                [point(address), { value: { type: 'Number', value }, formula }];
+            sheet.cells = [cell('A1', 7), cell('B1', 3), cell('A2', 2), cell('B2', 5),
+                cell('D3', 8, '=A1+1'), cell('E3', 17, '=SUM(A1:B2)')];
+            content.named_ranges = [
+                { name: 'Input', sheet_id: sheet.id, start: point('A1'), end: point('A1') },
+                { name: 'DataBlock', sheet_id: sheet.id, start: point('A1'), end: point('B2') },
+            ];
+            const seed = await request.put(url, { headers, data: { expected_version: version, content } });
+            expect(seed.ok()).toBeTruthy();
+            const seededVersion = (await seed.json()).data.version;
+
+            await gotoCalc(page, fixture.id, fixture.token, fixture.user);
+            await expect(namedCell(page, 'D3')).toHaveText('8');
+            await expect(namedCell(page, 'E3')).toHaveText('17');
+            await namedCell(page, 'A1').click();
+            await page.getByRole('button', { name: command, exact: true }).first().click();
+            await expect.poll(async () => (await load()).version).toBeGreaterThan(seededVersion);
+            await expect(page.locator('.save-status')).toHaveText('Saved');
+            await page.reload();
+            await expect(namedCell(page, direct)).toBeVisible();
+            await namedCell(page, direct).click();
+            const formulaBar = page.getByRole('textbox', { name: 'Formula', exact: true });
+            const deleted = input === '#REF!';
+            const directFormula = '=' + input + '+1';
+            const sumFormula = '=SUM(' + first + ':' + last + ')';
+            await expect.soft(formulaBar).toHaveValue(directFormula, { timeout: 1500 });
+            await expect.soft(namedCell(page, direct)).toContainText(deleted ? '#REF!' : '8', { timeout: 1500 });
+            await namedCell(page, total).click();
+            await expect.soft(formulaBar).toHaveValue(sumFormula, { timeout: 1500 });
+            await expect.soft(namedCell(page, total)).toHaveText(String(sum), { timeout: 1500 });
+
+            const saved = (await load()).content;
+            const persisted = (address: string) => {
+                const { row, col } = point(address);
+                return (saved.sheets[0].cells as SavedCell[]).find(([p]) => p.row === row && p.col === col)?.[1];
+            };
+            expect.soft(persisted(direct)).toMatchObject({ formula: directFormula,
+                value: deleted ? { type: 'Error', value: '#REF!' } : { type: 'Number', value: 8 } });
+            expect.soft(persisted(total)).toMatchObject({ formula: sumFormula, value: { type: 'Number', value: sum } });
+            const name = (key: string) => saved.named_ranges.find((item: { name: string }) => item.name === key);
+            expect.soft(name('Input')).toMatchObject(deleted ? { invalid_reference: true }
+                : { sheet_id: sheet.id, start: point(input), end: point(input) });
+            expect.soft(name('DataBlock')).toMatchObject({ sheet_id: sheet.id, start: point(first), end: point(last) });
+
+            const output = await request.post(url + '/export/xlsx', { headers });
+            expect(output.ok()).toBeTruthy();
+            const bytes = await output.body();
+            await testInfo.attach('exported workbook', {
+                body: bytes, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            });
+            const python = process.platform === 'win32' ? 'python' : 'python3';
+            const xlsx = JSON.parse(execFileSync(python, [join(__dirname, 'read-calc-xlsx.py')], { input: bytes, encoding: 'utf8' }));
+            expect.soft(xlsx.formulas[direct]).toEqual({ formula: directFormula.slice(1),
+                cached: deleted ? '#REF!' : '8', type: deleted ? 'e' : 'n' });
+            expect.soft(xlsx.formulas[total]).toEqual({ formula: sumFormula.slice(1), cached: String(sum), type: 'n' });
+            const absolute = (address: string) => '$' + address[0] + '$' + address.slice(1);
+            const qualified = "'" + sheet.name.replaceAll("'", "''") + "'!";
+            expect.soft(xlsx.names.Input).toBe(qualified + (deleted ? '#REF!' : absolute(input) + ':' + absolute(input)));
+            expect.soft(xlsx.names.DataBlock).toBe(qualified + absolute(first) + ':' + absolute(last));
+        });
+    }
+});
 
 const workerFormula = '=SUM(B1:B20000)';
 

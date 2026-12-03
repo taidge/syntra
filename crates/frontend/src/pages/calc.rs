@@ -323,9 +323,10 @@ fn append_array_entry(object: &mut serde_json::Value, key: &str, entry: serde_js
 
 fn resolve_named_range(content: &serde_json::Value, name: &str) -> Option<(usize, MergedRange)> {
     let range = content["named_ranges"].as_array()?.iter().find(|range| {
-        range["name"]
-            .as_str()
-            .is_some_and(|stored| stored.eq_ignore_ascii_case(name.trim()))
+        range["invalid_reference"] != true
+            && range["name"]
+                .as_str()
+                .is_some_and(|stored| stored.eq_ignore_ascii_case(name.trim()))
     })?;
     let sheet = content["sheets"]
         .as_array()?

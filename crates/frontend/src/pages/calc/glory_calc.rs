@@ -3527,6 +3527,91 @@ mod tests {
     }
 
     #[test]
+    fn structure_edits_rewrite_typed_formulas_and_names_across_sheets_and_history() {
+        use serde_json::json;
+        let app = App::memory();
+        app.mount(widget(move |scope| {
+            let cell = |formula: Option<&str>, value| json!({"formula":formula,"value":value,"comment":"retain"});
+            let text = |s: &str| json!({"type":"Text","value":s});
+            let point = json!({"row":1,"col":1});
+            let content = json!({
+                "sheets":[
+                    {"id":"source","name":"Budget FY","cells":{
+                        "A1":cell(Some("$B$2+1"),json!({"type":"Number","value":8})),
+                        "A2":cell(None,text("=B2")),
+                        "B2":cell(None,json!({"type":"Number","value":7}))
+                    }},
+                    {"id":"other","name":"Report","cells":{
+                        "A1":cell(Some("'Budget FY'!$B$2+B2"),text("")),
+                        "B1":cell(Some("=B2"),text("")),
+                        "C1":cell(None,text("='Budget FY'!$B$3"))
+                    }}
+                ],
+                "named_ranges":[
+                    {"name":"Target","sheet_id":"source","start":{"row":1,"col":1,"legacy":17},"end":point,"note":"preserve"},
+                    {"name":"Other","sheet_id":"other","start":point,"end":point},
+                    {"name":"Lost","sheet_id":"source","start":point,"end":point,"invalid_reference":true}
+                ]
+            });
+            let mut book = Book::default();
+            book.hydrate(content);
+            let ed = fill_test_editor(scope, book);
+            // This pending edit rewrites to exactly the original literal in C1.
+            assert!(ed.commit_at((1,0,2), "='Budget FY'!$B$2".into()));
+            assert!(ed.commit_at((1,0,3), "='Budget FY'!B2".into()));
+            ed.active.revise(|p| *p = (1,0));
+            let before = ed.book.with(Book::serialize_raw);
+            ed.row_column(false, false);
+            let inserted = ed.book.with(Book::serialize);
+            let cells = workbook_cells(&inserted);
+            assert_eq!(cells[&(0,0,0)]["formula"], "$B$3+1");
+            assert_eq!(cells[&(0,2,0)]["value"], text("=B2"));
+            assert!(cells[&(0,2,0)]["formula"].is_null());
+            assert_eq!(cells[&(1,0,0)]["formula"], "'Budget FY'!$B$3+B2");
+            assert_eq!(cells[&(1,0,1)]["formula"], "=B2");
+            assert_eq!(cells[&(1,0,2)]["formula"], "='Budget FY'!$B$3");
+            assert_eq!(cells[&(1,0,2)]["comment"], "retain");
+            assert_eq!(cells[&(1,0,3)]["formula"], "='Budget FY'!B3");
+            assert_eq!(ed.formula.get(), "", "the inserted selection is empty");
+            let names = &inserted["named_ranges"];
+            assert_eq!(names[0]["start"], json!({"row":2,"col":1,"legacy":17}));
+            assert_eq!(names[0]["note"], "preserve");
+            assert_eq!(names[1], before["named_ranges"][1]);
+            assert_eq!(names[2], before["named_ranges"][2]);
+            let mut reopened = Book::default();
+            reopened.hydrate(inserted.clone());
+            assert_eq!(reopened.serialize(), inserted);
+            assert_eq!(resolve_named_range(&inserted, "Target").unwrap().1.start, (2,1));
+            assert!(resolve_named_range(&inserted, "Lost").is_none());
+            ed.history(false);
+            assert_eq!(ed.book.with(Book::serialize_raw), before);
+            ed.history(true);
+            assert_eq!(ed.book.with(Book::serialize), inserted);
+            ed.history(false);
+            ed.row_column(false,true);
+            let deleted = ed.book.with(Book::serialize_raw);
+            assert_eq!(workbook_cells(&deleted)[&(0,0,0)]["formula"], "#REF!+1");
+            assert_eq!(deleted["named_ranges"][0]["invalid_reference"], true);
+            assert!(resolve_named_range(&deleted, "Target").is_none());
+            assert!(resolve_named_range(&deleted, "Other").is_some());
+            ed.history(false);
+            assert_eq!(ed.book.with(Book::serialize_raw), before);
+            ed.edit_formula("=B2+3".into());
+            ed.row_column(true,false);
+            let inserted_column = ed.book.with(Book::serialize);
+            assert_eq!(workbook_cells(&inserted_column)[&(0,1,1)]["formula"], "=C2+3");
+            assert_eq!(workbook_cells(&inserted_column)[&(0,1,1)]["value"]["value"], 10.0);
+            assert_eq!(resolve_named_range(&inserted_column, "Target").unwrap().1.start, (1,2));
+            ed.history(false);
+            assert_eq!(ed.formula.get(), "=B2+3");
+            ed.history(true);
+            assert_eq!(ed.book.with(Book::serialize), inserted_column);
+            view().build(scope)
+        })).unwrap();
+        app.clear().unwrap();
+    }
+
+    #[test]
     fn structure_edits_preserve_typed_offscreen_cells_and_other_sheets() {
         use syntra_doc_engine::{CellRef, CellValue, Workbook};
         let app = App::memory();

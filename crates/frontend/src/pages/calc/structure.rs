@@ -1,5 +1,100 @@
 use super::*;
 
+impl Book {
+    fn rewrite_formulas(&mut self, edit: AxisEdit, edited_sheet: usize) {
+        // The editing surface also displays literal text starting with '='.
+        // Compare with the typed cell before deciding whether the input is a formula.
+        let mut pending: HashMap<_, _> = self
+            .snapshot
+            .cells
+            .iter_mut()
+            .filter(|(_, text)| text.starts_with('='))
+            .map(|(&key, text)| (key, text))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let names = &self.snapshot.sheets;
+        let edited_name = &names[edited_sheet];
+        for (si, sheet) in self.content["sheets"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            for pair in sheet
+                .get_mut("cells")
+                .and_then(|cells| cells.as_array_mut())
+                .into_iter()
+                .flatten()
+            {
+                let (Some(row), Some(col)) = (pair[0]["row"].as_u64(), pair[0]["col"].as_u64())
+                else {
+                    continue;
+                };
+                let (Ok(row), Ok(col)) = (u32::try_from(row), u32::try_from(col)) else {
+                    continue;
+                };
+                let Some(input) = pending.remove(&(si, row, col)) else {
+                    continue;
+                };
+                let cell = &mut pair[1];
+                let formula = if cell_input_text(cell) == *input {
+                    let Some(formula) = cell["formula"].as_str() else {
+                        continue;
+                    };
+                    formula
+                } else {
+                    input.as_str()
+                };
+                let rewritten = edit.rewrite_formula(formula, &names[si], edited_name);
+                if rewritten != formula {
+                    cell["formula"] = rewritten.into();
+                    *input = cell_input_text(cell);
+                }
+            }
+        }
+        // New edits need not have a backing JSON record until the next save.
+        for ((si, _, _), input) in pending {
+            *input = edit.rewrite_formula(input, &names[si], edited_name);
+        }
+    }
+
+    fn rewrite_names(&mut self, edit: AxisEdit, edited_sheet: usize) {
+        let Some(sheet_id) = self.content["sheets"][edited_sheet]["id"]
+            .as_str()
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        for named in self
+            .content
+            .get_mut("named_ranges")
+            .and_then(|names| names.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            if named["sheet_id"].as_str() != Some(&sheet_id) || named["invalid_reference"] == true {
+                continue;
+            }
+            let (Ok(start), Ok(end)) = (
+                serde_json::from_value(named["start"].clone()),
+                serde_json::from_value(named["end"].clone()),
+            ) else {
+                continue;
+            };
+            if let Some((start, end)) = edit.range(&start, &end) {
+                for (key, point) in [("start", start), ("end", end)] {
+                    named[key]["row"] = point.row.into();
+                    named[key]["col"] = point.col.into();
+                }
+            } else {
+                named["invalid_reference"] = true.into();
+            }
+        }
+    }
+}
+
 fn visit_drawing_references(
     sheet: &mut serde_json::Value,
     mut visit: impl FnMut(&mut serde_json::Value),
@@ -42,6 +137,9 @@ fn visit_drawing_references(
 
 impl Editor {
     pub(super) fn row_column(self, column: bool, delete: bool) {
+        if !self.finish_edit(false) {
+            return;
+        }
         let si = self.sheet.get();
         let axis = if column {
             SheetAxis::Column
@@ -99,6 +197,8 @@ impl Editor {
             }
             b.checkpoint();
             b.structure_changed();
+            b.rewrite_formulas(edit, si);
+            b.rewrite_names(edit, si);
             fn shift<T>(
                 map: &mut HashMap<CellKey, T>,
                 si: usize,
@@ -160,5 +260,6 @@ impl Editor {
             });
         });
         self.layout.revise(|v| *v += 1);
+        self.read_active();
     }
 }
