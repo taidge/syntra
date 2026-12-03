@@ -1,7 +1,7 @@
-//! Read-only formatting compatibility for untouched, early DOCX imports.
+//! Read-only compatibility for untouched, early DOCX imports.
 //!
 //! This does not migrate stored content or create a revision. An old version-one
-//! import can borrow formatting from its retained source only when every text
+//! import can recover formatting and tracked changes from its source when every text
 //! block still matches in order. Edited documents always use their saved model.
 
 use diesel::prelude::*;
@@ -230,6 +230,17 @@ fn flatten_list_runs(items: &[Value]) -> Vec<Value> {
     output
 }
 
+fn list_items_match(current: &Value, original: &Value) -> bool {
+    let (Some(current), Some(original)) = (current.as_array(), original.as_array()) else {
+        return false;
+    };
+    current.len() == original.len()
+        && current.iter().zip(original).all(|(item, source)| {
+            runs_text(&item["runs"]) == runs_text(&source["runs"])
+                && list_items_match(&item["children"], &source["children"])
+        })
+}
+
 fn merge_list_items(current: &mut Value, original: &Value) {
     if let (Some(current), Some(original)) = (current.as_array_mut(), original.as_array()) {
         if current.len() != original.len() {
@@ -384,7 +395,9 @@ fn recover_blocks(
                     }
                 }
             }
-            "List" if compatible_blocks(old, source) => {
+            "List"
+                if old["type"] == "List" && list_items_match(&old["items"], &source["items"]) =>
+            {
                 merge_list_items(&mut recovered["items"], &source["items"])
             }
             "Image" if old["type"] == "Image" => {
@@ -523,6 +536,16 @@ fn recover_revision_two(mut current: Value, source: &Value) -> Value {
         if let Some(value) = source["professional"].get(field) {
             current["professional"][field] = value.clone();
         }
+    }
+    // The recovered body now has the same paragraph addresses as the source.
+    // Preserve any review data already present in the saved document.
+    if current["professional"]
+        .get("revisions")
+        .is_none_or(|marks| marks.as_array().is_some_and(Vec::is_empty))
+        && let Some(marks) = source["professional"]["revisions"].as_array()
+        && !marks.is_empty()
+    {
+        current["professional"]["revisions"] = json!(marks);
     }
     if let Some(warnings) = source
         .pointer("/metadata/import_warnings")
@@ -769,6 +792,32 @@ mod tests {
             );
         }
         assert_eq!(merge_original_formatting(2, old.clone(), &source), old);
+    }
+
+    #[test]
+    fn revision_five_restores_source_marks_only_at_matching_saved_locations() {
+        let mut source = audit_source();
+        let mark = json!({
+            "id": uuid::Uuid::new_v4(), "author": "Review author",
+            "timestamp": "2026-01-20T10:30:00Z", "kind": "Delete",
+            "block_index": 0, "offset": 0, "text": "removed"
+        });
+        source["professional"]["revisions"] = json!([mark]);
+        let mut old = source.clone();
+        old["professional"]["docx_import_revision"] = json!(4);
+        old["professional"]["revisions"] = json!([]);
+        let fixed = merge_original_formatting(1, old.clone(), &source);
+        assert_eq!(fixed["professional"]["revisions"], json!([mark]));
+        assert_eq!(merge_original_formatting(2, old.clone(), &source), old);
+        old["professional"]["revisions"] = json!([{ "saved": true }]);
+        let existing = merge_original_formatting(1, old.clone(), &source);
+        assert_eq!(
+            existing["professional"]["revisions"],
+            old["professional"]["revisions"]
+        );
+        old["professional"]["revisions"] = json!([]);
+        old["body"][0]["runs"][0]["text"] = json!("a later edit");
+        assert_eq!(merge_original_formatting(1, old.clone(), &source), old);
     }
 
     #[test]

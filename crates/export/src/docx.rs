@@ -26,7 +26,7 @@ mod writer_font_metrics;
 
 const MAX_EMBEDDED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
-pub const DOCX_IMPORT_REVISION: u8 = 4;
+pub const DOCX_IMPORT_REVISION: u8 = 5;
 const HYPERLINK_RELATIONSHIP: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 
@@ -1475,6 +1475,8 @@ fn escape_xml(s: &str) -> String {
 
 // ---------------------------------------------------------------------------
 // DOCX import
+#[path = "docx_import_revisions.rs"]
+mod import_revisions;
 // ---------------------------------------------------------------------------
 
 /// Convert a `.docx` byte slice into a [`WriterDocument`].
@@ -1532,6 +1534,7 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
     let mut doc = WriterDocument::new(title);
     doc.metadata.import_warnings = warnings;
     doc.body = blocks;
+    context.revisions.apply(&mut doc, &document_xml);
     doc.professional.docx_import_revision = DOCX_IMPORT_REVISION;
     let mut lang_reader = Reader::from_str(&styles_xml);
     let mut defaults = false;
@@ -2141,7 +2144,7 @@ impl ImportStyles {
                         }
                     }
                     b"rPr" => {
-                        let properties = read_run_properties(&mut reader, &result.theme)?;
+                        let properties = read_run_properties(&mut reader, &result.theme, None)?;
                         if let Some((_, style)) = current.as_mut() {
                             style.run = properties;
                         } else if in_defaults {
@@ -2220,11 +2223,20 @@ impl ImportStyles {
 fn read_run_properties(
     reader: &mut Reader<&[u8]>,
     theme: &ThemeFonts,
+    mut separator: Option<&mut Option<DocumentRevision>>,
 ) -> Result<RunProperties, String> {
     let mut properties = RunProperties::default();
     loop {
         match reader.read_event() {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == b"rPrChange" => {
+                reader.read_to_end(e.name()).map_err(|e| e.to_string())?;
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                b"ins" | b"del" => {
+                    if let Some(separator) = separator.as_deref_mut() {
+                        *separator = Some(import_revisions::mark(&e));
+                    }
+                }
                 b"rStyle" => properties.style_id = attr_val(&e, b"val"),
                 b"b" => properties.bold = Some(run_property_enabled(&e)),
                 b"i" => properties.italic = Some(run_property_enabled(&e)),
@@ -2264,6 +2276,7 @@ fn read_run_properties(
 
 #[derive(Default)]
 struct ImportContext {
+    revisions: import_revisions::ImportedRevisions,
     styles: ImportStyles,
     formats: Vec<ParagraphFormat>,
     numbering_counters: HashMap<(String, u32), u32>,
@@ -2819,30 +2832,45 @@ fn parse_paragraph(
     let mut numbering = layout.numbering.clone();
     let mut hyperlink: Option<String> = None;
     let mut image_blocks = Vec::new();
+    let mut changes = import_revisions::Capture::default();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let n = e.local_name().as_ref().to_vec();
                 if n == b"pPr" {
-                    style = context.styles.paragraph(&parse_p_pr(reader)?);
+                    let mut direct = parse_p_pr(reader)?;
+                    changes.separator = direct.separator.take();
+                    style = context.styles.paragraph(&direct);
                     layout = style.paragraph.clone();
                     numbering = layout.numbering.clone();
+                } else if n == b"ins" || n == b"del" {
+                    changes.open(&e);
                 } else if n == b"hyperlink" {
                     hyperlink = attr_val(&e, b"r:id").and_then(|id| links.get(&id).cloned());
                 } else if n == b"r" {
-                    let (parsed_runs, run_images) =
-                        parse_run(reader, images, &context.styles, &style.run)?;
+                    let (parsed_runs, run_images) = parse_run(
+                        reader,
+                        images,
+                        &context.styles,
+                        &style.run,
+                        changes.deleted(),
+                    )?;
                     for mut run in parsed_runs {
                         run.link = hyperlink.clone();
                         if !run.text.is_empty() {
-                            runs.push(run);
+                            changes.push_run(run, &mut runs);
                         }
                     }
-                    image_blocks.extend(run_images.into_iter().map(|mut image| {
-                        image.alignment = layout.alignment.unwrap_or_default();
-                        Block::Image(image)
-                    }));
+                    if !changes.deleted() {
+                        image_blocks.extend(run_images.into_iter().map(|mut image| {
+                            image.alignment = layout.alignment.unwrap_or_default();
+                            Block::Image(image)
+                        }));
+                    }
                 }
+            }
+            Ok(Event::End(e)) if matches!(e.local_name().as_ref(), b"ins" | b"del") => {
+                changes.close();
             }
             Ok(Event::End(e)) if e.local_name().as_ref() == b"hyperlink" => hyperlink = None,
             Ok(Event::End(e)) if e.local_name().as_ref() == b"p" => break,
@@ -2898,17 +2926,17 @@ fn parse_paragraph(
         blocks.push(paragraph(segment));
     }
     blocks.extend(image_blocks);
-    if blocks.is_empty() {
-        blocks.push(Block::Paragraph(Paragraph {
-            id: Uuid::new_v4(),
-            runs: Vec::new(),
-            alignment: layout.alignment.unwrap_or_default(),
-            indent_level: (layout.left_indent_pt.unwrap_or(0.0) / 36.0)
-                .round()
-                .clamp(0.0, 255.0) as u8,
-            spacing: layout.spacing(),
-        }));
+    if blocks.is_empty()
+        || (changes.has_text_changes()
+            && !blocks
+                .iter()
+                .any(|b| matches!(b, Block::Paragraph(_) | Block::Heading(_))))
+    {
+        blocks.push(paragraph(Vec::new()));
     }
+    context
+        .revisions
+        .record(&blocks, changes, layout.page_break_before == Some(true));
     // Grid line pitch is not applied inside table cells by default. Explicit
     // exact spacing and an inherited/direct snapToGrid=false also take priority.
     let grid_pitch = if context.table_depth == 0 {
@@ -2945,6 +2973,7 @@ fn parse_paragraph(
 
 #[derive(Clone, Default)]
 struct ParagraphProperties {
+    separator: Option<DocumentRevision>,
     style_id: Option<String>,
     heading_level: Option<u8>,
     numbering: Option<NumberingRef>,
@@ -3033,11 +3062,18 @@ fn parse_p_pr(reader: &mut Reader<&[u8]>) -> Result<ParagraphProperties, String>
     let mut list_level = 0;
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == b"pPrChange" => {
+                reader.read_to_end(e.name()).map_err(|e| e.to_string())?;
+            }
             Ok(Event::Start(e)) if e.local_name().as_ref() == b"rPr" => {
                 // Only the font of the paragraph mark is relevant to list
                 // markers here. Its character snapToGrid must not affect the
                 // paragraph's independent line-pitch setting.
-                let mark = read_run_properties(reader, &ThemeFonts::default())?;
+                let mark = read_run_properties(
+                    reader,
+                    &ThemeFonts::default(),
+                    Some(&mut properties.separator),
+                )?;
                 properties.numbering_font_family = mark.ascii_font.or(mark.east_asia_font);
                 properties.numbering_font_size = mark.font_size;
             }
@@ -3127,6 +3163,7 @@ fn parse_run(
     images: &HashMap<String, String>,
     styles: &ImportStyles,
     base: &RunProperties,
+    deleted: bool,
 ) -> Result<(Vec<TextRun>, Vec<ImageBlock>), String> {
     let mut buf = Vec::new();
     let mut run = TextRun::default();
@@ -3138,11 +3175,11 @@ fn parse_run(
             Ok(Event::Start(e)) => {
                 let n = e.local_name().as_ref().to_vec();
                 if n == b"rPr" {
-                    let direct = read_run_properties(reader, &styles.theme)?;
+                    let direct = read_run_properties(reader, &styles.theme, None)?;
                     properties = styles.run(base, &direct);
                     properties.apply(&mut run);
-                } else if n == b"t" {
-                    let text = read_text_content(reader, b"t")?;
+                } else if n == b"t" || (deleted && n == b"delText") {
+                    let text = read_text_content(reader, &n)?;
                     run.text.push_str(&text);
                 } else if n == b"tab" {
                     run.text.push('\t');
