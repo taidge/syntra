@@ -14,7 +14,9 @@ use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use syntra_doc_engine::calc::{AxisEdit, MergedRange as ModelMergedRange, SheetAxis};
+use syntra_doc_engine::calc::{
+    AxisEdit, CellValue, ConditionalRule, MergedRange as ModelMergedRange, SheetAxis,
+};
 
 #[derive(Deserialize)]
 struct WorkbookLite {
@@ -347,34 +349,12 @@ fn resolve_named_range(content: &serde_json::Value, name: &str) -> Option<(usize
     ))
 }
 
-fn pivot_sum_rows(
-    cells: &HashMap<(usize, u32, u32), String>,
-    sheet: usize,
-    start: (u32, u32),
-    end: (u32, u32),
-) -> Vec<(String, f64)> {
-    let mut groups = std::collections::BTreeMap::<String, f64>::new();
-    for row in start.0..=end.0 {
-        let label = cells
-            .get(&(sheet, row, start.1))
-            .cloned()
-            .unwrap_or_default();
-        let value = cells
-            .get(&(sheet, row, (start.1 + 1).min(end.1)))
-            .and_then(|value| value.parse::<f64>().ok());
-        if let Some(value) = value {
-            *groups.entry(label).or_default() += value;
-        }
-    }
-    groups.into_iter().collect()
-}
-
 fn conditional_style_for(
     content: &serde_json::Value,
     sheet: usize,
     row: u32,
     col: u32,
-    raw_value: &str,
+    value: &CellValue,
 ) -> Option<CellStyle> {
     let rules = content
         .get("sheets")?
@@ -392,27 +372,10 @@ fn conditional_style_for(
         if !inside {
             return None;
         }
-        let predicate = rule.get("rule")?;
-        let number = raw_value.parse::<f64>().ok();
-        let matches = if let Some(limit) = predicate.get("GreaterThan").and_then(|v| v.as_f64()) {
-            number.is_some_and(|value| value > limit)
-        } else if let Some(limit) = predicate.get("LessThan").and_then(|v| v.as_f64()) {
-            number.is_some_and(|value| value < limit)
-        } else if let Some(bounds) = predicate.get("Between").and_then(|v| v.as_array()) {
-            bounds.len() == 2
-                && number.is_some_and(|value| {
-                    value >= bounds[0].as_f64().unwrap_or(f64::INFINITY)
-                        && value <= bounds[1].as_f64().unwrap_or(f64::NEG_INFINITY)
-                })
-        } else if let Some(expected) = predicate.get("EqualTo").and_then(|v| v.as_str()) {
-            raw_value == expected
-        } else if let Some(fragment) = predicate.get("ContainsText").and_then(|v| v.as_str()) {
-            raw_value.contains(fragment)
-        } else {
-            predicate.as_str() == Some("IsEmpty") && raw_value.is_empty()
-                || predicate.as_str() == Some("IsNotEmpty") && !raw_value.is_empty()
-        };
-        matches.then(|| rule.get("format").map(style_from_json).unwrap_or_default())
+        ConditionalRule::deserialize(rule.get("rule")?)
+            .ok()?
+            .matches(value)
+            .then(|| rule.get("format").map(style_from_json).unwrap_or_default())
     })
 }
 
@@ -1011,7 +974,7 @@ pub use glory_calc::Calc;
 mod eval_tests {
     use super::eval::{EvalError, evaluate};
     use super::{
-        MergedRange, apply_cell_patch, hydrate_workbook, merged_column_overlaps, pivot_sum_rows,
+        MergedRange, apply_cell_patch, hydrate_workbook, merged_column_overlaps,
         sanitize_merged_ranges, single_cell_patch, workbook_replace_from_operation,
     };
     use std::collections::HashMap;
@@ -1197,24 +1160,6 @@ mod eval_tests {
         assert_eq!(range.start, (1, 2));
         assert_eq!(range.end, (5, 3));
         assert!(super::resolve_named_range(&content, "unknown").is_none());
-    }
-
-    #[test]
-    fn pivot_rows_are_grouped_and_summed() {
-        let values = make(&[
-            ((0, 0, 0), "Region"),
-            ((0, 0, 1), "Sales"),
-            ((0, 1, 0), "East"),
-            ((0, 1, 1), "10"),
-            ((0, 2, 0), "East"),
-            ((0, 2, 1), "5"),
-            ((0, 3, 0), "West"),
-            ((0, 3, 1), "7"),
-        ]);
-        assert_eq!(
-            pivot_sum_rows(&values, 0, (0, 0), (3, 1)),
-            vec![("East".into(), 15.0), ("West".into(), 7.0)]
-        );
     }
 
     #[test]

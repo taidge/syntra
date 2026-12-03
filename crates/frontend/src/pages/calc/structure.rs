@@ -1,7 +1,7 @@
 use super::*;
 
 impl Book {
-    fn rewrite_formulas(&mut self, edit: AxisEdit, edited_sheet: usize) {
+    pub(super) fn rewrite_formulas(&mut self, rewrite: impl Fn(&str, &str) -> String) {
         // The editing surface also displays literal text starting with '='.
         // Compare with the typed cell before deciding whether the input is a formula.
         let mut pending: HashMap<_, _> = self
@@ -15,7 +15,6 @@ impl Book {
             return;
         }
         let names = &self.snapshot.sheets;
-        let edited_name = &names[edited_sheet];
         for (si, sheet) in self.content["sheets"]
             .as_array_mut()
             .into_iter()
@@ -47,7 +46,7 @@ impl Book {
                 } else {
                     input.as_str()
                 };
-                let rewritten = edit.rewrite_formula(formula, &names[si], edited_name);
+                let rewritten = rewrite(formula, &names[si]);
                 if rewritten != formula {
                     cell["formula"] = rewritten.into();
                     *input = cell_input_text(cell);
@@ -56,7 +55,7 @@ impl Book {
         }
         // New edits need not have a backing JSON record until the next save.
         for ((si, _, _), input) in pending {
-            *input = edit.rewrite_formula(input, &names[si], edited_name);
+            *input = rewrite(input, &names[si]);
         }
     }
 
@@ -197,7 +196,8 @@ impl Editor {
             }
             b.checkpoint();
             b.structure_changed();
-            b.rewrite_formulas(edit, si);
+            let edited_name = b.snapshot.sheets[si].clone();
+            b.rewrite_formulas(|formula, local| edit.rewrite_formula(formula, local, &edited_name));
             b.rewrite_names(edit, si);
             fn shift<T>(
                 map: &mut HashMap<CellKey, T>,

@@ -28,14 +28,27 @@ impl CalculationCell {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct CalculationInput(Vec<Vec<(CellRef, CalculationCell)>>);
+struct CalculationSheet {
+    name: String,
+    cells: Vec<(CellRef, CalculationCell)>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct CalculationInput(Vec<CalculationSheet>);
 
 pub(super) type FormulaResults = Vec<(CellKey, CellValue)>;
 
 impl CalculationInput {
     pub(super) fn from_workbook(snapshot: &CalcSnapshot, content: &serde_json::Value) -> Self {
         let originals: HashMap<_, _> = workbook_cell_entries(content).collect();
-        let mut sheets: Vec<_> = (0..snapshot.sheets.len()).map(|_| Vec::new()).collect();
+        let mut sheets: Vec<_> = snapshot
+            .sheets
+            .iter()
+            .map(|name| CalculationSheet {
+                name: name.clone(),
+                cells: Vec::new(),
+            })
+            .collect();
         let cells = snapshot
             .cells
             .iter()
@@ -63,7 +76,7 @@ impl CalculationInput {
             if cell.formula.is_some() {
                 cell.value = CellValue::Empty;
             }
-            sheet.push((CellRef::new(row, col), cell));
+            sheet.cells.push((CellRef::new(row, col), cell));
         }
         Self(sheets)
     }
@@ -72,8 +85,9 @@ impl CalculationInput {
         self.0
             .iter()
             .enumerate()
-            .flat_map(|(si, cells)| {
-                cells
+            .flat_map(|(si, sheet)| {
+                sheet
+                    .cells
                     .iter()
                     .filter(|(_, cell)| cell.formula.is_none())
                     .map(move |(point, cell)| ((si, point.row, point.col), cell.value.clone()))
@@ -81,25 +95,38 @@ impl CalculationInput {
             .collect()
     }
 
-    pub(super) fn calculate(&self, mut remaining: usize) -> Option<FormulaResults> {
+    pub(super) fn calculate(self, mut remaining: usize) -> Option<FormulaResults> {
+        if !self
+            .0
+            .iter()
+            .any(|sheet| sheet.cells.iter().any(|(_, cell)| cell.formula.is_some()))
+        {
+            return Some(Vec::new());
+        }
+        let mut sheets: Vec<_> = self
+            .0
+            .into_iter()
+            .map(|source| {
+                let mut sheet = Sheet::new(source.name);
+                sheet
+                    .cells
+                    .extend(source.cells.into_iter().map(|(point, cell)| {
+                        (
+                            point,
+                            syntra_doc_engine::calc::Cell {
+                                value: cell.value,
+                                formula: cell.formula,
+                                format: Default::default(),
+                                comment: None,
+                            },
+                        )
+                    }));
+                sheet
+            })
+            .collect();
+        syntra_doc_engine::calc::recalculate_sheets(&mut sheets);
         let mut values = Vec::new();
-        for (si, cells) in self.0.iter().enumerate() {
-            if cells.iter().all(|(_, cell)| cell.formula.is_none()) {
-                continue;
-            }
-            let mut sheet = Sheet::new(String::new());
-            sheet.cells.extend(cells.iter().map(|(point, cell)| {
-                (
-                    point.clone(),
-                    syntra_doc_engine::calc::Cell {
-                        value: cell.value.clone(),
-                        formula: cell.formula.clone(),
-                        format: Default::default(),
-                        comment: None,
-                    },
-                )
-            }));
-            sheet.recalculate();
+        for (si, sheet) in sheets.into_iter().enumerate() {
             for (point, cell) in sheet.cells {
                 if cell.formula.is_some() {
                     remaining = remaining.checked_sub(
@@ -115,11 +142,15 @@ impl CalculationInput {
 
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(super) fn needs_worker(&self) -> bool {
-        let cells = self.0.iter().flatten();
+        let cells = self.0.iter().flat_map(|sheet| &sheet.cells);
         if !cells.clone().any(|(_, cell)| cell.formula.is_some()) {
             return false;
         }
-        let mut remaining = 4_096usize;
+        let Some(mut remaining) = self.0.iter().try_fold(4_096usize, |remaining, sheet| {
+            remaining.checked_sub(sheet.name.len().saturating_add(16))
+        }) else {
+            return true;
+        };
         for (_, cell) in cells {
             let Some(formula_cost) = cell.formula.as_deref().map_or(Some(0), inline_formula_cost)
             else {
@@ -172,7 +203,7 @@ fn inline_formula_cost(formula: &str) -> Option<usize> {
     Some(cost)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(super) const MAX_WIRE_BYTES: usize =
     syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES + 4 * 1024 * 1024;
 
@@ -201,18 +232,36 @@ pub(super) fn encode(value: &impl Serialize) -> serde_json::Result<Vec<u8>> {
     Ok(output.0)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     (bytes.len() <= MAX_WIRE_BYTES)
         .then(|| serde_json::from_slice(bytes).ok())
         .flatten()
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+fn decode_workbook_input(bytes: &[u8]) -> Option<CalculationInput> {
+    decode(bytes).or_else(|| {
+        // An editor tab opened before deployment may still send anonymous sheets.
+        // Keep their positions and local bindings without inventing sheet names.
+        let legacy: Vec<Vec<(CellRef, CalculationCell)>> = decode(bytes)?;
+        Some(CalculationInput(
+            legacy
+                .into_iter()
+                .map(|cells| CalculationSheet {
+                    name: String::new(),
+                    cells,
+                })
+                .collect(),
+        ))
+    })
+}
+
 /// The module worker imports this entry point without starting the Glory app.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn calculate_workbook_formulas(bytes: &[u8]) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
-    let input: CalculationInput = decode(bytes).ok_or("Invalid formula calculation input")?;
+    let input = decode_workbook_input(bytes).ok_or("Invalid formula calculation input")?;
     let results = input
         .calculate(MAX_WIRE_BYTES)
         .ok_or("Formula calculation output is too large")?;
@@ -224,15 +273,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editor_and_worker_payload_recalculate_a_chain_through_a_constants_only_sheet() {
+        use super::super::Book;
+        let mut model = syntra_doc_engine::Workbook::new("Sales".into());
+        model.sheets[0].name = "Report".into();
+        model.sheets[0].set_formula(0, 0, "=SUM(Totals!A1:A2)".into());
+        let totals = model.add_sheet("Totals".into());
+        totals.set_formula(0, 0, "='Jan''s data'!A1*2".into());
+        totals.set_formula(1, 0, "='Jan''s data'!A2".into());
+        let inputs = model.add_sheet("Jan's data".into());
+        inputs.set_cell(0, 0, CellValue::Number(4.));
+        inputs.set_cell(1, 0, CellValue::Number(3.));
+        inputs.set_cell(2, 0, CellValue::Text("=Report!A1".into()));
+        let mut book = Book::default();
+        book.hydrate(serde_json::to_value(model).unwrap());
+        assert_eq!(book.numeric(0, 0, 0), Some(11.));
+        book.checkpoint();
+        book.snapshot.cells.insert((2, 0, 0), "7".into());
+        assert_eq!(book.numeric(0, 0, 0), Some(17.));
+        let input = CalculationInput::from_workbook(&book.snapshot, &book.content);
+        assert!(!input.needs_worker());
+        let wire = serde_json::to_vec(&input).unwrap();
+        let worker = decode_workbook_input(&wire).unwrap();
+        assert!(matches!(&worker.constants()[&(2, 2, 0)], CellValue::Text(v) if v == "=Report!A1"));
+        let computed: CalculatedCells = worker.calculate(4096).unwrap().into_iter().collect();
+        assert_eq!(computed.len(), 3);
+        assert!(matches!(computed[&(0, 0, 0)], CellValue::Number(17.)));
+        assert!(matches!(computed[&(1, 0, 0)], CellValue::Number(14.)));
+        assert!(input.calculate(1).is_none());
+        let saved = book.serialize();
+        assert_eq!(saved["sheets"][0]["cells"][0][1]["value"]["value"], 17.);
+        let mut reopened = Book::default();
+        reopened.hydrate(saved);
+        assert_eq!(reopened.numeric(0, 0, 0), Some(17.));
+    }
+
+    #[test]
+    fn worker_accepts_an_open_tabs_legacy_input_and_keeps_each_local_sheet() {
+        let sheet = |value| {
+            serde_json::json!([
+                [{"row":0,"col":0},{"value":{"type":"Number","value":value}}],
+                [{"row":0,"col":1},{"formula":"=A1+1","value":{"type":"Empty"}}]
+            ])
+        };
+        let old = serde_json::to_vec(&[sheet(2), sheet(4)]).unwrap();
+        let values: CalculatedCells = decode_workbook_input(&old)
+            .unwrap()
+            .calculate(4096)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(matches!(values[&(0, 0, 1)], CellValue::Number(3.)));
+        assert!(matches!(values[&(1, 0, 1)], CellValue::Number(5.)));
+        assert!(decode_workbook_input(br#"[{"name":1}]"#).is_none());
+    }
+
+    #[test]
     fn inline_admission_accounts_for_sparse_ranges_and_expanding_text() {
         let input = |formula: &str| {
-            CalculationInput(vec![vec![(
-                CellRef::new(0, 0),
-                CalculationCell {
-                    value: CellValue::Empty,
-                    formula: Some(formula.to_owned()),
-                },
-            )]])
+            CalculationInput(vec![CalculationSheet {
+                name: "Inputs".into(),
+                cells: vec![(
+                    CellRef::new(0, 0),
+                    CalculationCell {
+                        value: CellValue::Empty,
+                        formula: Some(formula.to_owned()),
+                    },
+                )],
+            }])
         };
         assert!(!input("=SUM($B$1:$B$10)+2").needs_worker());
         assert!(input("=SUM(B1:B50000)").needs_worker());

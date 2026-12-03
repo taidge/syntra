@@ -396,6 +396,46 @@ impl Book {
             _ => None,
         }
     }
+    // A missing cached entry is blank only when there is no formula awaiting a worker result.
+    fn resolved_cell<'a>(&self, cache: &'a CalculatedCells, key: CellKey) -> Option<&'a CellValue> {
+        cache.get(&key).or_else(|| {
+            (!self
+                .snapshot
+                .cells
+                .get(&key)
+                .is_some_and(|input| input.starts_with('=')))
+            .then_some(&CellValue::Empty)
+        })
+    }
+
+    fn conditional_style(&self, si: usize, row: u32, col: u32) -> Option<CellStyle> {
+        self.ensure_calculated();
+        let cache = self.calculation.borrow();
+        let value = self.resolved_cell(&cache.as_ref()?.values, (si, row, col))?;
+        conditional_style_for(&self.content, si, row, col, value)
+    }
+
+    fn pivot_sum_rows(&self, si: usize, range: MergedRange) -> Option<Vec<(String, f64)>> {
+        self.ensure_calculated();
+        let cache = self.calculation.borrow();
+        let values = &cache.as_ref()?.values;
+        let value_col = (range.start.1 + 1).min(range.end.1);
+        let mut groups = std::collections::BTreeMap::<String, f64>::new();
+        for row in range.start.0..=range.end.0 {
+            let label = self.resolved_cell(values, (si, row, range.start.1))?;
+            let value = self.resolved_cell(values, (si, row, value_col))?;
+            let number = match value {
+                CellValue::Number(n) => Some(*n),
+                CellValue::Text(text) => text.parse::<f64>().ok(),
+                _ => None,
+            };
+            if let Some(n) = number {
+                *groups.entry(calculated_text(label)).or_default() += n;
+            }
+        }
+        Some(groups.into_iter().collect())
+    }
+
     fn serialize(&self) -> serde_json::Value {
         let mut content = self.serialize_raw();
         self.ensure_calculated();
@@ -935,13 +975,53 @@ impl Editor {
             operation(&mut b.content, si, range);
         });
     }
+    fn rename_sheet(self, name: String) {
+        let si = self.sheet.get();
+        let old = self.book.with(|book| book.snapshot.sheets[si].clone());
+        if name == old || name.trim().is_empty() {
+            return;
+        }
+        if self
+            .book
+            .with(|book| sheet_name_taken(&book.snapshot.sheets, &name, Some(si)))
+        {
+            self.status
+                .revise(|v| *v = crate::i18n::t("editor.calc.duplicate_sheet_name"));
+            return;
+        }
+        if !self.finish_edit(false) {
+            return;
+        }
+        self.book.revise(|book| {
+            book.checkpoint();
+            book.structure_changed();
+            book.rewrite_formulas(|formula, _| {
+                syntra_doc_engine::calc::rename_sheet_references(formula, &old, &name)
+            });
+            if let Some(sheet) = book.content["sheets"].get_mut(si) {
+                sheet["name"] = name.clone().into();
+            }
+            book.snapshot.sheets[si] = name;
+        });
+        self.status.revise(String::clear);
+        self.read_active();
+    }
     fn duplicate_sheet(self) {
+        if !self.finish_edit(false) {
+            return;
+        }
         let si = self.sheet.get();
         let target = self.book.revise(|b| {
             b.checkpoint();
             b.content = b.serialize_raw();
             let target = b.snapshot.sheets.len();
-            let name = format!("{} copy", b.snapshot.sheets[si]);
+            let base = format!("{} copy", b.snapshot.sheets[si]);
+            let mut name = base.clone();
+            let mut suffix = 2;
+            while sheet_name_taken(&b.snapshot.sheets, &name, None) {
+                name = format!("{base} {suffix}");
+                suffix += 1;
+            }
             b.snapshot.sheets.push(name.clone());
             let cells: Vec<_> = b
                 .snapshot
@@ -2098,10 +2178,13 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             })),
             sapid::button().theme(crate::components::ui::theme()).label("Pivot summary").on_press(move||{
                 let si=ed.sheet.get();let range=MergedRange{start:ed.anchor.get(),end:ed.end.get()}.normalized();
+                let Some(values)=ed.book.with(|b| b.pivot_sum_rows(si,range)) else {
+                    ed.status.revise(|v| *v=crate::i18n::t("calc.pivot_needs_values"));
+                    return;
+                };
                 ed.book.revise(|b|{
                     b.checkpoint();b.content=b.serialize_raw();
                     let target=b.snapshot.sheets.len();let name=format!("Pivot{target}");
-                    let values=pivot_sum_rows(&b.snapshot.cells,si,range.start,range.end);
                     b.snapshot.sheets.push(name.clone());
                     b.snapshot.cells.insert((target,0,0),"Group".into());b.snapshot.cells.insert((target,0,1),"Sum".into());
                     for(i,(label,value))in values.into_iter().take((NUM_ROWS-1)as usize).enumerate(){
@@ -2288,16 +2371,8 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             control("Sheet name", sheet_name, move |v| {
                 sheet_name.revise(|n| *n = v)
             }),
-            sapid::button().theme(crate::components::ui::theme()).label("Rename sheet").on_press(move || {
-                let si = ed.sheet.get();
-                let name = sheet_name.get();
-                if !name.trim().is_empty() {
-                    ed.book.revise(|b| {
-                        b.checkpoint();
-                        b.snapshot.sheets[si] = name;
-                    });
-                }
-            }),
+            sapid::button().theme(crate::components::ui::theme()).label("Rename sheet")
+                .on_press(move || ed.rename_sheet(sheet_name.get())),
             sapid::button().theme(crate::components::ui::theme()).label("Delete sheet").on_press(move || {
                 let si = ed.sheet.get();
                 ed.book.revise(|b| {
@@ -2447,6 +2522,12 @@ fn color(value: &str) -> Option<Color> {
     let n = u32::from_str_radix(value, 16).ok()?;
     Some(Color((n >> 16) as u8, (n >> 8) as u8, n as u8, 255))
 }
+fn sheet_name_taken(sheets: &[String], name: &str, skip: Option<usize>) -> bool {
+    let folded = name.to_lowercase();
+    sheets.iter().enumerate().any(|(si, other)| {
+        Some(si) != skip && (other.eq_ignore_ascii_case(name) || other.to_lowercase() == folded)
+    })
+}
 fn add_blank_sheet(book: &mut Book) -> usize {
     book.checkpoint();
     book.content = book.serialize_raw();
@@ -2454,7 +2535,7 @@ fn add_blank_sheet(book: &mut Book) -> usize {
     let mut suffix = index + 1;
     let name = loop {
         let name = format!("Sheet{suffix}");
-        if !book.snapshot.sheets.contains(&name) {
+        if !sheet_name_taken(&book.snapshot.sheets, &name, None) {
             break name;
         }
         suffix += 1;
@@ -2749,6 +2830,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
             let cell_scope = scope.downgrade();
             let mut cell = sapid::table_cell(format!("c{c}"))
                 .style(scope.bond(move || {
+                    let _ = ed.calculation_epoch.get();
                     ed.book.with(|b| {
                         let sheet = &b.content["sheets"][si];
                         let width = ed.dimension(sheet, true, c);
@@ -2763,13 +2845,8 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                             .get(&(si, r, c))
                             .cloned()
                             .unwrap_or_default();
-                        let raw = b
-                            .snapshot
-                            .cells
-                            .get(&(si, r, c))
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        let effective = conditional_style_for(&b.content, si, r, c, raw)
+                        let effective = b
+                            .conditional_style(si, r, c)
                             .map(|diff| merge_conditional_style(base.clone(), diff))
                             .unwrap_or(base);
                         if let Some(fill) = color(&effective.fill_color) {
@@ -2978,6 +3055,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                             .class("cell-button")
                             .node_ref(node)
                             .style(button_scope.bond(move || {
+                                let _ = ed.calculation_epoch.get();
                                 ed.book.with(|b| {
                                     let base = b
                                         .snapshot
@@ -2991,7 +3069,8 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                                         .get(&(si, r, c))
                                         .map(String::as_str)
                                         .unwrap_or("");
-                                    let style = conditional_style_for(&b.content, si, r, c, raw)
+                                    let style = b
+                                        .conditional_style(si, r, c)
                                         .map(|differential| {
                                             merge_conditional_style(base.clone(), differential)
                                         })
@@ -3166,7 +3245,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                     .alt("Worksheet drawings")
                     .source(scope.bond(move || {
                         let _ = ed.calculation_epoch.get();
-                        ed.book.with(|book| sheet_drawing_image(&book.content, si))
+                        ed.book.with(|book| sheet_drawing_image(book, si))
                     })),
             )),
         )
@@ -3234,12 +3313,27 @@ fn cell_border_image(style: &CellStyle, width: f64, height: f64) -> String {
     svg.push_str("</svg>");
     svg_image(svg)
 }
-fn sheet_drawing_image(content: &serde_json::Value, si: usize) -> String {
+fn sheet_drawing_image(book: &Book, si: usize) -> String {
+    use serde::Deserialize;
     use syntra_doc_engine::calc::{MAX_SHEET_DRAWINGS, Sheet};
-    let Ok(mut sheet) = serde_json::from_value::<Sheet>(content["sheets"][si].clone()) else {
+    let raw = &book.content["sheets"][si];
+    if !["images", "charts"]
+        .iter()
+        .any(|key| raw[key].as_array().is_some_and(|v| !v.is_empty()))
+    {
+        return svg_image("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into());
+    }
+    // Only geometry and drawings are needed here. The live cell values are in
+    // the editor's revision-scoped cache, including changes not yet saved.
+    let fields = raw
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.as_str() != "cells")
+        .map(|(key, value)| (key.as_str(), value));
+    let Ok(sheet) = Sheet::deserialize(serde::de::value::MapDeserializer::new(fields)) else {
         return svg_image("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into());
     };
-    sheet.recalculate();
     let layout = sheet.drawing_layout();
     let width = (0..NUM_COLS).map(|c| sheet.column_width_px(c)).sum::<f64>();
     let height = (0..NUM_ROWS).map(|r| sheet.row_height_px(r)).sum::<f64>();
@@ -3274,7 +3368,9 @@ fn sheet_drawing_image(content: &serde_json::Value, si: usize) -> String {
         .take(MAX_SHEET_DRAWINGS.saturating_sub(sheet.images.len().min(MAX_SHEET_DRAWINGS)))
     {
         let (x, y, w, h) = layout.chart_bounds(chart);
-        let data = sheet.chart_data(chart);
+        let Some(data) = worksheet_chart_data(book, si, chart) else {
+            continue;
+        };
         svg.push_str(&format!("<rect class=\"worksheet-chart-background\" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"#FFFFFF\"/>"));
         svg.push_str(&syntra_doc_engine::chart_render::render_chart_svg(
             &serde_json::json!({"chart_type":chart.chart_type,"data":data,"title":chart.title}),
@@ -3286,6 +3382,42 @@ fn sheet_drawing_image(content: &serde_json::Value, si: usize) -> String {
     }
     svg.push_str("</svg>");
     svg_image(svg)
+}
+
+fn worksheet_chart_data(
+    book: &Book,
+    si: usize,
+    chart: &syntra_doc_engine::calc::SheetChart,
+) -> Option<syntra_doc_engine::slides::ChartData> {
+    book.ensure_calculated();
+    let cache = book.calculation.borrow();
+    let values = &cache.as_ref().expect("calculated").values;
+    let pending_source = std::cell::Cell::new(false);
+    let data = chart.data_with(|r, c| {
+        let key = (si, r, c);
+        let value = values.get(&key);
+        if value.is_none()
+            && book
+                .snapshot
+                .cells
+                .get(&key)
+                .is_some_and(|s| s.starts_with('='))
+        {
+            pending_source.set(true);
+        }
+        value.map(|value| {
+            (
+                value,
+                book.snapshot
+                    .styles
+                    .get(&key)
+                    .map(|style| style.number_format.as_str()),
+            )
+        })
+    });
+    // A pending/cancelled worker has supplied no value for this binding yet.
+    // Literal/cache-only charts never depend on those bindings and stay visible.
+    (!pending_source.get()).then_some(data)
 }
 fn chart_view(scope: &Scope, ed: Editor) -> impl Widget {
     let theme = crate::components::ui::theme();
@@ -3312,12 +3444,7 @@ fn chart_view(scope: &Scope, ed: Editor) -> impl Widget {
             let (categories, values): (Vec<_>, Vec<_>) = (range.start.0..=range.end.0)
                 .take(128)
                 .map(|r| {
-                    let label = b
-                        .snapshot
-                        .cells
-                        .get(&(si, r, range.start.1))
-                        .map(String::as_str)
-                        .unwrap_or_default();
+                    let label = b.display(si, r, range.start.1);
                     // Kartis uses the category label as its ID. Include the row
                     // so repeated cell contents still produce distinct bars.
                     let row = (r + 1).to_string();
@@ -3362,7 +3489,7 @@ mod tests {
     #[test]
     fn blank_sheet_keeps_ids_stable_and_uses_an_available_name() {
         let mut book = Book::default();
-        book.snapshot.sheets = vec!["Sheet1".into(), "Sheet3".into()];
+        book.snapshot.sheets = vec!["Sheet1".into(), "sheet3".into()];
         let index = add_blank_sheet(&mut book);
         assert_eq!(index, 2);
         assert_eq!(book.snapshot.sheets[index], "Sheet4");
@@ -3524,6 +3651,106 @@ mod tests {
             status: scope.cage(String::new()),
             layout: scope.cage(0),
         }
+    }
+
+    #[test]
+    fn renaming_a_sheet_updates_typed_and_pending_formulas_and_can_be_undone() {
+        use serde_json::json;
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let mut book = Book::default();
+            book.hydrate(json!({"sheets":[
+                {"name":"Data","cells":{"A1":{"value":{"type":"Number","value":4}}}},
+                {"name":"Report","cells":{
+                    "A1":{"formula":"Data!A1","value":{"type":"Number","value":-8},"comment":"legacy"},
+                    "A2":{"value":{"type":"Text","value":"=Data!A1"}},
+                    "A3":{"value":{"type":"Text","value":"='Sam''s Data'!A1+1"}}
+                }}
+            ]}));
+            let ed = fill_test_editor(scope, book);
+            ed.rename_sheet("rEpOrT".into());
+            assert!(!ed.status.get().is_empty());
+            assert!(ed.book.with(|b| !b.dirty && b.undo.is_empty()));
+            assert!(ed.commit_at((1,2,0), "=Data!A1+1".into()));
+            ed.active.revise(|p| *p=(0,1));
+            ed.edit_formula("=Data!A1*2".into());
+            ed.rename_sheet("Sam's Data".into());
+            assert_eq!(ed.formula.get(), "='Sam''s Data'!A1*2");
+            assert!(ed.formula_draft.get().is_none());
+            let saved = ed.book.with(Book::serialize);
+            let cells = workbook_cells(&saved);
+            assert_eq!(cells[&(0,0,1)]["value"]["value"], 8.);
+            assert_eq!(cells[&(1,0,0)]["formula"], "'Sam''s Data'!A1");
+            assert_eq!(cells[&(1,0,0)]["comment"], "legacy");
+            assert_eq!(cells[&(1,0,0)]["value"]["value"], 4.);
+            assert!(cells[&(1,1,0)]["formula"].is_null());
+            assert_eq!(cells[&(1,1,0)]["value"]["value"], "=Data!A1");
+            assert_eq!(cells[&(1,2,0)]["formula"], "='Sam''s Data'!A1+1");
+            assert_eq!(cells[&(1,2,0)]["value"]["value"], 5.);
+            let mut reopened = Book::default();
+            reopened.hydrate(saved.clone());
+            assert_eq!(reopened.serialize(), saved);
+            ed.history(false);
+            assert_eq!(ed.book.with(|b| b.snapshot.sheets[0].clone()), "Data");
+            assert_eq!(ed.formula.get(), "=Data!A1*2");
+            ed.history(true);
+            assert_eq!(ed.book.with(Book::serialize), saved);
+            ed.duplicate_sheet();
+            ed.sheet.revise(|v| *v = 0);
+            ed.duplicate_sheet();
+            assert_eq!(ed.book.with(|b| b.snapshot.sheets.clone()), ["Sam's Data","Report","Sam's Data copy","Sam's Data copy 2"]);
+            view().build(scope)
+        })).unwrap();
+        app.clear().unwrap();
+    }
+
+    #[test]
+    fn drawings_read_live_workbook_values_and_defer_only_unfinished_bindings() {
+        use syntra_doc_engine::{CellRef, CellValue, Workbook, calc::SheetChart};
+        let mut model = Workbook::new("Charts".into());
+        let inputs = &mut model.sheets[0];
+        inputs.name = "Inputs".into();
+        inputs.set_cell(0, 0, CellValue::Number(3.));
+        let sheet = model.add_sheet("Chart".into());
+        sheet.set_formula(1, 0, "=Inputs!A1/10".into());
+        sheet
+            .cells
+            .get_mut(&CellRef::new(1, 0))
+            .unwrap()
+            .format
+            .number_format = Some("0%".into());
+        sheet.set_formula(1, 1, "=Inputs!A1+1".into());
+        let mut chart: SheetChart = serde_json::from_value(serde_json::json!({
+            "id":uuid::Uuid::new_v4(),"title":"Revenue","chart_type":"Bar",
+            "data_start":{"row":0,"col":0},"data_end":{"row":1,"col":1},
+            "anchor_start":{"row":3,"col":1},"anchor_end":{"row":6,"col":3}
+        }))
+        .unwrap();
+        sheet.charts.push(chart.clone());
+        let mut book = Book::default();
+        book.hydrate(serde_json::to_value(model).unwrap());
+        let data = worksheet_chart_data(&book, 1, &chart).unwrap();
+        assert_eq!(data.labels, ["30%"]);
+        assert_eq!(data.datasets[0].values, [4.]);
+        let initial_image = sheet_drawing_image(&book, 1);
+        book.checkpoint();
+        book.snapshot.cells.insert((0, 0, 0), "7".into());
+        let updated = worksheet_chart_data(&book, 1, &chart).unwrap();
+        assert_eq!(updated.labels, ["70%"]);
+        assert_eq!(updated.datasets[0].values, [8.]);
+        assert_ne!(sheet_drawing_image(&book, 1), initial_image);
+        book.calculation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .values
+            .remove(&(1, 1, 1));
+        assert!(worksheet_chart_data(&book, 1, &chart).is_none());
+        // An imported chart with only literal series still has usable data
+        // when an unrelated formula is pending or its worker was cancelled.
+        chart.cached_data = Some(data);
+        let literal = worksheet_chart_data(&book, 1, &chart).unwrap();
+        assert_eq!(literal.datasets[0].values, [4.]);
     }
 
     #[test]
@@ -4108,6 +4335,61 @@ mod snapshot_merge_regressions {
 #[cfg(test)]
 mod new_cell_format_regressions {
     use super::*;
+    #[test]
+    fn pivot_totals_and_conditional_styles_use_cross_sheet_values() {
+        let mut workbook = syntra_doc_engine::Workbook::new("Totals".into());
+        workbook.sheets[0].name = "Data".into();
+        workbook.sheets[0].set_cell(0, 0, CellValue::Number(9.0));
+        let summary = workbook.add_sheet("Summary".into());
+        summary.set_cell(0, 0, CellValue::Text("Region".into()));
+        summary.set_cell(0, 1, CellValue::Text("Sales".into()));
+        summary.set_cell(1, 0, CellValue::Text("East".into()));
+        summary.set_formula(1, 1, "=Data!A1+1".into());
+        summary.set_cell(2, 0, CellValue::Text("East".into()));
+        summary.set_cell(2, 1, CellValue::Number(5.0));
+        summary.set_cell(3, 0, CellValue::Text("West".into()));
+        summary.set_cell(3, 1, CellValue::Text("7".into()));
+        let mut content = serde_json::to_value(workbook).unwrap();
+        content["sheets"][1]["conditional_formats"] = serde_json::json!([{
+            "range_start":{"row":1,"col":1}, "range_end":{"row":2,"col":1},
+            "rule":{"GreaterThan":5}, "format":{"bold":true}
+        }]);
+        let mut book = Book::default();
+        book.hydrate(content);
+        let range = MergedRange {
+            start: (0, 0),
+            end: (3, 1),
+        };
+        assert_eq!(
+            book.pivot_sum_rows(1, range).unwrap(),
+            vec![("East".into(), 15.), ("West".into(), 7.)]
+        );
+        assert!(book.conditional_style(1, 1, 1).unwrap().bold);
+        assert!(book.conditional_style(1, 2, 1).is_none());
+
+        // The initial worker cache has constants but does not contain results for formulas yet.
+        book.calculation
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .values
+            .remove(&(1, 1, 1));
+        assert!(book.pivot_sum_rows(1, range).is_none());
+        assert!(book.conditional_style(1, 1, 1).is_none());
+        assert!(
+            book.pivot_sum_rows(
+                1,
+                MergedRange {
+                    start: (3, 0),
+                    end: (3, 1)
+                }
+            )
+            .is_some()
+        );
+        assert!(!ConditionalRule::IsEmpty.matches(&CellValue::Number(0.)));
+        assert!(ConditionalRule::IsNotEmpty.matches(&CellValue::Number(0.)));
+    }
+
     fn empty_book() -> Book {
         let mut book = Book::default();
         book.hydrate(

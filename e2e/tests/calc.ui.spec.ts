@@ -10,6 +10,7 @@
 
 import { test, expect, Page, Locator, APIRequestContext } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 const APP_BASE = (process.env.API_URL || 'http://localhost:3000').replace(/\/$/, '');
@@ -92,6 +93,12 @@ function point(address: string): Point {
     return { row: Number(address.slice(1)) - 1, col: address.charCodeAt(0) - 65 };
 }
 
+function readExportedSheet(bytes: Buffer, sheetIndex = 1) {
+    const python = process.platform === 'win32' ? 'python' : 'python3';
+    return JSON.parse(execFileSync(python, [join(__dirname, 'read-calc-xlsx.py'), String(sheetIndex)],
+        { input: bytes, encoding: 'utf8' }));
+}
+
 test.describe('Calc structural formula references @ui', () => {
     test.use({ viewport: { width: 1600, height: 1100 }, locale: 'en-US' });
     const scenarios = [
@@ -164,8 +171,7 @@ test.describe('Calc structural formula references @ui', () => {
             await testInfo.attach('exported workbook', {
                 body: bytes, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             });
-            const python = process.platform === 'win32' ? 'python' : 'python3';
-            const xlsx = JSON.parse(execFileSync(python, [join(__dirname, 'read-calc-xlsx.py')], { input: bytes, encoding: 'utf8' }));
+            const xlsx = readExportedSheet(bytes);
             expect.soft(xlsx.formulas[direct]).toEqual({ formula: directFormula.slice(1),
                 cached: deleted ? '#REF!' : '8', type: deleted ? 'e' : 'n' });
             expect.soft(xlsx.formulas[total]).toEqual({ formula: sumFormula.slice(1), cached: String(sum), type: 'n' });
@@ -178,6 +184,126 @@ test.describe('Calc structural formula references @ui', () => {
 });
 
 const workerFormula = '=SUM(B1:B20000)';
+
+test.describe('Calc cross-sheet calculation @ui', () => {
+    test.setTimeout(60_000);
+    test.use({ viewport: { width: 1600, height: 1100 }, locale: 'en-US' });
+
+    async function seed(request: APIRequestContext, worker: boolean) {
+        const fixture = await createCalcDoc(request);
+        const url = API_BASE + '/documents/' + fixture.id;
+        const headers = { Authorization: 'Bearer ' + fixture.token };
+        async function load() {
+            const response = await request.get(url, { headers });
+            expect(response.ok()).toBeTruthy();
+            return (await response.json()).data;
+        }
+        const { version, content } = await load();
+        const numeric = (address: string, value: number, formula: string | null = null) =>
+            [point(address), { formula, value: { type: 'Number', value } }];
+        const source = content.sheets[0];
+        source.name = 'Data';
+        source.cells = [numeric('A1', 7), numeric('B1', -1, '=A1+1')];
+        const summary = { ...source, id: randomUUID(), name: 'Summary', cells: [numeric('A1', -1, '=Data!A1+1')] };
+        if (worker) {
+            // This sparse SUM exceeds the inline range budget. Its result confirms a real worker reply.
+            summary.cells.push(numeric('B1', 4), numeric('C1', -1, workerFormula));
+        }
+        content.sheets.push(summary);
+        const update = await request.put(url, { headers, data: { expected_version: version, content } });
+        expect(update.ok()).toBeTruthy();
+        return { fixture, load, headers, url, seededVersion: (await update.json()).data.version };
+    }
+
+    async function open(page: Page, fixture: CalcFixture, worker: boolean) {
+        const ready = worker ? page.waitForEvent('worker', w => w.url().endsWith('/assets/calc-worker.js')) : undefined;
+        await gotoCalc(page, fixture.id, fixture.token, fixture.user);
+        await ready;
+        await expect(namedCell(page, 'B1')).toHaveText('8');
+    }
+
+    async function switchSheet(page: Page, name: string) {
+        await page.locator('.sheet-tabs').getByRole('button', { name, exact: true }).click();
+        await expect(page.locator('.sheet-tab.active')).toHaveAccessibleName(name);
+    }
+
+    function savedCell(sheet: {cells: SavedCell[]}, address: string) {
+        const { row, col } = point(address);
+        return sheet.cells.find(([p]) => p.row === row && p.col === col)?.[1];
+    }
+
+    for (const worker of [false, true]) {
+        test((worker ? 'real worker' : 'small workbook') + ' saves and exports the current reference after edits and row insertion',
+            async ({ request, page }) => {
+                const { fixture, load, seededVersion, headers, url } = await seed(request, worker);
+                await open(page, fixture, worker);
+                await switchSheet(page, 'Summary');
+                if (worker) await expect(namedCell(page, 'C1')).toHaveText('4');
+                await expect.soft(namedCell(page, 'A1')).toHaveText('8', { timeout: 2500 });
+                let previousVersion = seededVersion;
+                for (const address of ['A1', 'A2']) {
+                    await switchSheet(page, 'Data');
+                    if (address === 'A1') {
+                        await enterCell(page, 'A1', '9');
+                    } else {
+                        await namedCell(page, 'A1').click();
+                        await page.getByRole('button', { name: 'Insert row', exact: true }).first().click();
+                    }
+                    await expect(namedCell(page, 'B' + address.slice(1))).toHaveText('10');
+                    await page.getByRole('button', { name: 'Save', exact: true }).click();
+                    await expect.poll(async () => (await load()).version).toBeGreaterThan(previousVersion);
+                    await expect(page.locator('.save-status')).toHaveText('Saved');
+                    const saved = await load();
+                    previousVersion = saved.version;
+                    const formula = '=Data!' + address + '+1';
+                    expect.soft(savedCell(saved.content.sheets[1], 'A1')).toMatchObject({
+                        formula, value: { type: 'Number', value: 10 },
+                    });
+                    await switchSheet(page, 'Summary');
+                    await expect.soft(namedCell(page, 'A1')).toHaveText('10', { timeout: 2500 });
+                    await page.reload();
+                    await switchSheet(page, 'Summary');
+                    if (worker) await expect(namedCell(page, 'C1')).toHaveText('4');
+                    await namedCell(page, 'A1').click();
+                    await expect(page.getByRole('textbox', { name: 'Formula', exact: true })).toHaveValue(formula);
+                    await expect.soft(namedCell(page, 'A1')).toHaveText('10', { timeout: 2500 });
+                    const response = await request.post(url + '/export/xlsx', { headers });
+                    expect(response.ok()).toBeTruthy();
+                    const xlsx = readExportedSheet(await response.body(), 2);
+                    expect.soft(xlsx.formulas.A1).toEqual({ formula: formula.slice(1), cached: '10', type: 'n' });
+                }
+            });
+    }
+
+    test('real worker reports a cross-sheet cycle and recovers when the source becomes a number',
+        async ({ page, request }) => {
+            const { fixture, load, seededVersion } = await seed(request, true);
+            await open(page, fixture, true);
+            await namedCell(page, 'A1').click();
+            await page.getByRole('textbox', { name: 'Formula', exact: true }).fill('=Summary!A1');
+            await page.getByRole('button', { name: 'Apply formula', exact: true }).click();
+            await page.getByRole('button', { name: 'Save', exact: true }).click();
+            await expect.poll(async () => (await load()).version, { timeout: 8000 }).toBeGreaterThan(seededVersion);
+            await expect(page.locator('.save-status')).toHaveText('Saved');
+            const saved = await load();
+            const cycle = /circular|cycle|#CIRC!/i;
+            for (const [index, formula] of ['=Summary!A1', '=Data!A1+1'].entries()) {
+                expect.soft(savedCell(saved.content.sheets[index], 'A1')).toMatchObject({
+                    formula, value: { type: 'Error', value: expect.stringMatching(cycle) },
+                });
+            }
+            await page.reload();
+            await switchSheet(page, 'Summary');
+            await expect(namedCell(page, 'C1')).toHaveText('4');
+            await expect.soft(namedCell(page, 'A1')).toHaveText(cycle, { timeout: 2500 });
+            await switchSheet(page, 'Data');
+            await expect.soft(namedCell(page, 'A1')).toHaveText(cycle, { timeout: 2500 });
+            await enterCell(page, 'A1', '9');
+            await expect(namedCell(page, 'B1')).toHaveText('10');
+            await switchSheet(page, 'Summary');
+            await expect.soft(namedCell(page, 'A1')).toHaveText('10', { timeout: 2500 });
+        });
+});
 
 async function seedWorkerFormula(request: APIRequestContext, { id, token }: CalcFixture) {
     const url = `${API_BASE}/documents/${id}`;
