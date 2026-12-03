@@ -59,6 +59,23 @@ fn vlookup_threshold_result_is_written_to_standard_xlsx_and_csv() {
 }
 
 #[test]
+fn exact_unicode_lookup_exports_the_recalculated_value() {
+    let mut book = Workbook::new("Lookup".into());
+    let sheet = &mut book.sheets[0];
+    sheet.set_cell(0, 0, CellValue::Text("Été".into()));
+    sheet.set_cell(0, 1, CellValue::Number(42.0));
+    sheet.set_cell(0, 2, CellValue::Text("ÉTÉ".into()));
+    sheet.set_formula(0, 3, "=VLOOKUP(C1,A1:B1,2,FALSE)".into());
+    sheet.recalculate();
+    assert_eq!(syntra_export::csv::sheet_to_csv(sheet), "Été,42,ÉTÉ,42\r\n");
+    let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    assert!(
+        part(&bytes, "xl/worksheets/sheet1.xml")
+            .contains("<f>VLOOKUP(C1,A1:B1,2,FALSE)</f><v>42</v>")
+    );
+}
+
+#[test]
 fn external_xlsx_keeps_formulas_and_recalculates_after_edit() {
     let mut book =
         syntra_export::xlsx::xlsx_to_workbook(include_bytes!("fixtures/external-formulas.xlsx"))
