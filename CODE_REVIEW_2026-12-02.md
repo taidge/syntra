@@ -2,12 +2,6 @@
 
 更新于 2026-12-03。
 
-## Calc 跨工作表计算
-
-编辑器逐张工作表重算，公式求值时无法读取另一张表的单元格。用 Chromium 加载实际计算 worker，将第一张表的 A1 设为 7，本表公式 `=A1+1` 得到 8，第二张表中的 `=Data!A1+1` 返回 `Unexpected character: '!'`。[编辑器重算](crates/frontend/src/pages/calc/calculation.rs) · [公式求值](crates/doc-engine/src/calc.rs)
-
-验收时把 `Data!A1` 改为 9，检查另一张表的显示值、保存重开后的值、标准 XLSX 中的公式缓存均为 10。再在 Data 表首行插行，检查引用移至 A2 后这三处仍为 10。跨表循环引用也应能终止并返回错误。
-
 ## Writer 修订
 
 | 待处理事项 | 验收条件 |
