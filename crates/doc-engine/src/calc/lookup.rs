@@ -1,6 +1,6 @@
 use super::{
-    CellRef, CellValue, Expr, MAX_CALCULATION_STEPS, MAX_RANGE_CELLS, Sheet, budget_error,
-    cell_values_equal, charge_calculation,
+    CellRef, CellValue, Expr, FormulaEvaluator, MAX_CALCULATION_STEPS, MAX_RANGE_CELLS,
+    budget_error, cell_values_equal, charge_calculation,
 };
 
 use std::cmp::Ordering;
@@ -27,7 +27,7 @@ fn exact_key_matches(key: &CellValue, search: &CellValue) -> bool {
     }
 }
 
-impl Sheet {
+impl FormulaEvaluator<'_> {
     pub(super) fn fn_vlookup(&self, args: &[Expr]) -> CellValue {
         // VLOOKUP(search_key, range, col_index, [is_sorted])
         if args.len() < 3 || args.len() > 4 {
@@ -37,11 +37,15 @@ impl Sheet {
         if matches!(search, CellValue::Error(_)) {
             return search;
         }
-        let (range_start, range_end) = match &args[1] {
-            Expr::Range(s, e) => (s.clone(), e.clone()),
-            _ => return CellValue::Error("VLOOKUP 2nd argument must be a range".into()),
+        let (sheet, range_start, range_end) = match self.range_argument(&args[1], "VLOOKUP 2nd") {
+            Ok(range) => range,
+            Err(error) => return error,
         };
-        let col_idx = match self.eval_expr(&args[2]).as_number() {
+        let column = self.eval_expr(&args[2]);
+        if matches!(column, CellValue::Error(_)) {
+            return column;
+        }
+        let col_idx = match column.as_number() {
             Some(n) => {
                 let idx = n as u32;
                 if idx < 1 {
@@ -82,7 +86,7 @@ impl Sheet {
 
         let mut candidate = None;
         for r in r_min..=r_max {
-            let first_val = self.resolve_cell(&CellRef::new(r, c_min));
+            let first_val = sheet.resolve_cell(&CellRef::new(r, c_min));
             if approximate {
                 // A sorted lookup chooses the last key at or below the lookup
                 // value, including the last duplicate at an exact boundary.
@@ -98,14 +102,14 @@ impl Sheet {
         }
         candidate.map_or_else(
             || CellValue::Error("#N/A".into()),
-            |row| self.resolve_cell(&CellRef::new(row, target_col)),
+            |row| sheet.resolve_cell(&CellRef::new(row, target_col)),
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CellValue, Sheet};
+    use crate::calc::{CellValue, Sheet};
 
     #[test]
     fn test_vlookup() {

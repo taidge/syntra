@@ -6,9 +6,13 @@ use uuid::Uuid;
 #[path = "calc_format.rs"]
 mod display_format;
 mod lookup;
+mod workbook_eval;
 pub use display_format::{FormattedCell, format_cell_value, format_display_value};
+use workbook_eval::{CellKey, FormulaEvaluator, WorkbookView};
+pub use workbook_eval::{evaluate_cells, recalculate_sheets};
 mod structure;
-pub use structure::{AxisEdit, SheetAxis};
+use structure::adjust_formula_refs;
+pub use structure::{AxisEdit, SheetAxis, rename_sheet_references};
 
 // ---------------------------------------------------------------------------
 // Workbook
@@ -53,6 +57,11 @@ impl Default for WorkbookMetadata {
 }
 
 impl Workbook {
+    /// Refresh formula caches with references resolved across all worksheets.
+    pub fn recalculate(&mut self) -> CalculationStats {
+        recalculate_sheets(&mut self.sheets)
+    }
+
     /// Create a new workbook with a single default sheet named "Sheet1".
     pub fn new(title: String) -> Self {
         Self {
@@ -683,28 +692,31 @@ impl ConditionalRule {
             CellValue::Text(value) => value.parse().ok(),
             _ => None,
         };
-        let text = match value {
-            CellValue::Text(value) | CellValue::Date(value) | CellValue::Error(value) => {
-                value.as_str()
+        let text = || -> std::borrow::Cow<'_, str> {
+            match value {
+                CellValue::Text(value) | CellValue::Date(value) | CellValue::Error(value) => {
+                    value.as_str().into()
+                }
+                CellValue::Boolean(true) => "TRUE".into(),
+                CellValue::Boolean(false) => "FALSE".into(),
+                CellValue::Number(number) => number.to_string().into(),
+                CellValue::Empty => "".into(),
             }
-            CellValue::Boolean(true) => "TRUE",
-            CellValue::Boolean(false) => "FALSE",
-            CellValue::Number(_) | CellValue::Empty => "",
         };
         match self {
             Self::GreaterThan(limit) => number.is_some_and(|value| value > *limit),
             Self::LessThan(limit) => number.is_some_and(|value| value < *limit),
             Self::Between(low, high) => number.is_some_and(|value| value >= *low && value <= *high),
             Self::EqualTo(expected) => {
-                text == expected
+                text().as_ref() == expected
                     || expected
                         .parse::<f64>()
                         .ok()
                         .is_some_and(|expected| number == Some(expected))
             }
-            Self::ContainsText(fragment) => text.contains(fragment),
-            Self::IsEmpty => matches!(value, CellValue::Empty) || text.is_empty(),
-            Self::IsNotEmpty => !matches!(value, CellValue::Empty) && !text.is_empty(),
+            Self::ContainsText(fragment) => text().contains(fragment),
+            Self::IsEmpty => text().is_empty(),
+            Self::IsNotEmpty => !text().is_empty(),
         }
     }
 }
@@ -971,30 +983,43 @@ impl Sheet {
     }
     /// Refresh imported chart bindings using current calculated cell values.
     pub fn chart_data(&self, chart: &SheetChart) -> crate::slides::ChartData {
+        chart.data_with(|r, c| {
+            self.get_cell(r, c)
+                .map(|cell| (&cell.value, cell.format.number_format.as_deref()))
+        })
+    }
+}
+
+impl SheetChart {
+    /// Resolve chart bindings against the caller's current calculation and number formats.
+    pub fn data_with<'a>(
+        &self,
+        cell_at: impl Fn(u32, u32) -> Option<(&'a CellValue, Option<&'a str>)>,
+    ) -> crate::slides::ChartData {
         use crate::slides::{ChartData, Dataset};
-        let mut data = chart.cached_data.clone().unwrap_or(ChartData {
+        let mut data = self.cached_data.clone().unwrap_or(ChartData {
             labels: Vec::new(),
             datasets: Vec::new(),
             presentation: None,
         });
-        let sources = if chart.series_sources.is_empty() && chart.cached_data.is_none() {
-            (chart.data_start.col.saturating_add(1)
-                ..=chart
+        let sources = if self.series_sources.is_empty() && self.cached_data.is_none() {
+            (self.data_start.col.saturating_add(1)
+                ..=self
                     .data_end
                     .col
-                    .min(chart.data_start.col.saturating_add(128)))
+                    .min(self.data_start.col.saturating_add(128)))
                 .map(|col| SheetChartSource {
-                    value_start: CellRef::new(chart.data_start.row.saturating_add(1), col),
-                    value_end: CellRef::new(chart.data_end.row, col),
+                    value_start: CellRef::new(self.data_start.row.saturating_add(1), col),
+                    value_end: CellRef::new(self.data_end.row, col),
                     label_start: Some(CellRef::new(
-                        chart.data_start.row.saturating_add(1),
-                        chart.data_start.col,
+                        self.data_start.row.saturating_add(1),
+                        self.data_start.col,
                     )),
-                    label_end: Some(CellRef::new(chart.data_end.row, chart.data_start.col)),
+                    label_end: Some(CellRef::new(self.data_end.row, self.data_start.col)),
                 })
                 .collect::<Vec<_>>()
         } else {
-            chart.series_sources.clone()
+            self.series_sources.clone()
         };
         let cell_count = |start: &CellRef, end: &CellRef| {
             let rows = u64::from(end.row.saturating_sub(start.row)) + 1;
@@ -1007,8 +1032,8 @@ impl Sheet {
             }
             let values = (source.value_start.row..=source.value_end.row)
                 .flat_map(|r| (source.value_start.col..=source.value_end.col).map(move |c| (r, c)))
-                .map(|(r, c)| match self.get_cell(r, c).map(|c| &c.value) {
-                    Some(CellValue::Number(n)) if n.is_finite() => *n,
+                .map(|(r, c)| match cell_at(r, c) {
+                    Some((CellValue::Number(n), _)) if n.is_finite() => *n,
                     _ => 0.,
                 })
                 .collect();
@@ -1029,16 +1054,14 @@ impl Sheet {
                 data.labels = (start.row..=end.row)
                     .flat_map(|r| (start.col..=end.col).map(move |c| (r, c)))
                     .map(|(r, c)| {
-                        self.get_cell(r, c)
-                            .map(|c| {
-                                format_cell_value(&c.value, c.format.number_format.as_deref()).text
-                            })
+                        cell_at(r, c)
+                            .map(|(value, format)| format_cell_value(value, format).text)
                             .unwrap_or_default()
                     })
                     .collect()
             }
         }
-        data.presentation = Some(chart.resolved_presentation());
+        data.presentation = Some(self.resolved_presentation());
         data
     }
 }
@@ -1148,6 +1171,7 @@ enum Token {
     StringLit(String),
     Bool(bool),
     Ident(String),
+    SheetName(String),
     CellReference(String),
     /// Operators / punctuation
     Plus,
@@ -1176,6 +1200,7 @@ impl fmt::Display for Token {
             Token::StringLit(s) => write!(f, "\"{s}\""),
             Token::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
             Token::Ident(s) => write!(f, "{s}"),
+            Token::SheetName(s) => write!(f, "'{}'!", s.replace('\'', "''")),
             Token::CellReference(s) => write!(f, "{s}"),
             Token::Plus => write!(f, "+"),
             Token::Minus => write!(f, "-"),
@@ -1225,24 +1250,34 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
 
-            // string literal
-            '"' => {
+            // Double quotes delimit text; single quotes delimit worksheet names.
+            // In both forms a doubled delimiter represents one literal character.
+            '"' | '\'' => {
+                let delimiter = ch;
                 i += 1;
                 let mut s = String::new();
                 loop {
                     let Some(&ch) = chars.get(i) else {
-                        return Err("Unterminated string literal".into());
+                        return Err("Unterminated quoted text or sheet name".into());
                     };
                     i += 1;
-                    if ch == '"' {
-                        if chars.get(i) != Some(&'"') {
+                    if ch == delimiter {
+                        if chars.get(i) != Some(&ch) {
                             break;
                         }
                         i += 1;
                     }
                     s.push(ch);
                 }
-                tokens.push(Token::StringLit(s));
+                if ch == '\'' {
+                    if chars.get(i) != Some(&'!') {
+                        return Err("Expected ! after worksheet name".into());
+                    }
+                    i += 1;
+                    tokens.push(Token::SheetName(s));
+                } else {
+                    tokens.push(Token::StringLit(s));
+                }
             }
 
             // number – starts with a digit or a decimal point followed by digit
@@ -1253,6 +1288,18 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 } =>
             {
                 let start = i;
+                // A digit-leading worksheet name may resemble a number or exponent.
+                let mut name_end = i + 1;
+                while name_end < len
+                    && (chars[name_end].is_alphanumeric() || matches!(chars[name_end], '_' | '.'))
+                {
+                    name_end += 1;
+                }
+                if chars.get(name_end) == Some(&'!') {
+                    tokens.push(Token::SheetName(chars[start..name_end].iter().collect()));
+                    i = name_end + 1;
+                    continue;
+                }
                 while i < len && (chars[i].is_ascii_digit() || chars[i] == '.') {
                     i += 1;
                 }
@@ -1341,22 +1388,24 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             }
 
             // identifier / cell-reference / bool
-            _ if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' => {
+            _ if ch.is_alphabetic() || matches!(ch, '_' | '$' | '.') => {
                 let start = i;
                 // Consume letters, digits, underscore, dollar sign
-                while i < len
-                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+                while i < len && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$' | '.'))
                 {
                     i += 1;
                 }
                 let word: String = chars[start..i].iter().collect();
                 let upper = word.to_ascii_uppercase();
 
-                if upper == "TRUE" {
+                if chars.get(i) == Some(&'!') {
+                    i += 1;
+                    tokens.push(Token::SheetName(word));
+                } else if upper == "TRUE" {
                     tokens.push(Token::Bool(true));
                 } else if upper == "FALSE" {
                     tokens.push(Token::Bool(false));
-                } else if is_cell_ref_str(&word) {
+                } else if chars.get(i) != Some(&'(') && is_cell_ref_str(&word) {
                     tokens.push(Token::CellReference(upper));
                 } else {
                     tokens.push(Token::Ident(upper));
@@ -1408,11 +1457,17 @@ enum Expr {
     Number(f64),
     StringLit(String),
     Bool(bool),
-    CellRef(CellRef),
-    Range(CellRef, CellRef),
+    CellRef(FormulaReference),
+    Range(FormulaReference, FormulaReference),
     UnaryMinus(Box<Expr>),
     BinaryOp(Box<Expr>, BinOp, Box<Expr>),
     FunctionCall(String, Vec<Expr>),
+}
+
+#[derive(Debug, Clone)]
+struct FormulaReference {
+    sheet: Option<String>,
+    cell: CellRef,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1595,28 +1650,13 @@ impl Parser {
                 self.expect(&Token::RParen)?;
                 Ok(Expr::FunctionCall(name, args))
             }
-            Some(Token::CellReference(ref_str)) => {
-                self.advance();
-                let clean = strip_dollars(&ref_str);
-                let cell = CellRef::from_a1(&clean)
-                    .ok_or_else(|| format!("Invalid cell reference: {ref_str}"))?;
-                // Check for range "A1:B3"
-                if let Some(Token::Colon) = self.peek() {
+            Some(Token::SheetName(_) | Token::CellReference(_)) => {
+                let start = self.parse_reference()?;
+                if self.peek() == Some(&Token::Colon) {
                     self.advance();
-                    match self.advance() {
-                        Some(Token::CellReference(end_str)) => {
-                            let end_clean = strip_dollars(&end_str);
-                            let end = CellRef::from_a1(&end_clean)
-                                .ok_or_else(|| format!("Invalid cell reference: {end_str}"))?;
-                            Ok(Expr::Range(cell, end))
-                        }
-                        other => Err(format!(
-                            "Expected cell reference after ':', got {:?}",
-                            other
-                        )),
-                    }
+                    Ok(Expr::Range(start, self.parse_reference()?))
                 } else {
-                    Ok(Expr::CellRef(cell))
+                    Ok(Expr::CellRef(start))
                 }
             }
             Some(Token::LParen) => {
@@ -1628,6 +1668,19 @@ impl Parser {
             Some(tok) => Err(format!("Unexpected token: {tok}")),
             None => Err("Unexpected end of expression".into()),
         }
+    }
+
+    fn parse_reference(&mut self) -> Result<FormulaReference, String> {
+        let (sheet, reference) = match self.advance() {
+            Some(Token::SheetName(sheet)) => (Some(sheet), self.advance()),
+            reference => (None, reference),
+        };
+        let Some(Token::CellReference(text)) = reference else {
+            return Err("Expected an A1 cell reference".into());
+        };
+        let cell = CellRef::from_a1(&strip_dollars(&text))
+            .ok_or_else(|| format!("Invalid cell reference: {text}"))?;
+        Ok(FormulaReference { sheet, cell })
     }
 }
 
@@ -1682,8 +1735,9 @@ pub struct CalculationStats {
 
 #[derive(Default)]
 struct EvaluationPass {
-    visiting: HashSet<(u32, u32)>,
-    values: HashMap<(u32, u32), CellValue>,
+    scheduled: HashSet<CellKey>,
+    visiting: HashSet<CellKey>,
+    values: HashMap<CellKey, CellValue>,
     parsed: HashMap<String, Result<std::rc::Rc<Expr>, String>>,
     stats: CalculationStats,
     depth: usize,
@@ -1747,6 +1801,11 @@ fn budget_error() -> CellValue {
     CellValue::Error("Calculation budget exceeded".into())
 }
 
+fn formula_body(formula: &str) -> &str {
+    let formula = formula.trim();
+    formula.strip_prefix('=').unwrap_or(formula)
+}
+
 impl CellValue {
     /// Coerce to f64 for arithmetic.  Text that looks numeric is converted.
     fn as_number(&self) -> Option<f64> {
@@ -1806,96 +1865,18 @@ impl Sheet {
     /// detected and result in `CellValue::Error`.
     pub fn evaluate_formula(&self, formula: &str) -> CellValue {
         let _scope = EvaluationScope::enter();
-        let formula = formula.trim();
-        let body = if let Some(stripped) = formula.strip_prefix('=') {
-            stripped
-        } else {
-            formula
-        };
-
-        if body.is_empty() {
-            return CellValue::Empty;
-        }
-
-        let value = match cached_formula(body) {
-            Ok(expr) => self.eval_expr(&expr),
-            Err(e) => CellValue::Error(e),
-        };
-        if EVALUATION.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|p| p.stats.budget_exceeded)
-        }) {
-            budget_error()
-        } else {
-            value
-        }
+        WorkbookView::new(std::slice::from_ref(self))
+            .at(0)
+            .evaluate_formula(formula)
     }
 
-    /// Recalculate all cells that have formulas, updating their cached values.
-    ///
-    /// Performs a topological sort based on cell dependencies so that cells
-    /// are evaluated in the correct order.
+    /// Update the cached formula values in this worksheet.
     pub fn recalculate(&mut self) {
         self.recalculate_with_stats();
     }
 
     pub fn recalculate_with_stats(&mut self) -> CalculationStats {
-        let _scope = EvaluationScope::enter();
-        // Collect all cells that have formulas.
-        let formula_cells: Vec<(CellRef, String)> = self
-            .cells
-            .iter()
-            .filter_map(|(cr, cell)| cell.formula.as_ref().map(|f| (cr.clone(), f.clone())))
-            .collect();
-
-        // Build dependency graph: for each formula cell, determine which other
-        // cells it depends on.
-        let mut deps: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
-        let mut all_formula_keys: HashSet<(u32, u32)> = HashSet::new();
-        for (cr, formula) in &formula_cells {
-            let key = (cr.row, cr.col);
-            all_formula_keys.insert(key);
-            let body = formula.strip_prefix('=').unwrap_or(formula);
-            if let Ok(expr) = cached_formula(body) {
-                let mut references = Vec::new();
-                collect_cell_refs(&expr, &mut references);
-                deps.insert(key, references);
-            } else {
-                deps.insert(key, Vec::new());
-            }
-        }
-
-        // Topological sort (Kahn's algorithm).
-        let order = topo_sort(&all_formula_keys, &deps);
-
-        // Evaluate in topological order, updating cells.
-        for (row, col) in &order {
-            let cr = CellRef::new(*row, *col);
-            if let Some(cell) = self.cells.get(&cr)
-                && cell.formula.is_some()
-            {
-                let val = self.resolve_cell(&cr);
-                if let Some(cell_mut) = self.cells.get_mut(&cr) {
-                    cell_mut.value = val;
-                }
-            }
-        }
-
-        // Static references include unselected IF branches. A topological
-        // cycle therefore need not be an evaluation cycle: resolve these
-        // cells lazily, using the same visiting set as direct evaluation.
-        let ordered_set: HashSet<(u32, u32)> = order.into_iter().collect();
-        for (cr, _formula) in &formula_cells {
-            let key = (cr.row, cr.col);
-            if !ordered_set.contains(&key) {
-                let value = self.resolve_cell(cr);
-                if let Some(cell_mut) = self.cells.get_mut(cr) {
-                    cell_mut.value = value;
-                }
-            }
-        }
-        EVALUATION.with(|slot| slot.borrow().as_ref().map(|p| p.stats).unwrap_or_default())
+        recalculate_sheets(std::slice::from_mut(self))
     }
 
     // -----------------------------------------------------------------------
@@ -1932,24 +1913,10 @@ impl Sheet {
 
     /// Collect all numeric values in a rectangular range.
     pub fn range_values(&self, start: &CellRef, end: &CellRef) -> Vec<f64> {
-        Self::expand_range(start, end)
-            .iter()
-            .filter_map(|reference| {
-                let value = self.resolve_cell(reference);
-                if matches!(value, CellValue::Empty) {
-                    None
-                } else {
-                    value.as_number()
-                }
-            })
-            .collect()
-    }
-
-    fn range_cell_values(&self, start: &CellRef, end: &CellRef) -> Vec<CellValue> {
-        Self::expand_range(start, end)
-            .iter()
-            .map(|reference| self.resolve_cell(reference))
-            .collect()
+        let _scope = EvaluationScope::enter();
+        WorkbookView::new(std::slice::from_ref(self))
+            .at(0)
+            .range_values(start, end)
     }
 
     // -----------------------------------------------------------------------
@@ -2200,10 +2167,51 @@ impl Sheet {
             self.cells.insert(cr, cell);
         }
     }
+}
 
-    // -----------------------------------------------------------------------
-    // Internal evaluation
-    // -----------------------------------------------------------------------
+impl FormulaEvaluator<'_> {
+    fn evaluate_formula(&self, formula: &str) -> CellValue {
+        let body = formula_body(formula);
+
+        if body.is_empty() {
+            return CellValue::Empty;
+        }
+
+        let value = match cached_formula(body) {
+            Ok(expr) => self.eval_expr(&expr),
+            Err(e) => CellValue::Error(e),
+        };
+        if EVALUATION.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|p| p.stats.budget_exceeded)
+        }) {
+            budget_error()
+        } else {
+            value
+        }
+    }
+
+    fn range_values(&self, start: &CellRef, end: &CellRef) -> Vec<f64> {
+        Sheet::expand_range(start, end)
+            .iter()
+            .filter_map(|reference| {
+                let value = self.resolve_cell(reference);
+                if matches!(value, CellValue::Empty) {
+                    None
+                } else {
+                    value.as_number()
+                }
+            })
+            .collect()
+    }
+
+    fn range_cell_values(&self, start: &CellRef, end: &CellRef) -> Vec<CellValue> {
+        Sheet::expand_range(start, end)
+            .iter()
+            .map(|reference| self.resolve_cell(reference))
+            .collect()
+    }
 
     /// Evaluate an AST [`Expr`] using this sheet's cell data.
     fn eval_expr(&self, expr: &Expr) -> CellValue {
@@ -2253,7 +2261,10 @@ impl Sheet {
             Expr::Number(n) => CellValue::Number(*n),
             Expr::StringLit(s) => CellValue::Text(s.clone()),
             Expr::Bool(b) => CellValue::Boolean(*b),
-            Expr::CellRef(cr) => self.resolve_cell(cr),
+            Expr::CellRef(reference) => match self.on_sheet(reference.sheet.as_deref()) {
+                Ok(sheet) => sheet.resolve_cell(&reference.cell),
+                Err(error) => error,
+            },
             Expr::Range(_, _) => CellValue::Error("Range used outside of function".into()),
             Expr::UnaryMinus(inner) => {
                 let val = self.eval_expr(inner);
@@ -2272,8 +2283,8 @@ impl Sheet {
 
     /// Resolve a cell reference, evaluating its formula if needed.
     /// Detects circular references.
-    fn resolve_cell(&self, cr: &CellRef) -> CellValue {
-        let key = (cr.row, cr.col);
+    fn resolve_cell_direct(&self, cr: &CellRef) -> CellValue {
+        let key = (self.index, cr.row, cr.col);
         if let Some(value) = EVALUATION.with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -2295,7 +2306,7 @@ impl Sheet {
                 pass.stats.evaluated_cells += 1;
             }
         });
-        let mut result = match self.cells.get(cr) {
+        let mut result = match self.view.sheets[self.index].cells.get(cr) {
             None => CellValue::Empty,
             Some(cell) => match &cell.formula {
                 Some(formula) => self.evaluate_formula(formula),
@@ -2451,36 +2462,15 @@ impl Sheet {
         apply(&values)
     }
 
-    /// Collect numeric values from a mixed list of expressions that may
-    /// contain scalars or ranges.
-    fn collect_numbers(&self, args: &[Expr]) -> Vec<f64> {
-        let mut vals = Vec::new();
-        for arg in args {
-            match arg {
-                Expr::Range(start, end) => {
-                    vals.extend(self.range_values(start, end));
-                }
-                _ => {
-                    let v = self.eval_expr(arg);
-                    if let Some(n) = v.as_number()
-                        && !matches!(v, CellValue::Empty)
-                    {
-                        vals.push(n);
-                    }
-                }
-            }
-        }
-        vals
-    }
-
     /// Collect all CellValues from a mixed list (ranges are expanded).
     fn collect_values(&self, args: &[Expr]) -> Vec<CellValue> {
         let mut vals = Vec::new();
         for arg in args {
             match arg {
-                Expr::Range(start, end) => {
-                    vals.extend(self.range_cell_values(start, end));
-                }
+                Expr::Range(start, end) => match self.range_sheet(start, end) {
+                    Ok(sheet) => vals.extend(sheet.range_cell_values(&start.cell, &end.cell)),
+                    Err(error) => vals.push(error),
+                },
                 _ => {
                     vals.push(self.eval_expr(arg));
                 }
@@ -2528,8 +2518,20 @@ impl Sheet {
     }
 
     fn fn_count(&self, args: &[Expr]) -> CellValue {
-        let nums = self.collect_numbers(args);
-        CellValue::Number(nums.len() as f64)
+        let count: usize = args
+            .iter()
+            .map(|arg| match arg {
+                Expr::Range(start, end) => self
+                    .range_sheet(start, end)
+                    .map(|sheet| sheet.range_values(&start.cell, &end.cell).len())
+                    .unwrap_or(0),
+                _ => {
+                    let value = self.eval_expr(arg);
+                    usize::from(!matches!(value, CellValue::Empty) && value.as_number().is_some())
+                }
+            })
+            .sum();
+        CellValue::Number(count as f64)
     }
 
     fn fn_counta(&self, args: &[Expr]) -> CellValue {
@@ -2738,15 +2740,15 @@ impl Sheet {
         if args.len() != 2 {
             return CellValue::Error("COUNTIF requires 2 arguments".into());
         }
-        let (start, end) = match &args[0] {
-            Expr::Range(s, e) => (s.clone(), e.clone()),
-            _ => return CellValue::Error("COUNTIF 1st argument must be a range".into()),
+        let (sheet, start, end) = match self.range_argument(&args[0], "COUNTIF 1st") {
+            Ok(range) => range,
+            Err(error) => return error,
         };
         let criteria = self.eval_expr(&args[1]);
         if matches!(criteria, CellValue::Error(_)) {
             return criteria;
         }
-        let values = self.range_cell_values(&start, &end);
+        let values = sheet.range_cell_values(start, end);
 
         let count = values
             .iter()
@@ -2760,34 +2762,40 @@ impl Sheet {
         if args.len() < 2 || args.len() > 3 {
             return CellValue::Error("SUMIF requires 2 or 3 arguments".into());
         }
-        let (start, end) = match &args[0] {
-            Expr::Range(s, e) => (s.clone(), e.clone()),
-            _ => return CellValue::Error("SUMIF 1st argument must be a range".into()),
+        let (criteria_sheet, start, end) = match self.range_argument(&args[0], "SUMIF 1st") {
+            Ok(range) => range,
+            Err(error) => return error,
         };
         let criteria = self.eval_expr(&args[1]);
         if matches!(criteria, CellValue::Error(_)) {
             return criteria;
         }
 
-        let (sum_start, sum_end) = if args.len() == 3 {
-            match &args[2] {
-                Expr::Range(s, e) => (s.clone(), e.clone()),
-                _ => return CellValue::Error("SUMIF 3rd argument must be a range".into()),
+        let (sum_sheet, sum_start, sum_end) = if let Some(arg) = args.get(2) {
+            match self.range_argument(arg, "SUMIF 3rd") {
+                Ok(range) => range,
+                Err(error) => return error,
             }
         } else {
-            (start.clone(), end.clone())
+            (criteria_sheet, start, end)
         };
 
-        let crit_refs = Self::expand_range(&start, &end);
-        let sum_refs = Self::expand_range(&sum_start, &sum_end);
-
+        let top = start.row.min(end.row);
+        let left = start.col.min(end.col);
+        // SUMIF uses the criteria rectangle's shape, starting at the
+        // top-left cell of sum_range (which can be a single cell).
+        let sum_top = sum_start.row.min(sum_end.row);
+        let sum_left = sum_start.col.min(sum_end.col);
         let mut total = 0.0;
-        for (i, cr) in crit_refs.iter().enumerate() {
-            let val = self.resolve_cell(cr);
-            if match_criteria(&val, &criteria)
-                && let Some(scr) = sum_refs.get(i)
-            {
-                let sum = self.resolve_cell(scr);
+        for cr in Sheet::expand_range(start, end) {
+            let val = criteria_sheet.resolve_cell(&cr);
+            if match_criteria(&val, &criteria) {
+                let sum_row = sum_top.checked_add(cr.row - top);
+                let sum_col = sum_left.checked_add(cr.col - left);
+                let (Some(row), Some(col)) = (sum_row, sum_col) else {
+                    return CellValue::Error("#REF!".into());
+                };
+                let sum = sum_sheet.resolve_cell(&CellRef::new(row, col));
                 if matches!(sum, CellValue::Error(_)) {
                     return sum;
                 }
@@ -2888,188 +2896,6 @@ fn match_criteria(value: &CellValue, criteria: &CellValue) -> bool {
     }
     // Default: exact match
     cell_values_equal(value, criteria)
-}
-
-/// Collect all cell reference coordinates from an expression tree.
-fn collect_cell_refs(expr: &Expr, out: &mut Vec<(u32, u32)>) {
-    match expr {
-        Expr::CellRef(cr) => out.push((cr.row, cr.col)),
-        Expr::Range(start, end) => {
-            let refs = Sheet::expand_range(start, end);
-            for cr in refs {
-                out.push((cr.row, cr.col));
-            }
-        }
-        Expr::UnaryMinus(inner) => collect_cell_refs(inner, out),
-        Expr::BinaryOp(l, _, r) => {
-            collect_cell_refs(l, out);
-            collect_cell_refs(r, out);
-        }
-        Expr::FunctionCall(_, args) => {
-            for a in args {
-                collect_cell_refs(a, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Topological sort of nodes identified by (row, col).
-fn topo_sort(
-    nodes: &HashSet<(u32, u32)>,
-    deps: &HashMap<(u32, u32), Vec<(u32, u32)>>,
-) -> Vec<(u32, u32)> {
-    // Only consider dependencies that are within our node set.
-    let mut in_degree: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut dependents: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
-    for node in nodes {
-        in_degree.entry(*node).or_insert(0);
-        if let Some(node_deps) = deps.get(node) {
-            for dep in node_deps {
-                if nodes.contains(dep) {
-                    *in_degree.entry(*node).or_insert(0) += 1;
-                    dependents.entry(*dep).or_default().push(*node);
-                }
-            }
-        }
-    }
-
-    let mut queue: Vec<(u32, u32)> = in_degree
-        .iter()
-        .filter(|(_, deg)| **deg == 0)
-        .map(|(&node, _)| node)
-        .collect();
-    queue.sort(); // deterministic order
-
-    let mut order = Vec::new();
-    while let Some(node) = queue.pop() {
-        order.push(node);
-        if let Some(deps_of) = dependents.get(&node) {
-            for dep in deps_of {
-                if let Some(deg) = in_degree.get_mut(dep) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        queue.push(*dep);
-                    }
-                }
-            }
-        }
-    }
-
-    order
-}
-
-/// Adjust cell references in a formula string by the given row/col deltas.
-/// This is used for auto-fill and copy operations.  Absolute references
-/// (`$A$1`) are left unchanged.
-fn adjust_formula_refs(formula: &str, row_delta: i64, col_delta: i64) -> String {
-    let body = formula.strip_prefix('=').unwrap_or(formula);
-    let had_eq = formula.starts_with('=');
-
-    let chars: Vec<char> = body.chars().collect();
-    let len = chars.len();
-    let mut result = String::new();
-    let mut i = 0;
-
-    while i < len {
-        // Check for string literal – skip it.
-        if chars[i] == '"' {
-            result.push('"');
-            i += 1;
-            while i < len && chars[i] != '"' {
-                result.push(chars[i]);
-                i += 1;
-            }
-            if i < len {
-                result.push('"');
-                i += 1;
-            }
-            continue;
-        }
-
-        // Look for a cell reference pattern: optional $ + letters + optional $ + digits
-        if chars[i] == '$' || chars[i].is_ascii_alphabetic() {
-            let start = i;
-            let mut col_absolute = false;
-            let mut row_absolute = false;
-
-            if i < len && chars[i] == '$' {
-                col_absolute = true;
-                i += 1;
-            }
-            let col_start = i;
-            while i < len && chars[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-            let col_end = i;
-            if col_end == col_start {
-                // No letters found – not a cell ref.
-                result.push_str(&chars[start..i].iter().collect::<String>());
-                continue;
-            }
-
-            if i < len && chars[i] == '$' {
-                row_absolute = true;
-                i += 1;
-            }
-            let row_start = i;
-            while i < len && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            let row_end = i;
-            if row_end == row_start {
-                // No digits – not a cell ref. Could be a function name.
-                // Check if next char is a letter/digit/underscore which would
-                // mean this is part of a longer identifier.
-                while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                    i += 1;
-                }
-                result.push_str(&chars[start..i].iter().collect::<String>());
-                continue;
-            }
-
-            // We have a cell ref.
-            let col_str: String = chars[col_start..col_end].iter().collect();
-            let row_str: String = chars[row_start..row_end].iter().collect();
-
-            let col_num: u32 = col_str
-                .chars()
-                .fold(0u32, |acc, c| {
-                    acc * 26 + (c.to_ascii_uppercase() as u32 - b'A' as u32 + 1)
-                })
-                .saturating_sub(1);
-            let row_num: u32 = row_str.parse::<u32>().unwrap_or(1).saturating_sub(1);
-
-            let new_col = if col_absolute {
-                col_num
-            } else {
-                (col_num as i64 + col_delta).max(0) as u32
-            };
-            let new_row = if row_absolute {
-                row_num
-            } else {
-                (row_num as i64 + row_delta).max(0) as u32
-            };
-
-            let new_ref = CellRef::new(new_row, new_col);
-            if col_absolute {
-                result.push('$');
-            }
-            // Build column letters from new_col.
-            let a1 = new_ref.to_a1();
-            let a1_col_end = a1.find(|c: char| c.is_ascii_digit()).unwrap_or(a1.len());
-            result.push_str(&a1[..a1_col_end]);
-            if row_absolute {
-                result.push('$');
-            }
-            result.push_str(&a1[a1_col_end..]);
-        } else {
-            result.push(chars[i]);
-            i += 1;
-        }
-    }
-
-    if had_eq { format!("={result}") } else { result }
 }
 
 // ===========================================================================

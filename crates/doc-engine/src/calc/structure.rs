@@ -1,6 +1,8 @@
 //! Coordinate rules for inserting and deleting worksheet rows and columns.
 use super::{CellRef, MergedRange, Sheet};
 mod formula;
+pub(super) use formula::adjust_formula_refs;
+pub use formula::rename_sheet_references;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SheetAxis {

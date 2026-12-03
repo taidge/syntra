@@ -177,7 +177,8 @@ impl<'a> Address<'a> {
 
 fn same_sheet(name: &str, target: &str) -> bool {
     name.eq_ignore_ascii_case(target)
-        || (!name.is_ascii() && name.to_lowercase() == target.to_lowercase())
+        || ((!name.is_ascii() || !target.is_ascii())
+            && name.to_lowercase() == target.to_lowercase())
 }
 
 fn on_edited_sheet(qualifier: Option<&str>, local: &str, edited: &str) -> bool {
@@ -197,6 +198,121 @@ fn on_edited_sheet(qualifier: Option<&str>, local: &str, edited: &str) -> bool {
     }
 }
 
+fn rewrite_operands(
+    formula: &str,
+    mut write: impl FnMut(&Term<'_>, Option<&Term<'_>>, &mut String) -> bool,
+) -> String {
+    let mut output = String::with_capacity(formula.len());
+    let mut i = 0;
+    while i < formula.len() {
+        if formula.as_bytes()[i] == b'"' {
+            let end = quoted_end(formula, i, b'"');
+            output.push_str(&formula[i..end]);
+            i = end;
+            continue;
+        }
+        let Some(first) = Term::read(formula, i) else {
+            let ch = formula[i..].chars().next().unwrap();
+            output.push(ch);
+            i += ch.len_utf8();
+            continue;
+        };
+        let mut end = first.end;
+        let mut second = None;
+        let mut chained = false;
+        while let Some(after_colon) = formula[end..].trim_start().strip_prefix(':') {
+            let next_at = formula.len() - after_colon.trim_start().len();
+            let Some(next) = Term::read(formula, next_at) else {
+                break;
+            };
+            chained |= second.is_some();
+            end = next.end;
+            second = Some(next);
+        }
+        let is_function = formula[end..].trim_start().starts_with('(');
+        if chained || is_function || !write(&first, second.as_ref(), &mut output) {
+            output.push_str(&formula[i..end]);
+        }
+        i = end;
+    }
+    output
+}
+
+/// Translate the relative components of an A1 reference during native copy and
+/// fill, preserving the sheet qualifier and the existing lower-edge clamp.
+pub(in crate::calc) fn adjust_formula_refs(formula: &str, rows: i64, cols: i64) -> String {
+    let shifted = |text: &str| {
+        let address = Address::parse(text)?;
+        if address.row.is_empty() || address.column.is_empty() {
+            return None;
+        }
+        let shift = |value: u32, part: &str, delta: i64| {
+            if part.starts_with('$') {
+                value
+            } else {
+                i64::from(value)
+                    .saturating_add(delta)
+                    .clamp(0, i64::from(u32::MAX)) as u32
+            }
+        };
+        Some(
+            CellRef::new(
+                shift(address.point.row, address.row, rows),
+                shift(address.point.col, address.column, cols),
+            )
+            .to_a1_with_anchors(
+                address.column.starts_with('$'),
+                address.row.starts_with('$'),
+            ),
+        )
+    };
+    rewrite_operands(formula, |first, second, output| {
+        let Some(left) = shifted(first.address) else {
+            return false;
+        };
+        if let Some(right) = second {
+            let Some(address) = shifted(right.address) else {
+                return false;
+            };
+            output.push_str(first.prefix);
+            output.push_str(&left);
+            output.push_str(&formula[first.end..right.address_start]);
+            output.push_str(&address);
+        } else {
+            output.push_str(first.prefix);
+            output.push_str(&left);
+        }
+        true
+    })
+}
+
+/// Update explicit references to a renamed worksheet in this workbook.
+pub fn rename_sheet_references(formula: &str, old: &str, new: &str) -> String {
+    let replacement = format!("'{}'!", new.replace('\'', "''"));
+    rewrite_operands(formula, |first, second, output| {
+        // An unqualified first term followed by a qualified second term can
+        // be the sheet span in a 3-D reference (e.g. Jan:Mar!A1).
+        if first.sheet.is_none()
+            || !on_edited_sheet(first.sheet, "", old)
+            || second
+                .is_some_and(|term| term.sheet.is_some() && !on_edited_sheet(term.sheet, "", old))
+        {
+            return false;
+        }
+        output.push_str(&replacement);
+        output.push_str(first.address);
+        if let Some(second) = second {
+            let second_start = second.address_start - second.prefix.len();
+            output.push_str(&formula[first.end..second_start]);
+            if second.sheet.is_some() {
+                output.push_str(&replacement);
+            }
+            output.push_str(second.address);
+        }
+        true
+    })
+}
+
 impl AxisEdit {
     /// Rewrite A1 references on the edited sheet. Absolute markers affect
     /// copying, but follow the addressed cells during structural edits.
@@ -206,50 +322,9 @@ impl AxisEdit {
         formula_sheet: &str,
         edited_sheet: &str,
     ) -> String {
-        let mut output = String::with_capacity(formula.len());
-        let mut i = 0;
-        while i < formula.len() {
-            if formula.as_bytes()[i] == b'"' {
-                let end = quoted_end(formula, i, b'"');
-                output.push_str(&formula[i..end]);
-                i = end;
-                continue;
-            }
-            let Some(first) = Term::read(formula, i) else {
-                let ch = formula[i..].chars().next().unwrap();
-                output.push(ch);
-                i += ch.len_utf8();
-                continue;
-            };
-            let mut end = first.end;
-            let mut second = None;
-            let mut chained = false;
-            while let Some(after_colon) = formula[end..].trim_start().strip_prefix(':') {
-                let next_at = formula.len() - after_colon.trim_start().len();
-                let Some(next) = Term::read(formula, next_at) else {
-                    break;
-                };
-                chained |= second.is_some();
-                end = next.end;
-                second = Some(next);
-            }
-            let is_function = formula[end..].trim_start().starts_with('(');
-            if chained
-                || is_function
-                || !self.write_operand(
-                    formula,
-                    &first,
-                    second.as_ref(),
-                    formula_sheet,
-                    edited_sheet,
-                    &mut output,
-                )
-            {
-                output.push_str(&formula[i..end]);
-            }
-            i = end;
-        }
-        output
+        rewrite_operands(formula, |first, second, output| {
+            self.write_operand(formula, first, second, formula_sheet, edited_sheet, output)
+        })
     }
 
     fn write_operand(
@@ -312,6 +387,40 @@ impl AxisEdit {
 mod tests {
     use super::*;
     use crate::{CellValue, Sheet};
+
+    #[test]
+    fn copied_formula_keeps_cell_like_sheet_names_bound_to_the_original_sheet() {
+        let mut book = crate::Workbook::new("Copy".into());
+        book.sheets[0].set_formula(0, 0, "=Q1!A1+'Q1'!$A$1".into());
+        book.sheets[0].copy_cells(
+            &CellRef::new(0, 0),
+            &CellRef::new(0, 0),
+            &CellRef::new(1, 0),
+        );
+        let data = book.add_sheet("Q1".into());
+        data.set_cell(0, 0, CellValue::Number(7.0));
+        data.set_cell(1, 0, CellValue::Number(9.0));
+        book.recalculate();
+        let copied = book.sheets[0].get_cell(1, 0).unwrap();
+        assert_eq!(copied.formula.as_deref(), Some("=Q1!A2+'Q1'!$A$1"));
+        assert!(matches!(copied.value, CellValue::Number(16.0)));
+    }
+
+    #[test]
+    fn rename_preserves_literals_and_only_changes_local_sheet_qualifiers() {
+        assert_eq!(
+            rename_sheet_references(
+                r#"=SUM(Data!$A1 : DATA!B$2)+'Data'!B4+A1+"Data!A1"+[other.xlsx]Data!A1+Jan:Data!A1"#,
+                "Data",
+                "Q1's plan",
+            ),
+            r#"=SUM('Q1''s plan'!$A1 : 'Q1''s plan'!B$2)+'Q1''s plan'!B4+A1+"Data!A1"+[other.xlsx]Data!A1+Jan:Data!A1"#
+        );
+        assert_eq!(
+            rename_sheet_references("='Q1''s plan'!A1:B2", "Q1's plan", "New"),
+            "='New'!A1:B2"
+        );
+    }
 
     #[test]
     fn external_ranges_3d_references_and_lookalikes_stay_opaque() {
