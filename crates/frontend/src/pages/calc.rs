@@ -14,6 +14,7 @@ use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use syntra_doc_engine::calc::{AxisEdit, MergedRange as ModelMergedRange, SheetAxis};
 
 #[derive(Deserialize)]
 struct WorkbookLite {
@@ -28,25 +29,31 @@ struct SheetLite {
     #[serde(default)]
     cells: serde_json::Value,
     #[serde(default)]
-    merged_cells: Vec<MergedRangeLite>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct CellRefLite {
-    row: u32,
-    col: u32,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-struct MergedRangeLite {
-    start: CellRefLite,
-    end: CellRefLite,
+    merged_cells: Vec<ModelMergedRange>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MergedRange {
     start: (u32, u32),
     end: (u32, u32),
+}
+
+impl From<&ModelMergedRange> for MergedRange {
+    fn from(range: &ModelMergedRange) -> Self {
+        Self {
+            start: (range.start.row, range.start.col),
+            end: (range.end.row, range.end.col),
+        }
+    }
+}
+
+impl From<MergedRange> for ModelMergedRange {
+    fn from(range: MergedRange) -> Self {
+        Self {
+            start: syntra_doc_engine::CellRef::new(range.start.0, range.start.1),
+            end: syntra_doc_engine::CellRef::new(range.end.0, range.end.1),
+        }
+    }
 }
 
 impl MergedRange {
@@ -502,88 +509,6 @@ fn validation_error_for(
     None
 }
 
-fn insert_row_in_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: usize, at: u32) {
-    if let Some(ranges) = merged.get_mut(&sheet) {
-        *ranges = ranges
-            .iter()
-            .copied()
-            .filter_map(|range| {
-                let mut range = range.normalized();
-                if at <= range.start.0 {
-                    range.start.0 += 1;
-                    range.end.0 += 1;
-                } else if at <= range.end.0 {
-                    range.end.0 += 1;
-                }
-                (range.end.0 < syntra_doc_engine::CellRef::WORKSHEET_ROWS).then_some(range)
-            })
-            .collect();
-    }
-}
-
-fn delete_row_from_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: usize, at: u32) {
-    if let Some(ranges) = merged.get_mut(&sheet) {
-        *ranges = ranges
-            .iter()
-            .copied()
-            .filter_map(|range| {
-                let mut range = range.normalized();
-                if at < range.start.0 {
-                    range.start.0 -= 1;
-                    range.end.0 -= 1;
-                } else if at <= range.end.0 {
-                    if range.start.0 == range.end.0 {
-                        return None;
-                    }
-                    range.end.0 -= 1;
-                }
-                (range.start != range.end).then_some(range)
-            })
-            .collect();
-    }
-}
-
-fn insert_col_in_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: usize, at: u32) {
-    if let Some(ranges) = merged.get_mut(&sheet) {
-        *ranges = ranges
-            .iter()
-            .copied()
-            .filter_map(|range| {
-                let mut range = range.normalized();
-                if at <= range.start.1 {
-                    range.start.1 += 1;
-                    range.end.1 += 1;
-                } else if at <= range.end.1 {
-                    range.end.1 += 1;
-                }
-                (range.end.1 < syntra_doc_engine::CellRef::WORKSHEET_COLUMNS).then_some(range)
-            })
-            .collect();
-    }
-}
-
-fn delete_col_from_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: usize, at: u32) {
-    if let Some(ranges) = merged.get_mut(&sheet) {
-        *ranges = ranges
-            .iter()
-            .copied()
-            .filter_map(|range| {
-                let mut range = range.normalized();
-                if at < range.start.1 {
-                    range.start.1 -= 1;
-                    range.end.1 -= 1;
-                } else if at <= range.end.1 {
-                    if range.start.1 == range.end.1 {
-                        return None;
-                    }
-                    range.end.1 -= 1;
-                }
-                (range.start != range.end).then_some(range)
-            })
-            .collect();
-    }
-}
-
 fn delete_sheet_from_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: usize) {
     let old = std::mem::take(merged);
     for (index, ranges) in old {
@@ -915,10 +840,7 @@ fn hydrate_workbook(content: &serde_json::Value) -> HydratedWorkbook {
     let mut merged_cells = HashMap::new();
     for (sheet_idx, sheet) in wb.sheets.iter().enumerate() {
         names.push(sheet.name.clone());
-        let ranges = sanitize_merged_ranges(sheet.merged_cells.iter().map(|range| MergedRange {
-            start: (range.start.row, range.start.col),
-            end: (range.end.row, range.end.col),
-        }));
+        let ranges = sanitize_merged_ranges(sheet.merged_cells.iter().map(MergedRange::from));
         if !ranges.is_empty() {
             merged_cells.insert(sheet_idx, ranges);
         }
@@ -1088,9 +1010,8 @@ pub use glory_calc::Calc;
 mod eval_tests {
     use super::eval::{EvalError, evaluate};
     use super::{
-        MergedRange, apply_cell_patch, delete_col_from_merged, delete_row_from_merged,
-        hydrate_workbook, insert_col_in_merged, insert_row_in_merged, merged_column_overlaps,
-        pivot_sum_rows, sanitize_merged_ranges, single_cell_patch, workbook_replace_from_operation,
+        MergedRange, apply_cell_patch, hydrate_workbook, merged_column_overlaps, pivot_sum_rows,
+        sanitize_merged_ranges, single_cell_patch, workbook_replace_from_operation,
     };
     use std::collections::HashMap;
 
@@ -1193,37 +1114,6 @@ mod eval_tests {
                 start: (1, 2),
                 end: (3, 4),
             }])
-        );
-    }
-
-    #[test]
-    fn merged_ranges_follow_row_and_column_edits() {
-        let mut merged = HashMap::from([(
-            0,
-            vec![MergedRange {
-                start: (1, 1),
-                end: (2, 2),
-            }],
-        )]);
-
-        insert_row_in_merged(&mut merged, 0, 2);
-        insert_col_in_merged(&mut merged, 0, 2);
-        assert_eq!(
-            merged[&0][0],
-            MergedRange {
-                start: (1, 1),
-                end: (3, 3),
-            }
-        );
-
-        delete_row_from_merged(&mut merged, 0, 1);
-        delete_col_from_merged(&mut merged, 0, 1);
-        assert_eq!(
-            merged[&0][0],
-            MergedRange {
-                start: (1, 1),
-                end: (2, 2),
-            }
         );
     }
 

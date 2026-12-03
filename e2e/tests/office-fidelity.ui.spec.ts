@@ -36,10 +36,19 @@ test.describe('Independent Office fidelity fixtures @ui', () => {
         expect(response.ok()).toBeTruthy();
         return (await response.json()).data;
       };
+      const source = document.content.sheets[0];
+      source.row_heights = { 59: 64 };
+      source.column_widths = { 26: 180 };
+      source.merged_cells = [{ start: { row: 59, col: 26 }, end: { row: 60, col: 27 } }];
+      const sized = await request.put(url, {
+        headers, data: { content: document.content, expected_version: document.version },
+      });
+      expect(sized.ok()).toBeTruthy();
+      const startingVersion = (await sized.json()).data.version;
       await page.goto(`/calc/${file.document_id}`);
       await expect(page.getByRole('button', { name: 'A1', exact: true })).toHaveText('Origin');
       await page.getByRole('button', { name: action, exact: true }).first().click();
-      await expect.poll(async () => (await current()).version).toBeGreaterThan(document.version);
+      await expect.poll(async () => (await current()).version).toBeGreaterThan(startingVersion);
       await expect(page.locator('.save-status')).toHaveText('Saved');
       await page.reload();
       const delta = action.startsWith('Insert') ? 1 : -1;
@@ -54,6 +63,11 @@ test.describe('Independent Office fidelity fixtures @ui', () => {
       expect(cells).toHaveLength(delta === 1 ? 3 : 2);
       expect(shiftedCell(49, 25)?.value).toEqual({ type: 'Text', value: 'Viewport edge' });
       expect(shiftedCell(59, 26)).toMatchObject({ value: { type: 'Text', value: '0007' }, format: { bold: true } });
+      const row = 59 + (byRow ? delta : 0);
+      const col = 26 + (byRow ? 0 : delta);
+      expect(sheets[0].row_heights).toEqual({ [row]: 64 });
+      expect(sheets[0].column_widths).toEqual({ [col]: 180 });
+      expect(sheets[0].merged_cells).toEqual([{ start: { row, col }, end: { row: row + 1, col: col + 1 } }]);
       expect(sheets[1].cells).toEqual(document.content.sheets[1].cells);
       const output = await request.post(`${url}/export/xlsx`, { headers });
       expect(output.ok()).toBeTruthy();

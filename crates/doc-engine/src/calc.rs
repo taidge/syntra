@@ -7,6 +7,8 @@ use uuid::Uuid;
 mod display_format;
 mod lookup;
 pub use display_format::{FormattedCell, format_cell_value, format_display_value};
+mod structure;
+pub use structure::{AxisEdit, SheetAxis};
 
 // ---------------------------------------------------------------------------
 // Workbook
@@ -396,28 +398,6 @@ impl CellRef {
 
     pub const WORKSHEET_ROWS: u32 = 1_048_576;
     pub const WORKSHEET_COLUMNS: u32 = 16_384;
-
-    /// Coordinates after inserting or deleting one row/column. A deleted
-    /// position or a position moved past the worksheet edge has no successor.
-    pub fn after_axis_edit(&self, at: u32, column: bool, delete: bool) -> Option<Self> {
-        let mut result = self.clone();
-        let (index, limit) = if column {
-            (&mut result.col, Self::WORKSHEET_COLUMNS)
-        } else {
-            (&mut result.row, Self::WORKSHEET_ROWS)
-        };
-        if *index >= at {
-            if delete && *index == at {
-                return None;
-            }
-            *index = if delete {
-                *index - 1
-            } else {
-                index.checked_add(1)?
-            };
-        }
-        (*index < limit).then_some(result)
-    }
 
     pub fn new(row: u32, col: u32) -> Self {
         Self { row, col }
@@ -2146,94 +2126,6 @@ impl Sheet {
         }
         for (cr, cell) in copies {
             self.cells.insert(cr, cell);
-        }
-    }
-
-    /// Insert `count` rows at `at_row`, shifting existing rows down.
-    pub fn insert_rows(&mut self, at_row: u32, count: u32) {
-        // Collect affected cells, sorted by row descending to avoid conflicts.
-        let mut to_move: Vec<(CellRef, Cell)> = self
-            .cells
-            .iter()
-            .filter(|(cr, _)| cr.row >= at_row)
-            .map(|(cr, cell)| (cr.clone(), cell.clone()))
-            .collect();
-        to_move.sort_by_key(|item| std::cmp::Reverse(item.0.row));
-
-        for (cr, _) in &to_move {
-            self.cells.remove(cr);
-        }
-        for (cr, cell) in to_move {
-            self.cells
-                .insert(CellRef::new(cr.row + count, cr.col), cell);
-        }
-    }
-
-    /// Insert `count` columns at `at_col`, shifting existing columns right.
-    pub fn insert_cols(&mut self, at_col: u32, count: u32) {
-        let mut to_move: Vec<(CellRef, Cell)> = self
-            .cells
-            .iter()
-            .filter(|(cr, _)| cr.col >= at_col)
-            .map(|(cr, cell)| (cr.clone(), cell.clone()))
-            .collect();
-        to_move.sort_by_key(|item| std::cmp::Reverse(item.0.col));
-
-        for (cr, _) in &to_move {
-            self.cells.remove(cr);
-        }
-        for (cr, cell) in to_move {
-            self.cells
-                .insert(CellRef::new(cr.row, cr.col + count), cell);
-        }
-    }
-
-    /// Delete `count` rows starting at `at_row`, shifting remaining rows up.
-    pub fn delete_rows(&mut self, at_row: u32, count: u32) {
-        // Remove cells in the deleted rows.
-        let delete_end = at_row + count;
-        self.cells
-            .retain(|cr, _| cr.row < at_row || cr.row >= delete_end);
-
-        // Shift rows above down.
-        let mut to_move: Vec<(CellRef, Cell)> = self
-            .cells
-            .iter()
-            .filter(|(cr, _)| cr.row >= delete_end)
-            .map(|(cr, cell)| (cr.clone(), cell.clone()))
-            .collect();
-        to_move.sort_by_key(|item| item.0.row);
-
-        for (cr, _) in &to_move {
-            self.cells.remove(cr);
-        }
-        for (cr, cell) in to_move {
-            self.cells
-                .insert(CellRef::new(cr.row - count, cr.col), cell);
-        }
-    }
-
-    /// Delete `count` columns starting at `at_col`, shifting remaining
-    /// columns left.
-    pub fn delete_cols(&mut self, at_col: u32, count: u32) {
-        let delete_end = at_col + count;
-        self.cells
-            .retain(|cr, _| cr.col < at_col || cr.col >= delete_end);
-
-        let mut to_move: Vec<(CellRef, Cell)> = self
-            .cells
-            .iter()
-            .filter(|(cr, _)| cr.col >= delete_end)
-            .map(|(cr, cell)| (cr.clone(), cell.clone()))
-            .collect();
-        to_move.sort_by_key(|item| item.0.col);
-
-        for (cr, _) in &to_move {
-            self.cells.remove(cr);
-        }
-        for (cr, cell) in to_move {
-            self.cells
-                .insert(CellRef::new(cr.row, cr.col - count), cell);
         }
     }
 

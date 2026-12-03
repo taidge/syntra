@@ -1,0 +1,164 @@
+use super::*;
+
+fn visit_drawing_references(
+    sheet: &mut serde_json::Value,
+    mut visit: impl FnMut(&mut serde_json::Value),
+) {
+    for (kind, endpoints) in [
+        ("images", &["anchor_start"][..]),
+        (
+            "charts",
+            &["anchor_start", "anchor_end", "data_start", "data_end"][..],
+        ),
+    ] {
+        for drawing in sheet
+            .get_mut(kind)
+            .and_then(|list| list.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            for &key in endpoints {
+                if let Some(point) = drawing.get_mut(key) {
+                    visit(point);
+                }
+            }
+            if kind == "charts" {
+                for source in drawing
+                    .get_mut("series_sources")
+                    .and_then(|list| list.as_array_mut())
+                    .into_iter()
+                    .flatten()
+                {
+                    for key in ["value_start", "value_end", "label_start", "label_end"] {
+                        if let Some(point) = source.get_mut(key) {
+                            visit(point);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn row_column(self, column: bool, delete: bool) {
+        let si = self.sheet.get();
+        let axis = if column {
+            SheetAxis::Column
+        } else {
+            SheetAxis::Row
+        };
+        let (row, col) = self.active.get();
+        let at = axis.index(row, col);
+        let edit = if delete {
+            AxisEdit::delete(axis, at, 1)
+        } else {
+            AxisEdit::insert(axis, at, 1)
+        };
+        let size_key = if column {
+            "column_widths"
+        } else {
+            "row_heights"
+        };
+        self.book.revise(|b| {
+            let coordinate = if column { "col" } else { "row" };
+            let mut furthest_drawing = None;
+            if !delete && let Some(sheet) = b.content.get_mut("sheets").and_then(|s| s.get_mut(si))
+            {
+                visit_drawing_references(sheet, |point| {
+                    if let Some(index) = point[coordinate].as_u64() {
+                        furthest_drawing =
+                            furthest_drawing.max(Some(u32::try_from(index).unwrap_or(u32::MAX)));
+                    }
+                });
+            }
+            let after_edit = |r, c| edit.cell(syntra_doc_engine::CellRef::new(r, c));
+            let cells = b
+                .snapshot
+                .cells
+                .keys()
+                .chain(b.snapshot.styles.keys())
+                .filter(|(sheet, _, _)| *sheet == si)
+                .map(|&(_, r, c)| axis.index(r, c));
+            let merges = b
+                .snapshot
+                .merged_cells
+                .get(&si)
+                .into_iter()
+                .flatten()
+                .map(|range| axis.index(range.end.0, range.end.1));
+            let sizes = b.content["sheets"][si][size_key]
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.keys())
+                .filter_map(|key| key.parse::<u32>().ok());
+            if !edit.fits(cells.chain(merges).chain(sizes).chain(furthest_drawing)) {
+                self.status
+                    .revise(|v| *v = crate::i18n::t("editor.calc.insert_exceeds_bounds"));
+                return;
+            }
+            b.checkpoint();
+            b.structure_changed();
+            fn shift<T>(
+                map: &mut HashMap<CellKey, T>,
+                si: usize,
+                after_edit: impl Fn(u32, u32) -> Option<syntra_doc_engine::CellRef>,
+            ) {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .filter_map(|((s, r, c), value)| {
+                        if s != si {
+                            return Some(((s, r, c), value));
+                        }
+                        let point = after_edit(r, c)?;
+                        Some(((s, point.row, point.col), value))
+                    })
+                    .collect();
+            }
+            shift(&mut b.snapshot.cells, si, after_edit);
+            shift(&mut b.snapshot.styles, si, after_edit);
+            // The serializer overlays text/style edits on these original typed
+            // records. Move them too, or "001" and dates change type on save.
+            if let Some(cells) = b.content["sheets"][si]["cells"].as_array_mut() {
+                cells.retain_mut(|pair| {
+                    let (Some(row), Some(col)) = (pair[0]["row"].as_u64(), pair[0]["col"].as_u64())
+                    else {
+                        return true;
+                    };
+                    let Some(point) = after_edit(row as u32, col as u32) else {
+                        return false;
+                    };
+                    pair[0] = serde_json::json!(point);
+                    true
+                });
+            }
+            if let Some(ranges) = b.snapshot.merged_cells.get_mut(&si) {
+                *ranges = ranges
+                    .iter()
+                    .filter_map(|range| edit.merged(&ModelMergedRange::from(*range)))
+                    .map(|range| MergedRange::from(&range))
+                    .collect();
+            }
+            if let Some(sizes) = b.content["sheets"][si]
+                .get_mut(size_key)
+                .and_then(|value| value.as_object_mut())
+            {
+                for (key, size) in std::mem::take(sizes) {
+                    if let Ok(index) = key.parse::<u32>() {
+                        if let Some(moved) = edit.index(index) {
+                            sizes.insert(moved.to_string(), size);
+                        }
+                    } else {
+                        sizes.insert(key, size);
+                    }
+                }
+            }
+            visit_drawing_references(&mut b.content["sheets"][si], |point| {
+                if let Some(index) = point[coordinate].as_u64() {
+                    point[coordinate] = serde_json::json!(edit.anchor_index(index));
+                }
+            });
+        });
+        self.layout.revise(|v| *v += 1);
+    }
+}

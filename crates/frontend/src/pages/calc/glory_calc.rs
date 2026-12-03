@@ -5,6 +5,8 @@ mod calculation;
 use calculation::{CalculationCell, CalculationInput};
 #[path = "snapshot_merge.rs"]
 mod snapshot_merge;
+#[path = "structure.rs"]
+mod structure;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "calculation_worker.rs"]
@@ -295,15 +297,11 @@ impl Book {
                     .get(&si)
                     .into_iter()
                     .flatten()
-                    .map(|range| {
-                        let range = range.normalized();
-                        serde_json::json!({"start":{"row":range.start.0,"col":range.start.1},
-                    "end":{"row":range.end.0,"col":range.end.1}})
-                    })
+                    .map(|range| ModelMergedRange::from(range.normalized()))
                     .collect();
                 sheet.insert("name".into(), name.clone().into());
                 sheet.insert("cells".into(), serde_json::Value::Array(cells));
-                sheet.insert("merged_cells".into(), ranges.into());
+                sheet.insert("merged_cells".into(), serde_json::json!(ranges));
                 serde_json::Value::Object(sheet)
             })
             .collect();
@@ -836,123 +834,6 @@ impl Editor {
             ranges.retain(|r| !r.overlaps(range));
             if !unmerge && range.start != range.end {
                 ranges.push(range);
-            }
-        });
-        self.layout.revise(|v| *v += 1);
-    }
-    fn row_column(self, column: bool, delete: bool) {
-        let si = self.sheet.get();
-        let at = if column {
-            self.active.get().1
-        } else {
-            self.active.get().0
-        };
-        self.book.revise(|b| {
-            let after_edit = |r: u32, c: u32| {
-                syntra_doc_engine::CellRef::new(r, c).after_axis_edit(at, column, delete)
-            };
-            if !delete
-                && (b
-                    .snapshot
-                    .cells
-                    .keys()
-                    .chain(b.snapshot.styles.keys())
-                    .any(|&(s, r, c)| s == si && after_edit(r, c).is_none())
-                    || b.snapshot
-                        .merged_cells
-                        .get(&si)
-                        .into_iter()
-                        .flatten()
-                        .any(|range| after_edit(range.end.0, range.end.1).is_none()))
-            {
-                self.status
-                    .revise(|v| *v = crate::i18n::t("editor.calc.insert_exceeds_bounds"));
-                return;
-            }
-            b.checkpoint();
-            b.structure_changed();
-            fn shift<T>(
-                map: &mut HashMap<CellKey, T>,
-                si: usize,
-                after_edit: impl Fn(u32, u32) -> Option<syntra_doc_engine::CellRef>,
-            ) {
-                *map = std::mem::take(map)
-                    .into_iter()
-                    .filter_map(|((s, r, c), value)| {
-                        if s != si {
-                            return Some(((s, r, c), value));
-                        }
-                        let point = after_edit(r, c)?;
-                        Some(((s, point.row, point.col), value))
-                    })
-                    .collect();
-            }
-            shift(&mut b.snapshot.cells, si, after_edit);
-            shift(&mut b.snapshot.styles, si, after_edit);
-            // The serializer overlays text/style edits on these original typed
-            // records. Move them too, or "001" and dates change type on save.
-            if let Some(cells) = b.content["sheets"][si]["cells"].as_array_mut() {
-                cells.retain_mut(|pair| {
-                    let (Some(row), Some(col)) = (pair[0]["row"].as_u64(), pair[0]["col"].as_u64())
-                    else {
-                        return true;
-                    };
-                    let Some(point) = after_edit(row as u32, col as u32) else {
-                        return false;
-                    };
-                    pair[0] = serde_json::json!(point);
-                    true
-                });
-            }
-            match (column, delete) {
-                (false, false) => insert_row_in_merged(&mut b.snapshot.merged_cells, si, at),
-                (false, true) => delete_row_from_merged(&mut b.snapshot.merged_cells, si, at),
-                (true, false) => insert_col_in_merged(&mut b.snapshot.merged_cells, si, at),
-                (true, true) => delete_col_from_merged(&mut b.snapshot.merged_cells, si, at),
-            }
-            let coordinate = if column { "col" } else { "row" };
-            let shift_reference = |reference: &mut serde_json::Value| {
-                if let Some(n) = reference[coordinate].as_u64() {
-                    let next = if n >= u64::from(at) {
-                        if delete {
-                            n.saturating_sub(u64::from(n > u64::from(at)))
-                        } else {
-                            n.saturating_add(1)
-                        }
-                    } else {
-                        n
-                    };
-                    reference[coordinate] = serde_json::json!(next);
-                }
-            };
-            for key in ["images", "charts"] {
-                if let Some(drawings) = b.content["sheets"][si]
-                    .get_mut(key)
-                    .and_then(|value| value.as_array_mut())
-                {
-                    for drawing in drawings {
-                        shift_reference(&mut drawing["anchor_start"]);
-                        if key == "charts" {
-                            shift_reference(&mut drawing["anchor_end"]);
-                            shift_reference(&mut drawing["data_start"]);
-                            shift_reference(&mut drawing["data_end"]);
-                            if let Some(sources) = drawing
-                                .get_mut("series_sources")
-                                .and_then(|value| value.as_array_mut())
-                            {
-                                for source in sources {
-                                    for key in
-                                        ["value_start", "value_end", "label_start", "label_end"]
-                                    {
-                                        if source[key].is_object() {
-                                            shift_reference(&mut source[key]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         });
         self.layout.revise(|v| *v += 1);
@@ -3709,6 +3590,83 @@ mod tests {
             view().build(scope)
         }))
         .expect("structure edit in a mounted Calc editor");
+        app.clear().unwrap();
+    }
+
+    #[test]
+    fn toolbar_row_and_column_edits_round_trip_the_same_geometry_as_the_sheet() {
+        use syntra_doc_engine::{CellRef, Workbook};
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            for column in [false, true] {
+                for delete in [false, true] {
+                    let mut workbook = Workbook::new("Geometry".into());
+                    let sheet = &mut workbook.sheets[0];
+                    sheet.merged_cells.push(ModelMergedRange {
+                        start: CellRef::new(2, 1),
+                        end: CellRef::new(5, 4),
+                    });
+                    sheet.column_widths.extend([(3, 200.), (6, 150.)]);
+                    sheet.row_heights.extend([(3, 70.), (6, 45.)]);
+                    let shape = serde_json::json!({"offset_x":2., "offset_y":3., "width":90., "height":80.});
+                    let start = CellRef::new(3, 3);
+                    let end = CellRef::new(6, 6);
+                    sheet.images = serde_json::from_value(serde_json::json!([{
+                        "id": sheet.id, "name":"Picture", "data_url":"data:image/png;base64,",
+                        "anchor_start":start, "drawing":shape
+                    }])).unwrap();
+                    sheet.charts = serde_json::from_value(serde_json::json!([{
+                        "id": sheet.id, "title":"Sales", "chart_type":"Bar", "drawing":shape,
+                        "anchor_start":start, "anchor_end":end, "data_start":start, "data_end":end,
+                        "series_sources":[{"value_start":start,"value_end":end,"label_start":null,"label_end":end}]
+                    }])).unwrap();
+                    let mut book = Book::default();
+                    book.hydrate(serde_json::to_value(&workbook).unwrap());
+                    let before = book.serialize_raw();
+                    let ed = fill_test_editor(scope, book);
+                    ed.activate(if column { (0, 3) } else { (3, 0) });
+                    ed.row_column(column, delete);
+
+                    let sheet = &mut workbook.sheets[0];
+                    match (column, delete) {
+                        (false, false) => sheet.insert_rows(3, 1),
+                        (false, true) => sheet.delete_rows(3, 1),
+                        (true, false) => sheet.insert_cols(3, 1),
+                        (true, true) => sheet.delete_cols(3, 1),
+                    }
+                    let native = serde_json::to_value(sheet).unwrap();
+                    let saved = ed.book.with(Book::serialize_raw);
+                    for field in ["merged_cells", "row_heights", "column_widths", "images", "charts"] {
+                        assert_eq!(saved["sheets"][0][field], native[field], "{field}");
+                    }
+                    let sizes = if column {
+                        "column_widths"
+                    } else {
+                        "row_heights"
+                    };
+                    assert_eq!(
+                        native[sizes][if delete { "5" } else { "7" }],
+                        if column { 150. } else { 45. }
+                    );
+                    let coord = if column { "col" } else { "row" };
+                    let drawing = &native["charts"][0];
+                    for point in [&native["images"][0]["anchor_start"], &drawing["data_start"],
+                        &drawing["anchor_start"], &drawing["series_sources"][0]["value_start"]] {
+                        assert_eq!(point[coord], if delete { 3 } else { 4 });
+                    }
+                    for point in [&drawing["data_end"], &drawing["anchor_end"],
+                        &drawing["series_sources"][0]["value_end"], &drawing["series_sources"][0]["label_end"]] {
+                        assert_eq!(point[coord], if delete { 5 } else { 7 });
+                    }
+                    ed.history(false);
+                    assert_eq!(ed.book.with(Book::serialize_raw), before);
+                    ed.history(true);
+                    assert_eq!(ed.book.with(Book::serialize_raw), saved);
+                }
+            }
+            view().build(scope)
+        }))
+        .unwrap();
         app.clear().unwrap();
     }
 

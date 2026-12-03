@@ -1,0 +1,320 @@
+//! Coordinate rules for inserting and deleting worksheet rows and columns.
+use super::{CellRef, MergedRange, Sheet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SheetAxis {
+    Row,
+    Column,
+}
+
+impl SheetAxis {
+    pub fn index(self, row: u32, col: u32) -> u32 {
+        match self {
+            Self::Row => row,
+            Self::Column => col,
+        }
+    }
+
+    fn limit(self) -> u32 {
+        match self {
+            Self::Row => CellRef::WORKSHEET_ROWS,
+            Self::Column => CellRef::WORKSHEET_COLUMNS,
+        }
+    }
+
+    fn set(self, cell: &mut CellRef, index: u32) {
+        match self {
+            Self::Row => cell.row = index,
+            Self::Column => cell.col = index,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AxisEdit {
+    axis: SheetAxis,
+    at: u32,
+    count: u32,
+    insert: bool,
+}
+
+impl AxisEdit {
+    pub fn insert(axis: SheetAxis, at: u32, count: u32) -> Self {
+        Self {
+            axis,
+            at,
+            count,
+            insert: true,
+        }
+    }
+
+    pub fn delete(axis: SheetAxis, at: u32, count: u32) -> Self {
+        Self {
+            axis,
+            at,
+            count,
+            insert: false,
+        }
+    }
+
+    /// Preflight an insertion before moving anything. Reads only occupied
+    /// coordinates, including the furthest ends of merges and custom sizes.
+    pub fn fits(self, occupied: impl IntoIterator<Item = u32>) -> bool {
+        let limit = self.axis.limit();
+        self.at < limit
+            && (!self.insert
+                || (self.count <= limit - self.at
+                    && occupied
+                        .into_iter()
+                        .all(|index| self.index(index).is_some())))
+    }
+
+    pub fn index(self, index: u32) -> Option<u32> {
+        let moved = if index < self.at {
+            index
+        } else if self.insert {
+            index.checked_add(self.count)?
+        } else {
+            self.at + (index - self.at).checked_sub(self.count)?
+        };
+        (moved < self.axis.limit()).then_some(moved)
+    }
+
+    /// A drawing or range boundary stays at the join when its row or column
+    /// is deleted. Unlike a cell, the anchor itself is never removed.
+    pub fn anchor_index(self, index: u64) -> u64 {
+        let at = u64::from(self.at);
+        let count = u64::from(self.count);
+        if index < at {
+            index
+        } else if self.insert {
+            index.saturating_add(count)
+        } else {
+            index - (index - at).min(count)
+        }
+    }
+
+    pub fn cell(self, mut cell: CellRef) -> Option<CellRef> {
+        let index = self.index(self.axis.index(cell.row, cell.col))?;
+        self.axis.set(&mut cell, index);
+        Some(cell)
+    }
+
+    /// Inserting inside a merge extends it. Deleting cells keeps the extent
+    /// of the surviving cells; a fully deleted or single-cell merge disappears.
+    pub fn merged(self, range: &MergedRange) -> Option<MergedRange> {
+        let mut start = CellRef::new(
+            range.start.row.min(range.end.row),
+            range.start.col.min(range.end.col),
+        );
+        let mut end = CellRef::new(
+            range.start.row.max(range.end.row),
+            range.start.col.max(range.end.col),
+        );
+        let first = self.axis.index(start.row, start.col);
+        let last = self.axis.index(end.row, end.col);
+        let (first, last) = if self.insert {
+            (self.index(first)?, self.index(last)?)
+        } else {
+            // Map half-open boundaries to count the remaining rows/columns.
+            let lo = self.anchor_index(u64::from(first));
+            let hi = self.anchor_index(u64::from(last) + 1);
+            if lo >= hi {
+                return None;
+            }
+            (lo as u32, (hi - 1) as u32)
+        };
+        self.axis.set(&mut start, first);
+        self.axis.set(&mut end, last);
+        (start != end).then_some(MergedRange { start, end })
+    }
+}
+
+impl CellRef {
+    /// Coordinates after a single row/column edit. A deleted position or a
+    /// position beyond the worksheet edge has no successor.
+    pub fn after_axis_edit(&self, at: u32, column: bool, delete: bool) -> Option<Self> {
+        let axis = if column {
+            SheetAxis::Column
+        } else {
+            SheetAxis::Row
+        };
+        let edit = if delete {
+            AxisEdit::delete(axis, at, 1)
+        } else {
+            AxisEdit::insert(axis, at, 1)
+        };
+        edit.cell(self.clone())
+    }
+}
+
+impl Sheet {
+    fn visit_drawing_references(&mut self, mut visit: impl FnMut(&mut CellRef)) {
+        for image in &mut self.images {
+            visit(&mut image.anchor_start);
+        }
+        for chart in &mut self.charts {
+            for point in [
+                &mut chart.anchor_start,
+                &mut chart.anchor_end,
+                &mut chart.data_start,
+                &mut chart.data_end,
+            ] {
+                visit(point);
+            }
+            for series in &mut chart.series_sources {
+                visit(&mut series.value_start);
+                visit(&mut series.value_end);
+                series.label_start.iter_mut().for_each(&mut visit);
+                series.label_end.iter_mut().for_each(&mut visit);
+            }
+        }
+    }
+
+    /// Move sparse cells, merges, custom sizes and drawing references.
+    /// Returns false if an insertion would discard cells or custom layout.
+    pub fn apply_axis_edit(&mut self, edit: AxisEdit) -> bool {
+        if edit.count == 0 {
+            return true;
+        }
+        let mut furthest_drawing = None;
+        if edit.insert {
+            self.visit_drawing_references(|point| {
+                furthest_drawing =
+                    furthest_drawing.max(Some(edit.axis.index(point.row, point.col)));
+            });
+        }
+        let sizes = match edit.axis {
+            SheetAxis::Row => &mut self.row_heights,
+            SheetAxis::Column => &mut self.column_widths,
+        };
+        let cells = self
+            .cells
+            .keys()
+            .map(|cell| edit.axis.index(cell.row, cell.col));
+        let merges = self.merged_cells.iter().map(|range| {
+            edit.axis.index(
+                range.start.row.max(range.end.row),
+                range.start.col.max(range.end.col),
+            )
+        });
+        if !edit.fits(
+            cells
+                .chain(merges)
+                .chain(sizes.keys().copied())
+                .chain(furthest_drawing),
+        ) {
+            return false;
+        }
+        self.cells = std::mem::take(&mut self.cells)
+            .into_iter()
+            .filter_map(|(key, cell)| Some((edit.cell(key)?, cell)))
+            .collect();
+        *sizes = std::mem::take(sizes)
+            .into_iter()
+            .filter_map(|(index, size)| Some((edit.index(index)?, size)))
+            .collect();
+        self.merged_cells = self
+            .merged_cells
+            .iter()
+            .filter_map(|range| edit.merged(range))
+            .collect();
+        self.visit_drawing_references(|point| {
+            let index = edit.axis.index(point.row, point.col);
+            edit.axis
+                .set(point, edit.anchor_index(u64::from(index)) as u32);
+        });
+        true
+    }
+
+    pub fn insert_rows(&mut self, at_row: u32, count: u32) {
+        self.apply_axis_edit(AxisEdit::insert(SheetAxis::Row, at_row, count));
+    }
+
+    pub fn insert_cols(&mut self, at_col: u32, count: u32) {
+        self.apply_axis_edit(AxisEdit::insert(SheetAxis::Column, at_col, count));
+    }
+
+    pub fn delete_rows(&mut self, at_row: u32, count: u32) {
+        self.apply_axis_edit(AxisEdit::delete(SheetAxis::Row, at_row, count));
+    }
+
+    pub fn delete_cols(&mut self, at_col: u32, count: u32) {
+        self.apply_axis_edit(AxisEdit::delete(SheetAxis::Column, at_col, count));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CellValue;
+
+    fn range(start: (u32, u32), end: (u32, u32)) -> MergedRange {
+        MergedRange {
+            start: CellRef::new(start.0, start.1),
+            end: CellRef::new(end.0, end.1),
+        }
+    }
+
+    #[test]
+    fn multi_row_and_column_edits_move_or_remove_merges_and_sizes() {
+        let mut sheet = Sheet::new("Geometry".into());
+        sheet.merged_cells.push(range((2, 1), (5, 3)));
+        sheet.row_heights.extend([(2, 39.), (5, 81.)]);
+        sheet.column_widths.extend([(1, 101.), (3, 155.)]);
+        sheet.set_cell(5, 3, CellValue::Text("edge".into()));
+        sheet.insert_rows(3, 3);
+        sheet.insert_cols(1, 2);
+        let merged = &sheet.merged_cells[0];
+        assert_eq!(
+            (&merged.start, &merged.end),
+            (&CellRef::new(2, 3), &CellRef::new(8, 5))
+        );
+        assert_eq!(sheet.row_heights[&8], 81.);
+        assert_eq!(sheet.column_widths[&3], 101.);
+        assert_eq!(sheet.column_widths[&5], 155.);
+        assert!(sheet.get_cell(8, 5).is_some());
+
+        sheet.delete_rows(0, 4);
+        sheet.delete_cols(4, 2);
+        let merged = &sheet.merged_cells[0];
+        assert_eq!(
+            (&merged.start, &merged.end),
+            (&CellRef::new(0, 3), &CellRef::new(4, 3))
+        );
+        assert_eq!(sheet.row_heights.len(), 1);
+        assert_eq!(sheet.row_heights[&4], 81.);
+        assert_eq!(sheet.column_widths.len(), 1);
+        assert!(sheet.cells.is_empty());
+        sheet.delete_rows(1, u32::MAX);
+        assert!(
+            sheet.merged_cells.is_empty(),
+            "a one-cell remainder is not a merge"
+        );
+        assert!(sheet.row_heights.is_empty());
+        sheet.merged_cells.push(range((0, 0), (0, 3)));
+        sheet.delete_rows(0, 1);
+        assert!(
+            sheet.merged_cells.is_empty(),
+            "all rows in the merge were deleted"
+        );
+    }
+
+    #[test]
+    fn insertion_rejects_edge_layout_before_moving_any_cells() {
+        let mut sheet = Sheet::new("Last row".into());
+        sheet.set_cell(4, 2, CellValue::Number(42.));
+        let last_row = CellRef::WORKSHEET_ROWS - 1;
+        let last_col = CellRef::WORKSHEET_COLUMNS - 1;
+        sheet.row_heights.insert(last_row, 60.);
+        sheet
+            .merged_cells
+            .push(range((1, last_col - 1), (2, last_col)));
+        let before = serde_json::to_value(&sheet).unwrap();
+        assert!(!sheet.apply_axis_edit(AxisEdit::insert(SheetAxis::Row, 0, 1)));
+        assert!(!sheet.apply_axis_edit(AxisEdit::insert(SheetAxis::Column, 2, 2)));
+        assert!(!sheet.apply_axis_edit(AxisEdit::insert(SheetAxis::Row, last_row, u32::MAX)));
+        sheet.insert_cols(0, 0);
+        assert_eq!(serde_json::to_value(sheet).unwrap(), before);
+    }
+}
