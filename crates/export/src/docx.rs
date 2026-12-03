@@ -12,10 +12,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use syntra_doc_engine::writer::{
-    Alignment, Block, Blockquote, CellVerticalAlignment, CodeBlock, DocumentRevision, Heading,
-    ImageBlock, List, ListItem, ListItemLayout, Paragraph, ParagraphFormat, ParagraphRevision,
-    RevisionKind, Spacing, Table, TableCell, TableCellLayout, TableRow, TextRun, WriterDocument,
-    revision_text_parts,
+    Alignment, Block, CellVerticalAlignment, CodeBlock, DocumentRevision, Heading, ImageBlock,
+    List, ListItem, ListItemLayout, Paragraph, ParagraphFormat, ParagraphRevision, RevisionKind,
+    RevisionPathStep, Spacing, Table, TableCell, TableCellLayout, TableRow, TextRun,
+    WriterDocument, revision_text_parts,
 };
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -84,6 +84,16 @@ fn collect_hyperlinks(doc: &WriterDocument) -> BTreeMap<String, String> {
     }
     let mut links = BTreeMap::new();
     visit(&doc.body, &mut links);
+    for mark in &doc.professional.revisions {
+        visit_runs(&mark.deleted_runs, &mut links);
+        if let Some(ParagraphRevision::Deleted(original)) = &mark.paragraph {
+            if let Ok(block) = serde_json::from_value::<Block>(original.clone()) {
+                visit(&[block], &mut links);
+            } else if let Ok(item) = serde_json::from_value::<ListItem>(original.clone()) {
+                visit_items(&[item], &mut links);
+            }
+        }
+    }
     links
 }
 
@@ -384,99 +394,26 @@ pub fn writer_to_docx(doc: &WriterDocument) -> Result<Vec<u8>, String> {
         .iter()
         .map(|format| (format.block_id, format))
         .collect::<HashMap<_, _>>();
-    let mut revisions_by_block = HashMap::<usize, Vec<&DocumentRevision>>::new();
-    for revision in &doc.professional.revisions {
-        revisions_by_block
-            .entry(revision.block_index)
-            .or_default()
-            .push(revision);
+    let mut revisions = HashMap::<usize, RevisionNode>::new();
+    for mark in &doc.professional.revisions {
+        let mut node = revisions.entry(mark.block_index).or_default();
+        for step in &mark.path {
+            node = node.children.entry(step.clone()).or_default();
+        }
+        node.marks.push(mark);
     }
-    let mut ordered_blocks = Vec::new();
-    for block_index in 0..=doc.body.len() {
-        let revisions = revisions_by_block
-            .get(&block_index)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for &mark in revisions {
-            if matches!(mark.paragraph, Some(ParagraphRevision::Deleted(_))) {
-                ordered_blocks.push((block_index, Some(mark)));
-            }
-        }
-        if block_index < doc.body.len() {
-            let inserted = revisions
-                .iter()
-                .copied()
-                .find(|r| matches!(r.paragraph, Some(ParagraphRevision::Inserted)));
-            ordered_blocks.push((block_index, inserted));
-        }
-    }
-    // OOXML marks the separator *after* a paragraph. The final paragraph
-    // has no removable separator, so trailing additions/deletions own the
-    // separator on their left instead. Otherwise acceptance leaves a blank line.
-    let trailing_start = ordered_blocks.last().and_then(|(_, m)| *m).map(|last| {
-        ordered_blocks
-            .iter()
-            .rposition(|(_, m)| m.is_none_or(|m| m.kind != last.kind))
-            .map_or(0, |i| i + 1)
-    });
-    let mut revision_id = 0;
-    for (index, &(block_index, mark)) in ordered_blocks.iter().enumerate() {
-        let end_mark = ordered_blocks.get(index + 1).and_then(|(_, next)| {
-            if trailing_start.is_some_and(|start| index + 1 >= start) {
-                *next
-            } else {
-                mark
-            }
-        });
-        if let Some(mark) = mark
-            && let Some(ParagraphRevision::Deleted(block)) = &mark.paragraph
-        {
-            if let Ok(original) = serde_json::from_value::<Block>(block.clone()) {
-                deleted_paragraph_to_xml(
-                    &original,
-                    mark,
-                    end_mark,
-                    &hyperlinks,
-                    &mut revision_id,
-                    &mut xml,
-                );
-            }
-            continue;
-        }
-        let revisions = revisions_by_block
-            .get(&block_index)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let block = &doc.body[block_index];
-        match block {
-            Block::Paragraph(p) => paragraph_to_xml(
-                p,
-                &hyperlinks,
-                paragraph_formats.get(&p.id).copied(),
-                revisions,
-                end_mark,
-                &mut revision_id,
-                &mut xml,
-            ),
-            Block::Heading(h) => heading_to_xml(
-                h,
-                &hyperlinks,
-                paragraph_formats.get(&h.id).copied(),
-                revisions,
-                end_mark,
-                &mut revision_id,
-                &mut xml,
-            ),
-            _ => block_to_xml(
-                block,
-                &image_lookup,
-                &hyperlinks,
-                &paragraph_formats,
-                &mut xml,
-            ),
-        }
-        append_professional_markers(doc, block_index, &mut xml);
-    }
+    let mut writer = BlockWriter {
+        images: &image_lookup,
+        links: &hyperlinks,
+        formats: &paragraph_formats,
+        revision_id: 0,
+    };
+    writer.write_blocks(
+        &doc.body,
+        |index| revisions.get(&index),
+        |index, xml| append_professional_markers(doc, index, xml),
+        &mut xml,
+    );
 
     if !doc.professional.bibliography.is_empty() {
         xml.push_str("<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Bibliography</w:t></w:r></w:p>");
@@ -668,43 +605,153 @@ fn numbering_xml() -> String {
     xml
 }
 
-fn block_to_xml(
-    block: &Block,
-    images: &HashMap<Uuid, &EmbeddedImage>,
-    links: &BTreeMap<String, String>,
-    formats: &HashMap<Uuid, &ParagraphFormat>,
-    xml: &mut String,
-) {
-    match block {
-        Block::Paragraph(p) => paragraph_to_xml(
-            p,
-            links,
-            formats.get(&p.id).copied(),
-            &[],
-            None,
-            &mut 0,
-            xml,
-        ),
-        Block::Heading(h) => heading_to_xml(
-            h,
-            links,
-            formats.get(&h.id).copied(),
-            &[],
-            None,
-            &mut 0,
-            xml,
-        ),
-        Block::List(list) => list_to_xml(list, links, xml),
-        Block::Table(table) => table_to_xml(table, images, links, formats, xml),
-        Block::CodeBlock(cb) => code_block_to_xml(cb, xml),
-        Block::Blockquote(bq) => blockquote_to_xml(bq, images, links, formats, xml),
-        Block::HorizontalRule => {
-            xml.push_str("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:color=\"auto\"/></w:pBdr></w:pPr></w:p>");
+#[derive(Default)]
+struct RevisionNode<'a> {
+    marks: Vec<&'a DocumentRevision>,
+    children: HashMap<RevisionPathStep, RevisionNode<'a>>,
+}
+
+fn marks_at<'a>(node: Option<&'a RevisionNode<'a>>) -> &'a [&'a DocumentRevision] {
+    node.map(|node| node.marks.as_slice()).unwrap_or_default()
+}
+
+fn separator_at<'a>(node: Option<&'a RevisionNode<'a>>) -> Option<&'a DocumentRevision> {
+    marks_at(node)
+        .iter()
+        .copied()
+        .find(|mark| matches!(mark.paragraph, Some(ParagraphRevision::Separator)))
+}
+
+fn paragraph_order<'a>(
+    count: usize,
+    node_at: impl Fn(usize) -> Option<&'a RevisionNode<'a>>,
+) -> Vec<(usize, Option<&'a DocumentRevision>)> {
+    let mut entries = Vec::new();
+    for index in 0..=count {
+        let marks = marks_at(node_at(index));
+        for &mark in marks {
+            if matches!(mark.paragraph, Some(ParagraphRevision::Deleted(_))) {
+                entries.push((index, Some(mark)));
+            }
         }
-        Block::PageBreak => {
-            xml.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+        if index < count {
+            let inserted = marks
+                .iter()
+                .copied()
+                .find(|r| matches!(r.paragraph, Some(ParagraphRevision::Inserted)));
+            entries.push((index, inserted));
         }
-        Block::Image(img) => image_to_xml(img, images.get(&img.id).copied(), xml),
+    }
+    entries
+}
+
+// The separator belongs to the paragraph on its left. For trailing revisions
+// use the preceding separator so acceptance/rejection leaves no extra line.
+fn with_paragraph_breaks<T>(
+    entries: Vec<(T, Option<&DocumentRevision>)>,
+) -> impl Iterator<Item = (T, Option<&DocumentRevision>, Option<&DocumentRevision>)> {
+    let trailing_start = entries.last().and_then(|(_, m)| *m).map(|last| {
+        entries
+            .iter()
+            .rposition(|(_, m)| m.is_none_or(|m| m.kind != last.kind))
+            .map_or(0, |i| i + 1)
+    });
+    let mut entries = entries.into_iter().enumerate().peekable();
+    std::iter::from_fn(move || {
+        let (index, (entry, mark)) = entries.next()?;
+        let end_mark = entries.peek().and_then(|(_, (_, next))| {
+            if trailing_start.is_some_and(|start| index + 1 >= start) {
+                *next
+            } else {
+                mark
+            }
+        });
+        Some((entry, mark, end_mark))
+    })
+}
+
+struct BlockWriter<'a> {
+    images: &'a HashMap<Uuid, &'a EmbeddedImage>,
+    links: &'a BTreeMap<String, String>,
+    formats: &'a HashMap<Uuid, &'a ParagraphFormat>,
+    revision_id: u64,
+}
+
+impl BlockWriter<'_> {
+    fn write_blocks<'a>(
+        &mut self,
+        blocks: &[Block],
+        node_at: impl Fn(usize) -> Option<&'a RevisionNode<'a>>,
+        after_block: impl Fn(usize, &mut String),
+        xml: &mut String,
+    ) {
+        for (index, mark, end_mark) in
+            with_paragraph_breaks(paragraph_order(blocks.len(), &node_at))
+        {
+            if let Some(mark) = mark
+                && let Some(ParagraphRevision::Deleted(original)) = &mark.paragraph
+            {
+                if let Ok(block) = serde_json::from_value(original.clone()) {
+                    deleted_paragraph_to_xml(
+                        &block,
+                        mark,
+                        end_mark,
+                        self.links,
+                        &mut self.revision_id,
+                        xml,
+                    );
+                }
+            } else {
+                self.write_block(&blocks[index], node_at(index), end_mark, xml);
+                after_block(index, xml);
+            }
+        }
+    }
+
+    fn write_block(
+        &mut self,
+        block: &Block,
+        node: Option<&RevisionNode>,
+        end_mark: Option<&DocumentRevision>,
+        xml: &mut String,
+    ) {
+        let end_mark = separator_at(node).or(end_mark);
+        match block {
+            Block::Paragraph(p) => paragraph_to_xml(
+                p,
+                self.links,
+                self.formats.get(&p.id).copied(),
+                marks_at(node),
+                end_mark,
+                &mut self.revision_id,
+                xml,
+            ),
+            Block::Heading(h) => heading_to_xml(
+                h,
+                self.links,
+                self.formats.get(&h.id).copied(),
+                marks_at(node),
+                end_mark,
+                &mut self.revision_id,
+                xml,
+            ),
+            Block::List(list) => self.write_list(list, node, xml),
+            Block::Table(table) => self.write_table(table, node, xml),
+            Block::CodeBlock(cb) => code_block_to_xml(cb, xml),
+            Block::Blockquote(bq) => self.write_blocks(
+                &bq.blocks,
+                |block| node?.children.get(&RevisionPathStep::Blockquote { block }),
+                |_, _| {},
+                xml,
+            ),
+            Block::HorizontalRule => {
+                xml.push_str("<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:color=\"auto\"/></w:pBdr></w:pPr></w:p>");
+            }
+            Block::PageBreak => {
+                xml.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+            }
+            Block::Image(img) => image_to_xml(img, self.images.get(&img.id).copied(), xml),
+        }
     }
 }
 
@@ -793,11 +840,15 @@ fn revision_tag(mark: &DocumentRevision, revision_id: &mut u64, empty: bool) -> 
     };
     let end = if empty { "/>" } else { ">" };
     *revision_id += 1;
-    format!(
-        "<w:{tag} w:id=\"{revision_id}\" w:author=\"{}\" w:date=\"{}\"{end}",
-        escape_xml(&mark.author),
-        mark.timestamp.to_rfc3339()
-    )
+    let mut tag = format!(
+        "<w:{tag} w:id=\"{revision_id}\" w:author=\"{}\"",
+        escape_xml(&mark.author)
+    );
+    if let Some(timestamp) = mark.timestamp {
+        tag.push_str(&format!(" w:date=\"{}\"", timestamp.to_rfc3339()));
+    }
+    tag.push_str(end);
+    tag
 }
 
 fn paragraph_revision_mark(
@@ -828,11 +879,14 @@ fn deleted_paragraph_to_xml(
     xml.push_str("<w:p><w:pPr>");
     paragraph_revision_mark(end_mark, revision_id, xml);
     xml.push_str("</w:pPr>");
-    xml.push_str(&revision_tag(mark, revision_id, false));
-    for run in runs {
-        write_run_text(run, &run.text, "delText", links, xml);
-    }
-    xml.push_str("</w:del></w:p>");
+    write_marked_runs(
+        mark,
+        runs.iter().map(|r| (r, r.text.as_str())),
+        links,
+        revision_id,
+        xml,
+    );
+    xml.push_str("</w:p>");
 }
 
 fn paragraph_to_xml(
@@ -925,196 +979,260 @@ fn heading_to_xml(
     xml.push_str("</w:p>");
 }
 
-fn list_to_xml(list: &List, links: &BTreeMap<String, String>, xml: &mut String) {
-    for item in &list.items {
-        list_item_to_xml(item, list.ordered, 0, links, xml);
-    }
-}
-
-fn list_item_to_xml(
-    item: &ListItem,
-    ordered: bool,
+struct ListParagraph<'a> {
     level: u32,
-    links: &BTreeMap<String, String>,
-    xml: &mut String,
-) {
-    // Real Word list: reference the numbering definition (numId 2 = decimal,
-    // numId 1 = bullet) defined in numbering.xml, at the given indent level.
-    let num_id = if ordered { 2 } else { 1 };
-
-    // A numbering definition has at most nine levels (0..=8). Keep deeper
-    // application nesting valid by flattening it into the deepest OOXML level.
-    list_item_paragraph(item, num_id, level.min(8), links, xml);
-
-    for nested in &item.children {
-        list_item_to_xml(nested, ordered, level + 1, links, xml);
-    }
+    item: std::borrow::Cow<'a, ListItem>,
+    node: Option<&'a RevisionNode<'a>>,
 }
 
-fn list_item_paragraph(
-    item: &ListItem,
-    num_id: u32,
-    ilvl: u32,
-    links: &BTreeMap<String, String>,
-    xml: &mut String,
+fn deleted_list_paragraphs<'a>(
+    mut item: ListItem,
+    mark: &'a DocumentRevision,
+    level: u32,
+    out: &mut Vec<(ListParagraph<'a>, Option<&'a DocumentRevision>)>,
 ) {
-    xml.push_str("<w:p><w:pPr><w:pStyle w:val=\"ListParagraph\"/>");
-    if let Some(layout) = &item.layout {
-        xml.push_str(&paragraph_properties_xml(
-            Alignment::Left,
-            0,
-            layout.spacing,
-            Some(&layout.format),
-        ));
-        if layout.format.contextual_spacing == Some(true) {
-            xml.push_str("<w:contextualSpacing/>");
-        }
-    }
-    xml.push_str(&format!(
-        "<w:numPr><w:ilvl w:val=\"{ilvl}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>"
+    let children = std::mem::take(&mut item.children);
+    out.push((
+        ListParagraph {
+            level,
+            item: std::borrow::Cow::Owned(item),
+            node: None,
+        },
+        Some(mark),
     ));
-    // Numbering inherits the paragraph mark's run properties. Keeping these
-    // separate from the first text run preserves Latin marker metrics in a
-    // paragraph whose first visible character uses an East Asian font.
-    if let Some(layout) = &item.layout
-        && (layout.label_font_family.is_some() || layout.label_font_size.is_some())
-    {
-        xml.push_str("<w:rPr>");
-        if let Some(font) = &layout.label_font_family {
-            xml.push_str(&format!(
-                "<w:rFonts w:ascii=\"{}\" w:hAnsi=\"{}\"/>",
-                escape_xml(font),
-                escape_xml(font)
-            ));
-        }
-        if let Some(size) = layout
-            .label_font_size
-            .filter(|size| size.is_finite() && *size > 0.)
-        {
-            xml.push_str(&format!(
-                "<w:sz w:val=\"{}\"/>",
-                (size.clamp(1., 1000.) * 2.).round() as u32
-            ));
-        }
-        xml.push_str("</w:rPr>");
+    for child in children {
+        deleted_list_paragraphs(child, mark, level + 1, out);
     }
-    xml.push_str("</w:pPr>");
-    for run in &item.runs {
-        run_to_xml(run, links, xml);
-    }
-    xml.push_str("</w:p>");
 }
 
-fn table_to_xml(
-    table: &Table,
-    images: &HashMap<Uuid, &EmbeddedImage>,
-    links: &BTreeMap<String, String>,
-    formats: &HashMap<Uuid, &ParagraphFormat>,
-    xml: &mut String,
+fn list_paragraphs<'a>(
+    items: &'a [ListItem],
+    node: Option<&'a RevisionNode<'a>>,
+    level: u32,
+    out: &mut Vec<(ListParagraph<'a>, Option<&'a DocumentRevision>)>,
 ) {
-    xml.push_str("<w:tbl><w:tblPr><w:tblBorders>");
-    xml.push_str("<w:top w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
-    xml.push_str("<w:bottom w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
-    xml.push_str("<w:left w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
-    xml.push_str("<w:right w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
-    xml.push_str("<w:insideH w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
-    xml.push_str("<w:insideV w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
-    xml.push_str("</w:tblBorders></w:tblPr>");
-    let grid_start = xml.len();
-    let mut columns = table.column_widths.len();
-    let mut merges: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
-    for row in &table.rows {
-        xml.push_str("<w:tr>");
-        let mut column = 0;
-        let mut next_merges = BTreeMap::new();
-        let mut cells = row.cells.iter().peekable();
-        while cells.peek().is_some() || merges.range(column..).next().is_some() {
-            if let Some(&(remaining, span)) = merges.get(&column) {
-                xml.push_str(&format!(
+    let child = |index| node?.children.get(&RevisionPathStep::ListItem { index });
+    for (index, mark) in paragraph_order(items.len(), child) {
+        if let Some(mark) = mark
+            && let Some(ParagraphRevision::Deleted(original)) = &mark.paragraph
+        {
+            if let Ok(item) = serde_json::from_value(original.clone()) {
+                deleted_list_paragraphs(item, mark, level, out);
+            }
+        } else {
+            let item = &items[index];
+            let node = child(index);
+            out.push((
+                ListParagraph {
+                    level,
+                    item: std::borrow::Cow::Borrowed(item),
+                    node,
+                },
+                mark,
+            ));
+            list_paragraphs(&item.children, node, level + 1, out);
+        }
+    }
+}
+
+impl BlockWriter<'_> {
+    fn write_list(&mut self, list: &List, node: Option<&RevisionNode>, xml: &mut String) {
+        let mut paragraphs = Vec::new();
+        list_paragraphs(&list.items, node, 0, &mut paragraphs);
+        let num_id = if list.ordered { 2 } else { 1 };
+        for (paragraph, mark, end_mark) in with_paragraph_breaks(paragraphs) {
+            self.list_item_paragraph(&paragraph, num_id, mark, end_mark, xml);
+        }
+    }
+
+    fn list_item_paragraph(
+        &mut self,
+        paragraph: &ListParagraph,
+        num_id: u32,
+        mark: Option<&DocumentRevision>,
+        end_mark: Option<&DocumentRevision>,
+        xml: &mut String,
+    ) {
+        let end_mark = separator_at(paragraph.node).or(end_mark);
+        let item = &paragraph.item;
+        let ilvl = paragraph.level.min(8);
+        xml.push_str("<w:p><w:pPr><w:pStyle w:val=\"ListParagraph\"/>");
+        if let Some(layout) = &item.layout {
+            xml.push_str(&paragraph_properties_xml(
+                Alignment::Left,
+                0,
+                layout.spacing,
+                Some(&layout.format),
+            ));
+            if layout.format.contextual_spacing == Some(true) {
+                xml.push_str("<w:contextualSpacing/>");
+            }
+        }
+        xml.push_str(&format!(
+            "<w:numPr><w:ilvl w:val=\"{ilvl}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>"
+        ));
+        // Numbering inherits the paragraph mark's run properties. Keeping these
+        // separate from the first text run preserves Latin marker metrics in a
+        // paragraph whose first visible character uses an East Asian font.
+        let label = item.layout.as_ref().filter(|layout| {
+            layout.label_font_family.is_some() || layout.label_font_size.is_some()
+        });
+        if label.is_some() || end_mark.is_some() {
+            xml.push_str("<w:rPr>");
+            if let Some(layout) = label {
+                if let Some(font) = &layout.label_font_family {
+                    xml.push_str(&format!(
+                        "<w:rFonts w:ascii=\"{}\" w:hAnsi=\"{}\"/>",
+                        escape_xml(font),
+                        escape_xml(font)
+                    ));
+                }
+                if let Some(size) = layout
+                    .label_font_size
+                    .filter(|size| size.is_finite() && *size > 0.)
+                {
+                    xml.push_str(&format!(
+                        "<w:sz w:val=\"{}\"/>",
+                        (size.clamp(1., 1000.) * 2.).round() as u32
+                    ));
+                }
+            }
+            if let Some(mark) = end_mark {
+                xml.push_str(&revision_tag(mark, &mut self.revision_id, true));
+            }
+            xml.push_str("</w:rPr>");
+        }
+        xml.push_str("</w:pPr>");
+        if let Some(mark) = mark.filter(|mark| mark.kind == RevisionKind::Delete) {
+            write_marked_runs(
+                mark,
+                item.runs.iter().map(|r| (r, r.text.as_str())),
+                self.links,
+                &mut self.revision_id,
+                xml,
+            );
+        } else {
+            revised_runs_to_xml(
+                &item.runs,
+                self.links,
+                marks_at(paragraph.node),
+                &mut self.revision_id,
+                xml,
+            );
+        }
+        xml.push_str("</w:p>");
+    }
+
+    fn write_table(&mut self, table: &Table, node: Option<&RevisionNode>, xml: &mut String) {
+        xml.push_str("<w:tbl><w:tblPr><w:tblBorders>");
+        xml.push_str("<w:top w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
+        xml.push_str("<w:bottom w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
+        xml.push_str("<w:left w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
+        xml.push_str("<w:right w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
+        xml.push_str("<w:insideH w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
+        xml.push_str("<w:insideV w:val=\"single\" w:sz=\"4\" w:color=\"000000\"/>");
+        xml.push_str("</w:tblBorders></w:tblPr>");
+        let grid_start = xml.len();
+        let mut columns = table.column_widths.len();
+        let mut merges: BTreeMap<usize, (u32, u32)> = BTreeMap::new();
+        for (row_index, row) in table.rows.iter().enumerate() {
+            xml.push_str("<w:tr>");
+            let mut column = 0;
+            let mut next_merges = BTreeMap::new();
+            let mut cells = row.cells.iter().enumerate().peekable();
+            while cells.peek().is_some() || merges.range(column..).next().is_some() {
+                if let Some(&(remaining, span)) = merges.get(&column) {
+                    xml.push_str(&format!(
                     "<w:tc><w:tcPr><w:gridSpan w:val=\"{span}\"/><w:vMerge/></w:tcPr><w:p/></w:tc>"
                 ));
-                if remaining > 1 {
-                    next_merges.insert(column, (remaining - 1, span));
-                }
-                column += span as usize;
-                continue;
-            }
-            let Some(cell) = cells.next() else {
-                break;
-            };
-            let span = cell.col_span.clamp(1, 1000);
-            xml.push_str(&format!("<w:tc><w:tcPr><w:gridSpan w:val=\"{span}\"/>"));
-            if cell.row_span > 1 {
-                xml.push_str("<w:vMerge w:val=\"restart\"/>");
-                next_merges.insert(column, (cell.row_span.clamp(1, 1000) - 1, span));
-            }
-            if let Some(fill) = cell
-                .background_color
-                .as_deref()
-                .map(|color| color.trim_start_matches('#'))
-                .filter(|color| valid_hex_color(color))
-            {
-                xml.push_str(&format!("<w:shd w:val=\"clear\" w:fill=\"{fill}\"/>"));
-            }
-            if let Some(layout) = &cell.layout {
-                let align = match layout.vertical_alignment {
-                    CellVerticalAlignment::Top => "top",
-                    CellVerticalAlignment::Center => "center",
-                    CellVerticalAlignment::Bottom => "bottom",
-                };
-                xml.push_str(&format!("<w:vAlign w:val=\"{align}\"/><w:tcMar>"));
-                for (name, value) in ["top", "right", "bottom", "left"]
-                    .iter()
-                    .zip(layout.padding)
-                {
-                    if let Some(value) = value.filter(|v| v.is_finite()) {
-                        xml.push_str(&format!(
-                            "<w:{name} w:w=\"{}\" w:type=\"dxa\"/>",
-                            (value.clamp(0., 1000.) * 20.).round() as u32
-                        ));
+                    if remaining > 1 {
+                        next_merges.insert(column, (remaining - 1, span));
                     }
+                    column += span as usize;
+                    continue;
                 }
-                xml.push_str("</w:tcMar>");
-            }
-            xml.push_str("</w:tcPr>");
-            if cell.blocks.is_empty() {
-                // An empty cell still needs at least one paragraph.
-                xml.push_str("<w:p/>");
-            } else {
-                for b in &cell.blocks {
-                    block_to_xml(b, images, links, formats, xml);
+                let Some((cell_index, cell)) = cells.next() else {
+                    break;
+                };
+                let span = cell.col_span.clamp(1, 1000);
+                xml.push_str(&format!("<w:tc><w:tcPr><w:gridSpan w:val=\"{span}\"/>"));
+                if cell.row_span > 1 {
+                    xml.push_str("<w:vMerge w:val=\"restart\"/>");
+                    next_merges.insert(column, (cell.row_span.clamp(1, 1000) - 1, span));
                 }
-                if matches!(cell.blocks.last(), Some(Block::Table(_))) {
-                    // Word requires a paragraph after the final nested table.
+                if let Some(fill) = cell
+                    .background_color
+                    .as_deref()
+                    .map(|color| color.trim_start_matches('#'))
+                    .filter(|color| valid_hex_color(color))
+                {
+                    xml.push_str(&format!("<w:shd w:val=\"clear\" w:fill=\"{fill}\"/>"));
+                }
+                if let Some(layout) = &cell.layout {
+                    let align = match layout.vertical_alignment {
+                        CellVerticalAlignment::Top => "top",
+                        CellVerticalAlignment::Center => "center",
+                        CellVerticalAlignment::Bottom => "bottom",
+                    };
+                    xml.push_str(&format!("<w:vAlign w:val=\"{align}\"/><w:tcMar>"));
+                    for (name, value) in ["top", "right", "bottom", "left"]
+                        .iter()
+                        .zip(layout.padding)
+                    {
+                        if let Some(value) = value.filter(|v| v.is_finite()) {
+                            xml.push_str(&format!(
+                                "<w:{name} w:w=\"{}\" w:type=\"dxa\"/>",
+                                (value.clamp(0., 1000.) * 20.).round() as u32
+                            ));
+                        }
+                    }
+                    xml.push_str("</w:tcMar>");
+                }
+                xml.push_str("</w:tcPr>");
+                let start = xml.len();
+                self.write_blocks(
+                    &cell.blocks,
+                    |block| {
+                        node?.children.get(&RevisionPathStep::TableCell {
+                            row: row_index,
+                            cell: cell_index,
+                            block,
+                        })
+                    },
+                    |_, _| {},
+                    xml,
+                );
+                if xml.len() == start || xml.ends_with("</w:tbl>") {
+                    // Every cell must end in a paragraph, even after a nested table.
                     xml.push_str("<w:p/>");
                 }
+                xml.push_str("</w:tc>");
+                column += span as usize;
             }
-            xml.push_str("</w:tc>");
-            column += span as usize;
+            columns = columns.max(column);
+            merges = next_merges;
+            xml.push_str("</w:tr>");
         }
-        columns = columns.max(column);
-        merges = next_merges;
-        xml.push_str("</w:tr>");
-    }
-    let mut grid = String::new();
-    // Standard readers use tblGrid to address cells, even for auto-sized tables.
-    grid.push_str("<w:tblGrid>");
-    for column in 0..columns {
-        match table
-            .column_widths
-            .get(column)
-            .filter(|w| w.is_finite() && **w > 0.0)
-        {
-            Some(width) => grid.push_str(&format!(
-                r#"<w:gridCol w:w="{}"/>"#,
-                (width * 15.).round() as u32
-            )),
-            None => grid.push_str("<w:gridCol/>"),
+        let mut grid = String::new();
+        // Standard readers use tblGrid to address cells, even for auto-sized tables.
+        grid.push_str("<w:tblGrid>");
+        for column in 0..columns {
+            match table
+                .column_widths
+                .get(column)
+                .filter(|w| w.is_finite() && **w > 0.0)
+            {
+                Some(width) => grid.push_str(&format!(
+                    r#"<w:gridCol w:w="{}"/>"#,
+                    (width * 15.).round() as u32
+                )),
+                None => grid.push_str("<w:gridCol/>"),
+            }
         }
+        grid.push_str("</w:tblGrid>");
+        xml.insert_str(grid_start, &grid);
+        xml.push_str("</w:tbl>");
     }
-    grid.push_str("</w:tblGrid>");
-    xml.insert_str(grid_start, &grid);
-    xml.push_str("</w:tbl>");
 }
 
 fn code_block_to_xml(cb: &CodeBlock, xml: &mut String) {
@@ -1124,18 +1242,6 @@ fn code_block_to_xml(cb: &CodeBlock, xml: &mut String) {
         escape_xml(&cb.code)
     ));
     xml.push_str("</w:p>");
-}
-
-fn blockquote_to_xml(
-    bq: &Blockquote,
-    images: &HashMap<Uuid, &EmbeddedImage>,
-    links: &BTreeMap<String, String>,
-    formats: &HashMap<Uuid, &ParagraphFormat>,
-    xml: &mut String,
-) {
-    for b in &bq.blocks {
-        block_to_xml(b, images, links, formats, xml);
-    }
 }
 
 fn image_to_xml(img: &ImageBlock, embedded: Option<&EmbeddedImage>, xml: &mut String) {
@@ -1188,36 +1294,88 @@ fn revised_runs_to_xml(
     let mut run_index = 0;
     let mut byte = 0;
     for (part, mark) in revision_text_parts(&text, revisions) {
-        let tag = mark.map(|revision| {
-            if revision.kind == RevisionKind::Insert {
-                "ins"
+        if let Some(deletion) = mark.filter(|mark| mark.kind == RevisionKind::Delete) {
+            if !deletion.deleted_runs.is_empty()
+                && deletion
+                    .deleted_runs
+                    .iter()
+                    .flat_map(|run| run.text.chars())
+                    .eq(part.chars())
+            {
+                write_marked_runs(
+                    deletion,
+                    deletion.deleted_runs.iter().map(|r| (r, r.text.as_str())),
+                    links,
+                    revision_id,
+                    xml,
+                );
             } else {
-                "del"
+                write_marked_runs(
+                    deletion,
+                    [(&TextRun::default(), part)],
+                    links,
+                    revision_id,
+                    xml,
+                );
             }
-        });
-        if let Some(mark) = mark {
-            xml.push_str(&revision_tag(mark, revision_id, false));
+            continue;
         }
-        if tag == Some("del") {
-            write_run_text(&TextRun::default(), part, "delText", links, xml);
-        } else {
-            let mut remaining = part.len();
+        let mut remaining = part.len();
+        let pieces = std::iter::from_fn(|| {
             while remaining > 0 {
                 let run = &runs[run_index];
-                let take = remaining.min(run.text.len() - byte);
-                if take > 0 {
-                    write_run_text(run, &run.text[byte..byte + take], "t", links, xml);
-                }
+                let start = byte;
+                let take = remaining.min(run.text.len() - start);
                 byte += take;
                 remaining -= take;
                 if byte == run.text.len() {
                     run_index += 1;
                     byte = 0;
                 }
+                if take > 0 {
+                    return Some((run, &run.text[start..start + take]));
+                }
+            }
+            None
+        });
+        if let Some(mark) = mark {
+            write_marked_runs(mark, pieces, links, revision_id, xml);
+        } else {
+            for (run, text) in pieces {
+                write_run_text(run, text, "t", links, xml);
             }
         }
-        if let Some(tag) = tag {
-            xml.push_str(&format!("</w:{tag}>"));
+    }
+}
+
+// A hyperlink can contain a tracked change, but the OOXML change element can
+// contain only run-level content. Split wrappers at hyperlink boundaries.
+fn write_marked_runs<'a>(
+    mark: &DocumentRevision,
+    runs: impl IntoIterator<Item = (&'a TextRun, &'a str)>,
+    links: &BTreeMap<String, String>,
+    revision_id: &mut u64,
+    xml: &mut String,
+) {
+    let (end_tag, text_tag) = match mark.kind {
+        RevisionKind::Insert => ("</w:ins>", "t"),
+        RevisionKind::Delete => ("</w:del>", "delText"),
+    };
+    let mut runs = runs.into_iter().peekable();
+    let link_for = |run: &TextRun| run.link.as_ref().and_then(|url| links.get(url));
+    while let Some((run, text)) = runs.next() {
+        let link = link_for(run);
+        if let Some(id) = link {
+            xml.push_str(&format!("<w:hyperlink r:id=\"{}\">", escape_xml(id)));
+        }
+        xml.push_str(&revision_tag(mark, revision_id, false));
+        write_run_content(run, text, text_tag, xml);
+        while let Some((run, text)) = runs.next_if(|(run, _)| link_for(run) == link) {
+            write_run_content(run, text, text_tag, xml);
+        }
+        xml.push_str(end_tag);
+        if link.is_some() {
+            xml.push_str("</w:hyperlink>");
         }
     }
 }
@@ -1237,6 +1395,13 @@ fn write_run_text(
     if let Some(id) = hyperlink {
         xml.push_str(&format!("<w:hyperlink r:id=\"{}\">", escape_xml(id)));
     }
+    write_run_content(run, text, text_tag, xml);
+    if hyperlink.is_some() {
+        xml.push_str("</w:hyperlink>");
+    }
+}
+
+fn write_run_content(run: &TextRun, text: &str, text_tag: &str, xml: &mut String) {
     xml.push_str("<w:r>");
 
     // Run properties
@@ -1297,9 +1462,6 @@ fn write_run_text(
         }
     }
     xml.push_str("</w:r>");
-    if hyperlink.is_some() {
-        xml.push_str("</w:hyperlink>");
-    }
 }
 
 /// Escape characters that are special in XML.

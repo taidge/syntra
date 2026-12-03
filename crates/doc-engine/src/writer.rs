@@ -633,8 +633,13 @@ pub struct MailMergeField {
 pub struct DocumentRevision {
     pub id: Uuid,
     pub author: String,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
     pub block_index: usize,
+    /// Steps from the body block into nested paragraphs, in document order.
+    /// An absent path is the original, top-level paragraph address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<RevisionPathStep>,
     /// Unicode scalar offset in the accepted text of the paragraph.
     /// Older documents carry only block-level revision metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -645,6 +650,26 @@ pub struct DocumentRevision {
     pub paragraph: Option<ParagraphRevision>,
     pub kind: RevisionKind,
     pub text: String,
+    /// Original formatting of deleted text, when supplied by the editor or importer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_runs: Vec<TextRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RevisionPathStep {
+    /// Physical row, cell, and block indices within a table.
+    TableCell {
+        row: usize,
+        cell: usize,
+        block: usize,
+    },
+    /// The first step selects a List.items entry; later ones select children.
+    ListItem {
+        index: usize,
+    },
+    Blockquote {
+        block: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -657,6 +682,9 @@ pub enum RevisionKind {
 pub enum ParagraphRevision {
     Inserted,
     Deleted(serde_json::Value),
+    /// Revision of the paragraph break following this paragraph. Both adjacent
+    /// paragraphs remain in the accepted/native structure while review is pending.
+    Separator,
 }
 
 mod revisions;

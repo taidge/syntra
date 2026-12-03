@@ -1,8 +1,8 @@
 use super::{
-    DocumentRevision, ParagraphRevision, RevisionKind, extract_run_text, replace_writer_runs,
+    DocumentRevision, ParagraphRevision, RevisionKind, RevisionPathStep, TextRun, extract_run_text,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 /// Interleave the accepted text with its deletions and insertions. A legacy
@@ -74,43 +74,53 @@ struct MarkedText {
 }
 
 impl MarkedText {
-    fn append(&mut self, mark: &DocumentRevision, offset: usize, ch: char) {
+    fn append(
+        &mut self,
+        mark: &DocumentRevision,
+        offset: usize,
+        ch: char,
+    ) -> &mut DocumentRevision {
         let contiguous = self.next_offset == offset;
         self.next_offset = offset + usize::from(mark.kind == RevisionKind::Insert);
-        if let Some(last) = self.pieces.last_mut()
-            && contiguous
-            && last.id == mark.id
-            && last.kind == mark.kind
+        if !contiguous
+            || self
+                .pieces
+                .last()
+                .is_none_or(|last| last.id != mark.id || last.kind != mark.kind)
         {
-            last.text.push(ch);
-            return;
+            let mut piece = mark.clone();
+            piece.offset = Some(offset);
+            piece.text.clear();
+            self.pieces.push(piece);
         }
-        let mut piece = mark.clone();
-        piece.offset = Some(offset);
-        piece.text = ch.to_string();
-        self.pieces.push(piece);
+        let piece = self.pieces.last_mut().expect("piece inserted above");
+        piece.text.push(ch);
+        piece
     }
 }
 
-fn new_mark(kind: RevisionKind, block_index: usize, author: &str) -> DocumentRevision {
+fn new_mark(kind: RevisionKind, address: &Address, author: &str) -> DocumentRevision {
     DocumentRevision {
         id: Uuid::new_v4(),
         author: author.into(),
-        timestamp: chrono::Utc::now(),
-        block_index,
+        timestamp: Some(chrono::Utc::now()),
+        block_index: address.block,
+        path: address.path.clone(),
         offset: None,
         paragraph: None,
         kind,
         text: String::new(),
+        deleted_runs: Vec::new(),
     }
 }
 
 fn changed_paragraph(
     before: &str,
+    before_runs: &[Value],
     after: &str,
     parts: Vec<(&str, Option<&DocumentRevision>)>,
     author: Option<&str>,
-    block_index: usize,
+    address: &Address,
 ) -> Vec<DocumentRevision> {
     let old: Vec<_> = before.chars().collect();
     let new: Vec<_> = after.chars().collect();
@@ -122,11 +132,7 @@ fn changed_paragraph(
         .take_while(|(a, b)| a == b)
         .count();
     let end = old.len() - suffix;
-    let insert = new_mark(
-        RevisionKind::Insert,
-        block_index,
-        author.unwrap_or_default(),
-    );
+    let insert = new_mark(RevisionKind::Insert, address, author.unwrap_or_default());
     let delete = DocumentRevision {
         id: Uuid::new_v4(),
         kind: RevisionKind::Delete,
@@ -136,6 +142,14 @@ fn changed_paragraph(
     let mut old_i = 0;
     let mut new_i = 0;
     let mut inserted = false;
+    let mut styles = before_runs.iter().enumerate().flat_map(|(index, run)| {
+        run["text"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .map(move |_| index)
+    });
+    let mut last_deleted_style = None;
     let add_new = |out: &mut MarkedText, new_i: &mut usize| {
         for &ch in &new[start..new.len() - suffix] {
             if author.is_some() {
@@ -145,11 +159,15 @@ fn changed_paragraph(
         }
     };
     for (part, mark) in parts {
+        if let Some(deletion) = mark.filter(|r| r.kind == RevisionKind::Delete) {
+            let mut saved = deletion.clone();
+            saved.offset = Some(new_i);
+            out.pieces.push(saved);
+            out.next_offset = new_i;
+            continue;
+        }
         for ch in part.chars() {
-            if let Some(deletion) = mark.filter(|r| r.kind == RevisionKind::Delete) {
-                out.append(deletion, new_i, ch);
-                continue;
-            }
+            let style = styles.next();
             if old_i == end && !inserted {
                 add_new(&mut out, &mut new_i);
                 inserted = true;
@@ -157,7 +175,22 @@ fn changed_paragraph(
             if (start..end).contains(&old_i) {
                 // Removing a pending insertion cancels that part of the insertion.
                 if mark.is_none() && author.is_some() {
-                    out.append(&delete, new_i, ch);
+                    let piece = out.append(&delete, new_i, ch);
+                    if let Some(i) = style {
+                        if last_deleted_style != style || piece.deleted_runs.is_empty() {
+                            let mut run = serde_json::from_value::<TextRun>(before_runs[i].clone())
+                                .unwrap_or_default();
+                            run.text.clear();
+                            piece.deleted_runs.push(run);
+                        }
+                        piece
+                            .deleted_runs
+                            .last_mut()
+                            .expect("style created above")
+                            .text
+                            .push(ch);
+                        last_deleted_style = style;
+                    }
                 }
             } else {
                 if let Some(mark) = mark {
@@ -172,13 +205,438 @@ fn changed_paragraph(
         add_new(&mut out, &mut new_i);
     }
     for mark in &mut out.pieces {
-        mark.block_index = block_index;
+        address.place(mark);
     }
     out.pieces
 }
 
-/// Track edits to text-bearing body blocks by their stable identities. Even
-/// with tracking switched off, previously recorded ranges follow later edits.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Address {
+    block: usize,
+    path: Vec<RevisionPathStep>,
+}
+
+impl Address {
+    fn place(&self, mark: &mut DocumentRevision) {
+        mark.block_index = self.block;
+        mark.path.clone_from(&self.path);
+    }
+
+    fn child(&self, step: RevisionPathStep) -> Self {
+        let mut address = self.clone();
+        address.path.push(step);
+        address
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Container<'a> {
+    Body,
+    Cell(&'a Address, usize, usize),
+    List(&'a Address),
+    Quote(&'a Address),
+}
+
+impl Container<'_> {
+    fn at(self, index: usize) -> Address {
+        match self {
+            Self::Body => Address {
+                block: index,
+                path: Vec::new(),
+            },
+            Self::Cell(parent, row, cell) => parent.child(RevisionPathStep::TableCell {
+                row,
+                cell,
+                block: index,
+            }),
+            Self::List(parent) => parent.child(RevisionPathStep::ListItem { index }),
+            Self::Quote(parent) => parent.child(RevisionPathStep::Blockquote { block: index }),
+        }
+    }
+}
+
+fn array<'a>(node: &'a Value, field: &str) -> &'a [Value] {
+    node[field].as_array().map_or(&[], Vec::as_slice)
+}
+
+#[derive(Clone, Copy)]
+enum Siblings {
+    Blocks,
+    Items,
+    Rows,
+    Cells,
+}
+
+impl Siblings {
+    fn ids(self, node: &Value) -> Vec<&str> {
+        let mut ids = Vec::new();
+        if let Some(id) = node["id"].as_str() {
+            ids.push(id);
+        }
+        // Rows and cells have no IDs, but their surviving native blocks do.
+        match self {
+            Self::Rows => {
+                for cell in array(node, "cells") {
+                    ids.extend(
+                        array(cell, "blocks")
+                            .iter()
+                            .filter_map(|block| block["id"].as_str()),
+                    );
+                }
+            }
+            Self::Cells => ids.extend(
+                array(node, "blocks")
+                    .iter()
+                    .filter_map(|block| block["id"].as_str()),
+            ),
+            _ => {}
+        }
+        ids
+    }
+
+    fn compatible(self, old: &Value, new: &Value) -> bool {
+        !matches!(self, Self::Blocks)
+            || old["type"] == new["type"]
+            || (old["runs"].is_array() && new["runs"].is_array())
+    }
+}
+
+/// Stable block IDs survive editing and moving. Native list items have no ID:
+/// match unchanged runs first, then align edits only between surviving anchors.
+fn pair_siblings(old: &[Value], new: &[Value], kind: Siblings) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    let mut paired = vec![None; new.len()];
+    let mut by_id = HashMap::new();
+    for (i, node) in old.iter().enumerate() {
+        for id in kind.ids(node) {
+            by_id.entry(id).or_insert(i);
+        }
+    }
+    for (j, node) in new.iter().enumerate() {
+        if let Some(i) = kind
+            .ids(node)
+            .into_iter()
+            .filter_map(|id| by_id.get(id).copied())
+            .find(|&i| !used[i] && kind.compatible(&old[i], node))
+        {
+            paired[j] = Some(i);
+            used[i] = true;
+        }
+    }
+    if matches!(kind, Siblings::Items | Siblings::Blocks) {
+        // Equal text can appear repeatedly in a list. Preserve same-position
+        // survivors before using text anchors for moved items.
+        if old.len() == new.len() {
+            for (i, node) in new.iter().enumerate() {
+                if paired[i].is_none()
+                    && !used[i]
+                    && node["runs"].is_array()
+                    && old[i]["runs"] == node["runs"]
+                {
+                    paired[i] = Some(i);
+                    used[i] = true;
+                }
+            }
+        }
+        let mut texts: HashMap<String, VecDeque<usize>> = HashMap::new();
+        for (i, node) in old.iter().enumerate() {
+            if !used[i]
+                && let Some(runs) = node["runs"].as_array()
+            {
+                texts
+                    .entry(extract_run_text(runs))
+                    .or_default()
+                    .push_back(i);
+            }
+        }
+        for (j, node) in new.iter().enumerate() {
+            if paired[j].is_none()
+                && let Some(runs) = node["runs"].as_array()
+                && let Some(i) = texts
+                    .get_mut(&extract_run_text(runs))
+                    .and_then(VecDeque::pop_front)
+            {
+                paired[j] = Some(i);
+                used[i] = true;
+            }
+        }
+    }
+    let mut j = 0;
+    let mut lower = 0;
+    while j < new.len() {
+        if let Some(i) = paired[j] {
+            lower = i + 1;
+            j += 1;
+            continue;
+        }
+        let start = j;
+        while j < new.len() && paired[j].is_none() {
+            j += 1;
+        }
+        let upper = paired.get(j).copied().flatten().unwrap_or(old.len());
+        let mut i = lower;
+        for k in start..j {
+            while i < upper && used[i] {
+                i += 1;
+            }
+            if i < upper && kind.compatible(&old[i], &new[k]) {
+                paired[k] = Some(i);
+                used[i] = true;
+                i += 1;
+            }
+        }
+    }
+    paired
+}
+
+struct Tracker<'a> {
+    author: Option<&'a str>,
+    marks: HashMap<Address, Vec<DocumentRevision>>,
+    removed: HashMap<Address, Vec<DocumentRevision>>,
+    output: Vec<DocumentRevision>,
+}
+
+/// Rebuild the original run stream for a removed paragraph. Accepted run
+/// properties stay attached to their text; deleted spans contribute their own
+/// stored properties. Legacy deletions inherit the neighbouring run.
+fn original_runs(runs: &[Value], prior: &[DocumentRevision]) -> Vec<Value> {
+    let text = extract_run_text(runs);
+    let parts = revision_text_parts(&text, &prior.iter().collect::<Vec<_>>());
+    let mut restored = Vec::new();
+    let (mut index, mut offset) = (0, 0);
+    for (part, mark) in parts {
+        if let Some(deletion) = mark.filter(|mark| mark.kind == RevisionKind::Delete) {
+            if !deletion.deleted_runs.is_empty()
+                && deletion
+                    .deleted_runs
+                    .iter()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>()
+                    == part
+            {
+                restored.extend(deletion.deleted_runs.iter().map(|r| serde_json::json!(r)));
+            } else {
+                let mut run = runs
+                    .get(index)
+                    .or_else(|| runs.last())
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                run["text"] = part.into();
+                restored.push(run);
+            }
+            continue;
+        }
+        let mut remaining = part.len();
+        while remaining > 0 && index < runs.len() {
+            let content = runs[index]["text"].as_str().unwrap_or_default();
+            let take = remaining.min(content.len() - offset);
+            if take != 0 && mark.is_none() {
+                let mut run = runs[index].clone();
+                run["text"] = content[offset..offset + take].into();
+                restored.push(run);
+            }
+            offset += take;
+            remaining -= take;
+            if offset == content.len() {
+                index += 1;
+                offset = 0;
+            }
+        }
+    }
+    restored
+}
+
+impl Tracker<'_> {
+    fn sequence(
+        &mut self,
+        old: &[Value],
+        from: Option<Container<'_>>,
+        new: &[Value],
+        to: Container<'_>,
+    ) {
+        let kind = if matches!(to, Container::List(_)) {
+            Siblings::Items
+        } else {
+            Siblings::Blocks
+        };
+        let pairs = pair_siblings(old, new, kind);
+        let mut positions = vec![None; old.len()];
+        for (j, (node, pair)) in new.iter().zip(pairs).enumerate() {
+            let prior = pair.zip(from).map(|(i, container)| {
+                positions[i] = Some(j);
+                (&old[i], container.at(i))
+            });
+            self.node(prior, node, &to.at(j));
+        }
+        let Some(from) = from else { return };
+        // Reanchor deleted paragraphs immediately before their next survivor,
+        // including the boundary after the last element of a nested container.
+        let mut next = new.len();
+        let mut destinations = vec![next; old.len()];
+        for (i, position) in positions.iter().enumerate().rev() {
+            next = position.unwrap_or(next);
+            destinations[i] = next;
+        }
+        for (i, node) in old.iter().enumerate() {
+            let before = from.at(i);
+            let after = to.at(destinations[i]);
+            self.move_boundary(&before, &after);
+            if positions[i].is_none()
+                && let Some(author) = self.author
+                && node["runs"].is_array()
+                && let Some(original) = self.original(node, &before)
+            {
+                let mut mark = new_mark(RevisionKind::Delete, &after, author);
+                mark.paragraph = Some(ParagraphRevision::Deleted(original));
+                self.output.push(mark);
+            }
+        }
+        self.move_boundary(&from.at(old.len()), &to.at(new.len()));
+    }
+
+    fn move_boundary(&mut self, before: &Address, after: &Address) {
+        if let Some(mut marks) = self.removed.remove(before) {
+            for mark in &mut marks {
+                after.place(mark);
+            }
+            self.output.extend(marks);
+        }
+    }
+
+    fn original(&mut self, node: &Value, address: &Address) -> Option<Value> {
+        let prior = self.marks.remove(address).unwrap_or_default();
+        if prior
+            .iter()
+            .any(|m| matches!(m.paragraph, Some(ParagraphRevision::Inserted)))
+        {
+            return None;
+        }
+        let mut original = node.clone();
+        let runs = node["runs"].as_array()?;
+        if prior.iter().any(|mark| mark.paragraph.is_none()) {
+            original["runs"] = Value::Array(original_runs(runs, &prior));
+        }
+        if node["children"].is_array() {
+            let mut children = Vec::new();
+            let items = array(node, "children");
+            for i in 0..=items.len() {
+                let child = Container::List(address).at(i);
+                for mark in self.removed.remove(&child).into_iter().flatten() {
+                    if let Some(ParagraphRevision::Deleted(snapshot)) = mark.paragraph {
+                        children.push(snapshot);
+                    }
+                }
+                if let Some(item) = items.get(i)
+                    && let Some(item) = self.original(item, &child)
+                {
+                    children.push(item);
+                }
+            }
+            original["children"] = children.into();
+        }
+        Some(original)
+    }
+
+    fn node(&mut self, prior: Option<(&Value, Address)>, node: &Value, address: &Address) {
+        let old = prior.as_ref().map_or(&Value::Null, |(old, _)| *old);
+        let from = prior.as_ref().map(|(_, addr)| addr);
+        let mut marks = from
+            .and_then(|addr| self.marks.remove(addr))
+            .unwrap_or_default();
+        for mark in &mut marks {
+            address.place(mark);
+        }
+        if let Some(runs) = node["runs"].as_array() {
+            if from.is_none()
+                && let Some(author) = self.author
+            {
+                let mut mark = new_mark(RevisionKind::Insert, address, author);
+                mark.paragraph = Some(ParagraphRevision::Inserted);
+                marks.push(mark);
+            }
+            if old["runs"].as_array() != Some(runs) {
+                let before = extract_run_text(array(old, "runs"));
+                let after = extract_run_text(runs);
+                if before != after {
+                    let parts = revision_text_parts(&before, &marks.iter().collect::<Vec<_>>());
+                    let placed: HashSet<_> =
+                        parts.iter().filter_map(|(_, m)| m.map(|m| m.id)).collect();
+                    self.output.extend(changed_paragraph(
+                        &before,
+                        array(old, "runs"),
+                        &after,
+                        parts,
+                        self.author,
+                        address,
+                    ));
+                    // Old records with no usable offset still retain their metadata.
+                    marks.retain(|m| {
+                        m.paragraph.is_some() || (m.offset.is_none() && !placed.contains(&m.id))
+                    });
+                    for separator in marks
+                        .iter_mut()
+                        .filter(|m| matches!(m.paragraph, Some(ParagraphRevision::Separator)))
+                    {
+                        separator.offset = Some(after.chars().count());
+                    }
+                }
+            }
+        }
+        self.output.extend(marks);
+        for field in ["items", "children"] {
+            if node[field].is_array() {
+                self.sequence(
+                    array(old, field),
+                    from.map(Container::List),
+                    array(node, field),
+                    Container::List(address),
+                );
+            }
+        }
+        if node["type"] == "Blockquote" {
+            self.sequence(
+                array(old, "blocks"),
+                from.map(Container::Quote),
+                array(node, "blocks"),
+                Container::Quote(address),
+            );
+        }
+        if node["type"] == "Table" {
+            self.table(old, from, node, address);
+        }
+    }
+
+    fn table(&mut self, old: &Value, from: Option<&Address>, new: &Value, to: &Address) {
+        let rows = array(new, "rows");
+        let old_rows = array(old, "rows");
+        for (row, old_row) in pair_siblings(old_rows, rows, Siblings::Rows)
+            .into_iter()
+            .enumerate()
+        {
+            let cells = array(&rows[row], "cells");
+            let old_cells = old_row.map_or(&[][..], |r| array(&old_rows[r], "cells"));
+            for (cell, old_cell) in pair_siblings(old_cells, cells, Siblings::Cells)
+                .into_iter()
+                .enumerate()
+            {
+                let before = old_cell.map_or(&[][..], |c| array(&old_cells[c], "blocks"));
+                let origin = from
+                    .zip(old_row)
+                    .zip(old_cell)
+                    .map(|((p, r), c)| Container::Cell(p, r, c));
+                self.sequence(
+                    before,
+                    origin,
+                    array(&cells[cell], "blocks"),
+                    Container::Cell(to, row, cell),
+                );
+            }
+        }
+    }
+}
+
+/// Track changes within native Writer paragraphs. Previous ranges follow
+/// surviving blocks and list items even while tracking is switched off.
 pub fn track_text_changes(base: &Value, next: &mut Value, author: Option<&str>) {
     let previous = base
         .pointer("/professional/revisions")
@@ -189,152 +647,37 @@ pub fn track_text_changes(base: &Value, next: &mut Value, author: Option<&str>) 
     let (Some(old), Some(new)) = (base["body"].as_array(), next["body"].as_array()) else {
         return;
     };
-    let old_ids: HashMap<_, _> = old
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| Some((b["id"].as_str()?, i)))
-        .collect();
-    let new_ids: std::collections::HashSet<_> =
-        new.iter().filter_map(|b| b["id"].as_str()).collect();
-    let mut by_block = HashMap::<usize, Vec<DocumentRevision>>::new();
-    let mut removed_at = HashMap::<usize, Vec<DocumentRevision>>::new();
-    for value in previous.into_iter().flatten() {
-        let Ok(mark) = serde_json::from_value::<DocumentRevision>(value.clone()) else {
+    let mut tracker = Tracker {
+        author,
+        marks: HashMap::new(),
+        removed: HashMap::new(),
+        output: Vec::new(),
+    };
+    for raw in previous.into_iter().flatten() {
+        let Ok(mark) = serde_json::from_value::<DocumentRevision>(raw.clone()) else {
             return;
         };
-        if matches!(mark.paragraph, Some(ParagraphRevision::Deleted(_))) {
-            removed_at.entry(mark.block_index).or_default().push(mark);
-        } else {
-            by_block.entry(mark.block_index).or_default().push(mark);
-        }
-    }
-    let mut output = Vec::new();
-    let mut positions = vec![None; old.len()];
-    for (index, block) in new.iter().enumerate() {
-        let old_index = match block["id"].as_str() {
-            Some(id) => old_ids.get(id).copied().or_else(|| {
-                // A whole-surface replacement can generate a fresh identity
-                // for an existing paragraph at the same position.
-                old.get(index)
-                    .filter(|old| {
-                        old["runs"].is_array()
-                            && block["runs"].is_array()
-                            && old["id"].as_str().is_some_and(|key| !new_ids.contains(key))
-                    })
-                    .map(|_| index)
-            }),
-            None => (index < old.len()).then_some(index),
+        let address = Address {
+            block: mark.block_index,
+            path: mark.path.clone(),
         };
-        if let Some(position) = old_index.and_then(|i| positions.get_mut(i)) {
-            *position = Some(index);
-        }
-        let mut prior = old_index
-            .and_then(|i| by_block.remove(&i))
-            .unwrap_or_default();
-        let previous_runs = old_index
-            .and_then(|i| old.get(i))
-            .and_then(|b| b["runs"].as_array());
-        let next_runs = block["runs"].as_array();
-        if old_index.is_none()
-            && next_runs.is_some()
-            && let Some(author) = author
-        {
-            let mut paragraph = new_mark(RevisionKind::Insert, index, author);
-            paragraph.paragraph = Some(ParagraphRevision::Inserted);
-            prior.push(paragraph);
-        }
-        for mark in &mut prior {
-            mark.block_index = index;
-        }
-        if next_runs != previous_runs
-            && let Some(runs) = next_runs
-        {
-            let before = previous_runs
-                .map(|runs| extract_run_text(runs))
-                .unwrap_or_default();
-            let after = extract_run_text(runs);
-            if before != after {
-                let parts = revision_text_parts(&before, &prior.iter().collect::<Vec<_>>());
-                // Some legacy records contain an entire former document with
-                // no usable character address. Preserve their native metadata
-                // without inventing a location or duplicating visible text.
-                let placed = parts
-                    .iter()
-                    .filter_map(|(_, mark)| mark.map(|mark| mark.id))
-                    .collect::<std::collections::HashSet<_>>();
-                output.extend(changed_paragraph(&before, &after, parts, author, index));
-                prior.retain(|mark| {
-                    mark.paragraph.is_some()
-                        || (mark.offset.is_none() && !placed.contains(&mark.id))
-                });
-            }
-        }
-        output.extend(prior);
+        let index = if matches!(mark.paragraph, Some(ParagraphRevision::Deleted(_))) {
+            &mut tracker.removed
+        } else {
+            &mut tracker.marks
+        };
+        index.entry(address).or_default().push(mark);
     }
-    // Keep removed paragraphs in their original relative order at the next
-    // surviving block, including after the final paragraph.
-    let mut destination = new.len();
-    let mut destinations = vec![new.len(); old.len()];
-    for (i, &position) in positions.iter().enumerate().rev() {
-        destination = position.unwrap_or(destination);
-        destinations[i] = destination;
-    }
-    for (old_i, block) in old.iter().enumerate() {
-        let index = destinations[old_i];
-        output.extend(
-            removed_at
-                .remove(&old_i)
-                .into_iter()
-                .flatten()
-                .map(|mut mark| {
-                    mark.block_index = index;
-                    mark
-                }),
-        );
-        if positions[old_i].is_none()
-            && let Some(author) = author
-            && let Some(runs) = block["runs"].as_array()
-        {
-            let prior = by_block.remove(&old_i).unwrap_or_default();
-            if prior
-                .iter()
-                .any(|mark| matches!(mark.paragraph, Some(ParagraphRevision::Inserted)))
-            {
-                continue;
-            }
-            let text = extract_run_text(runs);
-            let original = revision_text_parts(&text, &prior.iter().collect::<Vec<_>>())
-                .into_iter()
-                .filter(|(_, mark)| mark.is_none_or(|mark| mark.kind == RevisionKind::Delete))
-                .map(|(part, _)| part)
-                .collect::<String>();
-            let mut removed = block.clone();
-            if original != text {
-                removed["runs"] = Value::Array(replace_writer_runs(runs, &original));
-            }
-            let mut mark = new_mark(RevisionKind::Delete, index, author);
-            mark.paragraph = Some(ParagraphRevision::Deleted(removed));
-            output.push(mark);
-        }
-    }
-    output.extend(
-        removed_at
-            .remove(&old.len())
-            .into_iter()
-            .flatten()
-            .map(|mut mark| {
-                mark.block_index = new.len();
-                mark
-            }),
-    );
-    if (!output.is_empty() || previous.is_some_and(|values| !values.is_empty()))
-        && let Some(object) = next.as_object_mut()
-    {
+    tracker.sequence(old, Some(Container::Body), new, Container::Body);
+    if !tracker.output.is_empty() || previous.is_some_and(|p| !p.is_empty()) {
+        let Some(object) = next.as_object_mut() else {
+            return;
+        };
         let properties = object
             .entry("professional")
             .or_insert_with(|| serde_json::json!({}));
         if let Some(properties) = properties.as_object_mut() {
-            properties.insert("revisions".into(), serde_json::json!(output));
+            properties.insert("revisions".into(), serde_json::json!(tracker.output));
         }
     }
 }
@@ -395,6 +738,12 @@ mod tests {
         let mut raw = json!({"id":Uuid::new_v4(),"author":"old","timestamp":"2026-10-01T10:00:00Z",
             "block_index":0,"kind":"Insert","text":"whole\nold document"});
         let malformed_history: DocumentRevision = serde_json::from_value(raw.clone()).unwrap();
+        assert!(malformed_history.timestamp.is_some());
+        let mut undated = raw.clone();
+        undated.as_object_mut().unwrap().remove("timestamp");
+        let undated: DocumentRevision = serde_json::from_value(undated).unwrap();
+        assert!(undated.timestamp.is_none());
+        assert!(serde_json::json!(undated).get("timestamp").is_none());
         let parts = revision_text_parts("whole", &[&malformed_history]);
         assert_eq!(
             parts.iter().map(|(piece, _)| *piece).collect::<String>(),
@@ -432,5 +781,221 @@ mod tests {
             panic!("expected removed paragraph")
         };
         assert_eq!(original["runs"][0]["text"], "Al");
+    }
+
+    fn para(id: &str, text: &str) -> Value {
+        json!({"id":id,"type":"Paragraph","runs":[{"text":text}]})
+    }
+
+    fn item(text: &str, children: Vec<Value>) -> Value {
+        json!({"runs":[{"text":text}],"children":children})
+    }
+
+    fn marks(doc: &Value) -> Vec<DocumentRevision> {
+        serde_json::from_value(doc["professional"]["revisions"].clone()).unwrap()
+    }
+
+    #[test]
+    fn nested_edits_survive_row_cell_block_and_list_item_insertions() {
+        let list = json!({"type":"List","id":"list","items":[item("same",vec![]),
+            item("parent",vec![item("同🙂",vec![])])]});
+        let quote = json!({"type":"Blockquote","id":"quote","blocks":[list]});
+        let table = json!({"type":"Table","id":"table","rows":[{"cells":[
+            {"blocks":[para("left","同🙂")]},{"blocks":[para("first","同🙂"),quote]}
+        ]}]});
+        let original = json!({"body":[table]});
+        let mut edited = original.clone();
+        let route = "/body/0/rows/0/cells/1/blocks/1/blocks/0/items/1/children/0/runs/0/text";
+        *edited.pointer_mut(route).unwrap() = json!("同🌿🙂");
+        track_text_changes(&original, &mut edited, Some("Li"));
+        let [first]: [DocumentRevision; 1] = marks(&edited).try_into().unwrap();
+        let mut moved = edited.clone();
+        let cell = &mut moved["body"][0]["rows"][0]["cells"][1];
+        let list = &mut cell["blocks"][1]["blocks"][0];
+        list["items"][1]["children"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, item("new child", vec![]));
+        list["items"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, item("new item", vec![]));
+        cell["blocks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, para("preface", "preface"));
+        let table = &mut moved["body"][0];
+        table["rows"][0]["cells"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"blocks":[para("side","side")]}));
+        table["rows"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"cells":[{"blocks":[para("above","above")]}]}));
+        moved["body"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, para("intro", "intro"));
+        track_text_changes(&edited, &mut moved, None);
+        let [mark]: [DocumentRevision; 1] = marks(&moved).try_into().unwrap();
+        assert_eq!(
+            (mark.id, &mark.author, mark.timestamp),
+            (first.id, &first.author, first.timestamp)
+        );
+        assert_eq!(
+            (mark.block_index, mark.offset, mark.text.as_str()),
+            (1, Some(1), "🌿")
+        );
+        assert_eq!(
+            mark.path,
+            [
+                RevisionPathStep::TableCell {
+                    row: 1,
+                    cell: 2,
+                    block: 2
+                },
+                RevisionPathStep::Blockquote { block: 0 },
+                RevisionPathStep::ListItem { index: 2 },
+                RevisionPathStep::ListItem { index: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn multiple_edits_in_one_cell_keep_original_unicode_and_deleted_run_styles() {
+        let original = json!({"body":[{"type":"Table","id":"t","rows":[{"cells":[{"blocks":[
+            para("untouched","red🙂"),{"id":"p","type":"Paragraph","runs":[{"text":"red","bold":true},{"text":"🙂","color":"#dd0000"}]}
+        ]}]}]}]});
+        let path = "/body/0/rows/0/cells/0/blocks/1/runs";
+        let mut doc = original;
+        let mut delete_id = None;
+        for (text, author) in [("r", "A"), ("r绿", "B"), ("r绿蓝", "B"), ("r蓝", "C")] {
+            let mut next = doc.clone();
+            *next.pointer_mut(path).unwrap() = json!([{"text":text}]);
+            track_text_changes(&doc, &mut next, Some(author));
+            let revisions = marks(&next);
+            assert!(revisions.iter().all(|m| m.block_index == 0
+                && m.path
+                    == [RevisionPathStep::TableCell {
+                        row: 0,
+                        cell: 0,
+                        block: 1
+                    }]));
+            let deletion = revisions
+                .iter()
+                .find(|m| m.kind == RevisionKind::Delete)
+                .unwrap();
+            assert_eq!(deletion.text, "ed🙂");
+            assert_eq!(deletion.author, "A");
+            assert_eq!(delete_id.get_or_insert(deletion.id), &deletion.id);
+            assert_eq!(deletion.deleted_runs.len(), 2);
+            assert_eq!(deletion.deleted_runs[0].text, "ed");
+            assert!(deletion.deleted_runs[0].bold);
+            assert_eq!(deletion.deleted_runs[1].color.as_deref(), Some("#dd0000"));
+            let parts = revision_text_parts(text, &revisions.iter().collect::<Vec<_>>());
+            let rejected = parts
+                .iter()
+                .filter(|(_, m)| m.is_none_or(|m| m.kind == RevisionKind::Delete))
+                .map(|(s, _)| *s)
+                .collect::<String>();
+            assert_eq!(rejected, "red🙂");
+            doc = next;
+        }
+    }
+
+    #[test]
+    fn removing_an_edited_list_parent_snapshots_its_original_styled_children() {
+        let mut initial = json!({"body":[{"id":"l","type":"List","items":[
+            item("parent",vec![item("A🙂",vec![]),item("second",vec![])]),item("tail",vec![])
+        ]}]});
+        initial["body"][0]["items"][0]["children"][0]["runs"] =
+            json!([{"text":"A"},{"text":"🙂","italic":true}]);
+        let mut edited = initial.clone();
+        edited["body"][0]["items"][0]["children"][0]["runs"] = json!([{"text":"AX"}]);
+        edited["body"][0]["items"][0]["children"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        track_text_changes(&initial, &mut edited, Some("A"));
+        let mut removed = edited.clone();
+        removed["body"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        track_text_changes(&edited, &mut removed, Some("B"));
+        let [mark]: [DocumentRevision; 1] = marks(&removed).try_into().unwrap();
+        assert_eq!(mark.path, [RevisionPathStep::ListItem { index: 0 }]);
+        let Some(ParagraphRevision::Deleted(snapshot)) = &mark.paragraph else {
+            panic!("missing original list item")
+        };
+        let children = snapshot["children"].as_array().unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(extract_run_text(array(&children[0], "runs")), "A🙂");
+        assert_eq!(children[0]["runs"][1]["italic"], true);
+        assert_eq!(children[1]["runs"][0]["text"], "second");
+        let mut shifted = removed.clone();
+        shifted["body"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, item("untracked", vec![]));
+        track_text_changes(&removed, &mut shifted, None);
+        let marks = marks(&shifted);
+        assert_eq!(marks[0].id, mark.id);
+        assert_eq!(marks[0].path, [RevisionPathStep::ListItem { index: 1 }]);
+    }
+
+    #[test]
+    fn repeated_list_text_keeps_the_revision_on_the_correct_sibling() {
+        let source =
+            json!({"body":[{"type":"List","id":"l","items":[item("A",vec![]),item("",vec![])]}]});
+        let mut marked = source.clone();
+        marked["body"][0]["items"][1]["runs"][0]["text"] = json!("A");
+        track_text_changes(&source, &mut marked, Some("A"));
+        let original = marks(&marked).pop().unwrap();
+        let mut next = marked.clone();
+        next["body"][0]["items"][0]["runs"][0]["text"] = json!("B");
+        track_text_changes(&marked, &mut next, Some("B"));
+        let all = marks(&next);
+        let prior = all.iter().find(|m| m.id == original.id).unwrap();
+        assert_eq!(prior.path, [RevisionPathStep::ListItem { index: 1 }]);
+        assert!(
+            all.iter()
+                .filter(|m| m.author == "B")
+                .all(|m| m.path == [RevisionPathStep::ListItem { index: 0 }])
+        );
+    }
+
+    #[test]
+    fn an_imported_break_follows_its_left_paragraph_with_original_metadata() {
+        let id = Uuid::new_v4();
+        let old = json!({"body":[{"id":"l","type":"List","items":[item("left",vec![]),item("right",vec![])]}],
+            "professional":{"revisions":[{"id":id,"author":"original","block_index":0,
+                "path":[{"ListItem":{"index":0}}],"offset":4,"paragraph":"Separator","kind":"Delete","text":""}]}});
+        let mut edited = old.clone();
+        edited["body"][0]["items"][0]["runs"][0]["text"] = json!("edited");
+        track_text_changes(&old, &mut edited, Some("current"));
+        let separator_offset =
+            |doc: &Value| marks(doc).into_iter().find(|m| m.id == id).unwrap().offset;
+        assert_eq!(separator_offset(&edited), Some(6));
+        let mut untracked = edited.clone();
+        untracked["body"][0]["items"][0]["runs"][0]["text"] = json!("🙂");
+        track_text_changes(&edited, &mut untracked, None);
+        assert_eq!(separator_offset(&untracked), Some(1));
+        let mut shifted = untracked.clone();
+        shifted["body"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, item("other", vec![]));
+        track_text_changes(&untracked, &mut shifted, None);
+        let marks = marks(&shifted);
+        let separator = marks
+            .iter()
+            .find(|m| matches!(m.paragraph, Some(ParagraphRevision::Separator)))
+            .unwrap();
+        assert_eq!(separator.id, id);
+        assert_eq!(separator.author, "original");
+        assert!(separator.timestamp.is_none());
+        assert_eq!(separator.path, [RevisionPathStep::ListItem { index: 1 }]);
     }
 }

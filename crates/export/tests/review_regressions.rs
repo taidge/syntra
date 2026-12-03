@@ -13,6 +13,53 @@ fn part(bytes: &[u8], name: &str) -> String {
 }
 
 #[test]
+fn writer_revision_in_a_merged_table_uses_the_owning_cell_and_list_level() {
+    use serde_json::json;
+    use syntra_doc_engine::writer::{WriterDocument, track_text_changes};
+    use syntra_export::docx::writer_to_docx;
+    use uuid::Uuid;
+
+    let list = json!({
+        "type": "List", "id": Uuid::new_v4(), "ordered": true, "items": [{
+            "runs": [{"text":"Parent"}], "children": [{
+                "runs": [{"text":"同じ"}, {"text":"同じ", "bold": true}], "children": []
+            }]
+        }]
+    });
+    let mut doc = serde_json::to_value(WriterDocument::new("Nested revisions".into())).unwrap();
+    doc["body"] = json!([{
+        "type":"Table", "id":Uuid::new_v4(), "column_widths":[], "rows":[
+            {"cells":[{"col_span":2, "row_span":2, "blocks":[]}]},
+            {"cells":[{"col_span":1, "row_span":1, "blocks":[list]}]}
+        ]
+    }]);
+    let mut edited = doc.clone();
+    edited["body"][0]["rows"][1]["cells"][0]["blocks"][0]["items"][0]["children"][0]["runs"][1]["text"] =
+        json!("同じ字");
+    track_text_changes(&doc, &mut edited, Some("Nested reviewer"));
+    let bytes = writer_to_docx(&serde_json::from_value(edited).unwrap()).unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    let (before, insertion) = xml.split_once("<w:ins ").expect("inserted text");
+    assert_eq!(
+        before.matches("<w:tc>").count(),
+        3,
+        "skip the merge continuation"
+    );
+    assert!(
+        before
+            .rsplit_once("<w:p>")
+            .unwrap()
+            .1
+            .contains("<w:ilvl w:val=\"1\"")
+    );
+    assert_eq!(xml.matches("<w:ins ").count(), 1);
+    let change = insertion.split_once("</w:ins>").unwrap().0;
+    assert!(change.contains("w:author=\"Nested reviewer\""));
+    assert!(change.contains("<w:b/>"));
+    assert!(change.contains(">字</w:t>"));
+}
+
+#[test]
 fn functional_saved_workbook_csv_recalculates_lazy_conditions_and_lookup_dependencies() {
     let mut book = Workbook::new("Lazy formulas".into());
     let sheet = &mut book.sheets[0];
