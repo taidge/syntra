@@ -42,6 +42,26 @@ fn replace(bytes: &[u8], path: &str, value: &str) -> Vec<u8> {
     output.finish().unwrap().into_inner()
 }
 #[test]
+fn xlsx_preserves_custom_height_on_an_otherwise_empty_row() {
+    let mut book = Workbook::new("Row heights".into());
+    let last = CellRef::WORKSHEET_ROWS - 1;
+    book.sheets[0].row_heights.insert(last, 64.0);
+    for populated in [false, true] {
+        if populated {
+            book.sheets[0].set_cell(0, 0, CellValue::Number(1.0));
+        }
+        let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+        let path = "xl/worksheets/sheet1.xml";
+        let xml = part(&bytes, path);
+        assert_eq!(xml.matches("<row ").count(), 1 + usize::from(populated));
+        assert_eq!(xml.matches("<c ").count(), usize::from(populated));
+        let standard = replace(&bytes, path, &xml);
+        let imported = syntra_export::xlsx::xlsx_to_workbook(&standard).unwrap();
+        assert_eq!(imported.sheets[0].row_heights.get(&last), Some(&64.0));
+    }
+}
+
+#[test]
 fn external_xlsx_imports_styles_dimensions_names_validations_chart_and_simple_pivot() {
     let bytes = include_bytes!("fixtures/external-rich.xlsx");
     let mut book = syntra_export::xlsx::xlsx_to_workbook(bytes).unwrap();

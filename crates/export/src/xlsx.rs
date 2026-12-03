@@ -605,9 +605,14 @@ fn sheet_to_xml(
     }
     xml.push_str("<sheetData>");
 
-    if !sheet.cells.is_empty() {
-        // Enumerate occupied coordinates: a distant single cell is still O(1).
+    if !sheet.cells.is_empty() || !sheet.row_heights.is_empty() {
+        // Only stored cells and explicitly sized rows need worksheet elements.
         let mut rows: BTreeMap<u32, Vec<(u32, &Cell)>> = BTreeMap::new();
+        for (&row, &height) in &sheet.row_heights {
+            if row < CellRef::WORKSHEET_ROWS && height.is_finite() && height >= 0.0 {
+                rows.entry(row).or_default();
+            }
+        }
         for (reference, cell) in &sheet.cells {
             stats.worksheet_grouping_cell_visits += 1;
             rows.entry(reference.row)
@@ -619,7 +624,7 @@ fn sheet_to_xml(
             let height = sheet
                 .row_heights
                 .get(&row)
-                .filter(|height| height.is_finite())
+                .filter(|height| height.is_finite() && **height >= 0.0)
                 .map(|height| format!(" ht=\"{}\" customHeight=\"1\"", height * 0.75))
                 .unwrap_or_default();
             xml.push_str(&format!("<row r=\"{}\"{height}>", row + 1)); // 1-based row number
