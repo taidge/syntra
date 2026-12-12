@@ -36,22 +36,7 @@ pub async fn check_room_access(
         .optional()
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    match member {
-        Some(role) => {
-            let allowed = match required_role {
-                "viewer" => true,
-                "editor" => role == "owner" || role == "editor" || role == "admin",
-                "admin" => role == "owner" || role == "admin",
-                _ => false,
-            };
-            if allowed {
-                Ok(())
-            } else {
-                Err(AppError::Forbidden("Insufficient room permissions".into()))
-            }
-        }
-        None => Err(AppError::Forbidden("Not a member of this room".into())),
-    }
+    crate::services::room_access::require_membership(member.as_deref(), required_role)
 }
 
 /// Native owner/room rights are required when delegating access or operating

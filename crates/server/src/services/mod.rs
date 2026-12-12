@@ -15,6 +15,7 @@ pub mod password_crypto;
 pub mod pdf_renderer;
 pub mod pdf_resources;
 pub mod persistence;
+pub(crate) mod room_access;
 pub mod s3_storage;
 pub mod storage;
 pub mod tenancy;

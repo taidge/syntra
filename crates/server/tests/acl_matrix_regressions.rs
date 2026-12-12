@@ -239,6 +239,48 @@ async fn canonical_room_acl_matrix_covers_rest_and_wopi_without_creator_bypass()
         .await
         .unwrap();
     assert_eq!(removed.status(), 200);
+    // Both entry points must read the current membership, including the
+    // creator's revocation. No role may satisfy a misspelled requirement.
+    for (registration, expected) in [
+        (&owner_registration, [true, true, true, false]),
+        (&editor_registration, [true, true, false, false]),
+        (&viewer_registration, [true, false, false, false]),
+        (&creator_registration, [false, false, false, false]),
+    ] {
+        let id = registration["data"]["user"]["id"].as_str().unwrap();
+        for (required, allowed) in ["viewer", "editor", "admin", "unknown"]
+            .into_iter()
+            .zip(expected)
+        {
+            let read = syntra_server::handlers::access::check_room_access(
+                &mut server.db.clone(),
+                id,
+                room_id,
+                required,
+            )
+            .await;
+            let room = room_id.to_owned();
+            let user = id.to_owned();
+            let write = server
+                .db
+                .run(move |conn| {
+                    conn.transaction(|conn| {
+                        syntra_server::services::persistence::authorize_room(
+                            conn, &room, &user, required,
+                        )
+                    })
+                })
+                .await;
+            for result in [read, write] {
+                match result {
+                    Ok(()) if allowed => (),
+                    Err(syntra_core::error::AppError::Forbidden(_)) if !allowed => (),
+                    other => panic!("user={id} required={required} allowed={allowed}: {other:?}"),
+                }
+            }
+        }
+    }
+
     matrix
         .expect(
             "removed creator",
