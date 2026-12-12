@@ -107,6 +107,39 @@ fn independent_pptx_retains_table_and_chart_semantics() {
 }
 
 #[test]
+fn editable_text_roles_survive_pptx_without_the_custom_model() {
+    use syntra_doc_engine::slides::TextBoxRole::{Body, Other, Title};
+
+    let mut deck = Presentation::new("Editable placeholders".into());
+    let slide = &mut deck.slides[0];
+    // Arrange the boxes out of title/body order to rule out positional inference.
+    let boxes = [
+        (Other, "Footer", 410.),
+        (Body, "Actual body", 90.),
+        (Title, "Actual title", 20.),
+    ];
+    for (role, text, y) in boxes {
+        slide.add_text_box(20., y, 400., 40., text);
+        let Some(SlideElement::TextBox(tb)) = slide.elements.last_mut() else {
+            panic!("missing text box");
+        };
+        tb.role = Some(role);
+    }
+
+    let bytes = syntra_export::pptx::presentation_to_pptx(&deck).unwrap();
+    let reopened = syntra_export::pptx::pptx_to_presentation(&native_parts_only(&bytes)).unwrap();
+    let elements = &reopened.slides[0].elements;
+    assert_eq!(elements.len(), boxes.len());
+    for (element, (role, text, _)) in elements.iter().zip(boxes) {
+        let SlideElement::TextBox(tb) = element else {
+            panic!("expected an editable text box");
+        };
+        assert_eq!(tb.content[0].text, text);
+        assert_eq!(tb.role, Some(role), "{text}");
+    }
+}
+
+#[test]
 fn native_pptx_roundtrip_does_not_depend_on_custom_model() {
     let model = syntra_export::pptx::pptx_to_presentation(FIXTURE).unwrap();
     let exported = syntra_export::pptx::presentation_to_pptx(&model).unwrap();
