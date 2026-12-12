@@ -104,7 +104,8 @@ pub(super) async fn export_content(
         // Perform the export based on doc type and format.
         match (&doc_type, &export_format) {
             (_, ExportFormat::Pdf) => {
-                let printable = syntra_export::pdf::document_to_print_html(&content, &doc_type_str)?;
+                let printable =
+                    syntra_export::pdf::document_to_print_html(&content, &doc_type_str)?;
                 crate::services::pdf_renderer::render(&printable.html)
             }
             (DocumentType::Writer, ExportFormat::Html) => {
@@ -135,12 +136,7 @@ pub(super) async fn export_content(
                     Ok(mut wb) => {
                         wb.recalculate();
                         if let Some(sheet) = wb.sheets.first() {
-                            let rows = sheet.cells.keys().map(|r| u64::from(r.row) + 1).max().unwrap_or(1);
-                            let cols = sheet.cells.keys().map(|r| u64::from(r.col) + 1).max().unwrap_or(1);
-                            if rows.checked_mul(cols).is_none_or(|cells| cells > 5_000_000) {
-                                return Err("CSV output exceeds dense cell budget; use XLSX for sparse workbooks".into());
-                            }
-                            let csv = syntra_export::csv::sheet_to_csv(sheet);
+                            let csv = syntra_export::csv::sheet_to_csv(sheet)?;
                             Ok(csv.into_bytes())
                         } else {
                             Ok(Vec::new())
@@ -160,7 +156,7 @@ pub(super) async fn export_content(
                     Ok(mut wb) => {
                         wb.recalculate();
                         syntra_export::xlsx::workbook_to_xlsx(&wb)
-                    },
+                    }
                     Err(e) => Err(format!("Failed to parse workbook: {e}")),
                 }
             }
