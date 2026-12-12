@@ -151,11 +151,14 @@ jobs:
         run: ./scripts/test-e2e.ps1 -SkipBuild -Project api-tests
       - name: Run browser tests
         shell: pwsh
-        run: ./scripts/test-e2e.ps1 -SkipBuild -Project ui-tests
+        # Use the installed Chrome package for sandboxed server-side printing.
+        # The Chromium snap launcher cannot reliably share the server's temp files.
+        run: ./scripts/test-e2e.ps1 -SkipBuild -Project ui-tests -PdfBrowser google-chrome
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: playwright-report
           path: |
             ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/playwright/
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/server.*.log
           retention-days: 7
