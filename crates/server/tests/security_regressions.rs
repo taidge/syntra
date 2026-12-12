@@ -152,7 +152,7 @@ async fn default_csp_only_allows_known_shell_scripts_and_wasm_compilation() {
     assert!(!script.contains("'unsafe-inline'"));
     assert!(!script.contains("'unsafe-eval'"));
     assert!(script.contains("'wasm-unsafe-eval'"));
-    assert_eq!(script.matches("'sha256-").count(), 2);
+    assert_eq!(script.matches("'sha256-").count(), 1);
     assert!(!script.contains("'nonce-"));
     assert!(policy.contains("style-src 'self' 'unsafe-inline'"));
 }
