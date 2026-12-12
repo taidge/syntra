@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 import { registerUser, authHeaders, createDocument, uniqueEmail, uniqueUsername } from './helpers';
 
@@ -78,7 +79,17 @@ test.describe('Documents API @api', () => {
     const { body: created } = await createDocument(request, token, 'Test Doc', 'writer');
     const docId = created.data.id;
 
-    const newContent = { blocks: [{ type: 'Paragraph', text: 'Hello World' }] };
+    const newContent = {
+      ...created.data.content,
+      body: [{
+        type: 'Paragraph',
+        id: randomUUID(),
+        runs: [{ text: 'Hello World' }],
+        alignment: 'Left',
+        indent_level: 0,
+        spacing: { before: 0, after: 8, line_height: 1.15 },
+      }],
+    };
     const response = await request.put(`/api/v1/documents/${docId}`, {
       headers: authHeaders(token),
       data: { content: newContent, expected_version: 1 },
@@ -93,17 +104,24 @@ test.describe('Documents API @api', () => {
     });
     const getBody = await getResp.json();
     expect(getBody.data.content).toEqual(newContent);
+
+    const exported = await request.post(`/api/v1/documents/${docId}/export/html`, {
+      headers: authHeaders(token),
+    });
+    expect(exported.status()).toBe(200);
+    expect(await exported.text()).toContain('Hello World');
   });
 
   test('should create version on update', async ({ request }) => {
     const { body: created } = await createDocument(request, token, 'Test Doc', 'writer');
     const docId = created.data.id;
 
-    // Update document to trigger version snapshot
-    await request.put(`/api/v1/documents/${docId}`, {
+    const update = await request.put(`/api/v1/documents/${docId}`, {
       headers: authHeaders(token),
-      data: { content: { text: 'Version 2' }, expected_version: 1 },
+      data: { content: { ...created.data.content, title: 'Version 2' }, expected_version: 1 },
     });
+
+    expect(update.status()).toBe(200);
 
     // List versions
     const response = await request.get(`/api/v1/documents/${docId}/versions`, {
