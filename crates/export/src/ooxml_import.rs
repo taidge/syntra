@@ -328,21 +328,33 @@ pub fn text(node: &Node, name: &str) -> String {
 
 /// Count serialized bytes without allocating a second model-sized buffer.
 pub fn model_budget(model: &impl serde::Serialize) -> Result<(), String> {
-    struct Budget(usize);
-    impl std::io::Write for Budget {
+    write_model(model, std::io::sink())
+}
+
+/// Bound serialization before expanding any workbook or presentation parts.
+pub(crate) fn write_model(
+    model: &impl serde::Serialize,
+    output: impl std::io::Write,
+) -> Result<(), String> {
+    struct Budget<W>(usize, W);
+    impl<W: std::io::Write> std::io::Write for Budget<W> {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if bytes.len() > self.0 {
                 return Err(std::io::Error::other(
                     "Imported model exceeds document content budget",
                 ));
             }
-            self.0 -= bytes.len();
-            Ok(bytes.len())
+            let written = self.1.write(bytes)?;
+            self.0 -= written;
+            Ok(written)
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            self.1.flush()
         }
     }
-    serde_json::to_writer(Budget(syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES), model)
-        .map_err(|e| e.to_string())
+    serde_json::to_writer(
+        Budget(syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES, output),
+        model,
+    )
+    .map_err(|e| e.to_string())
 }

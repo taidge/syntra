@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 #[cfg(test)]
 use std::io::Read;
-use std::io::{Cursor, Seek, Write};
+use std::io::{Cursor, Write};
 
+use crate::native_package::PackageWriter;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use syntra_doc_engine::slides::{
@@ -17,7 +18,6 @@ use syntra_doc_engine::slides::{
 };
 use uuid::Uuid;
 use zip::ZipArchive;
-use zip::write::{SimpleFileOptions, ZipWriter};
 
 #[path = "pptx_chart_style.rs"]
 mod chart_style;
@@ -48,7 +48,7 @@ struct SlideResources {
 /// Convert a [`Presentation`] to a `.pptx` byte vector (ZIP archive with Open XML).
 pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
     table_export::validate_tables(pres)?;
-    crate::ooxml_import::model_budget(pres)?;
+    let mut zip = PackageWriter::new(pres)?;
     let to_emu = |pixels: f32| -> Result<i64, String> {
         if !pixels.is_finite() || pixels <= 0.0 || pixels > 100_000.0 {
             return Err("Unsupported presentation page dimensions".into());
@@ -58,9 +58,6 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
     let slide_width = to_emu(pres.metadata.slide_width)?;
     let slide_height = to_emu(pres.metadata.slide_height)?;
 
-    let mut buf = Cursor::new(Vec::new());
-    let mut zip = ZipWriter::new(&mut buf);
-    let options = SimpleFileOptions::default();
     let mut media_index = 0usize;
     let mut chart_index = 0usize;
     let resources: Vec<SlideResources> = pres
@@ -70,8 +67,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
         .collect();
 
     // [Content_Types].xml
-    zip.start_file("[Content_Types].xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("[Content_Types].xml")?;
     let mut ct = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -109,8 +105,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
     write!(zip, "{}", ct).map_err(|e| e.to_string())?;
 
     // _rels/.rels
-    zip.start_file("_rels/.rels", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("_rels/.rels")?;
     write!(
         zip,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -121,8 +116,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())?;
 
     // ppt/_rels/presentation.xml.rels
-    zip.start_file("ppt/_rels/presentation.xml.rels", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("ppt/_rels/presentation.xml.rels")?;
     let mut rels = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
@@ -139,8 +133,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
     write!(zip, "{}", rels).map_err(|e| e.to_string())?;
 
     // ppt/presentation.xml
-    zip.start_file("ppt/presentation.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("ppt/presentation.xml")?;
     let mut p = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
@@ -157,33 +150,20 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
     p.push_str(&format!("\n  </p:sldIdLst>\n  <p:sldSz cx=\"{slide_width}\" cy=\"{slide_height}\" type=\"custom\"/>\n  <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\n</p:presentation>"));
     write!(zip, "{}", p).map_err(|e| e.to_string())?;
 
-    // Preserve the complete native model for lossless syntra round-trips.
-    // Office applications ignore this namespaced package part while rendering
-    // the standards-based shapes/media/chart parts below.
-    zip.start_file("customXml/syntra-presentation.json", options)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut zip, pres).map_err(|e| e.to_string())?;
-
-    zip.start_file("ppt/theme/theme1.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("ppt/theme/theme1.xml")?;
     write!(zip, "{}", theme_xml(pres)).map_err(|e| e.to_string())?;
 
-    zip.start_file("ppt/slideMasters/slideMaster1.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("ppt/slideMasters/slideMaster1.xml")?;
     write!(zip, "{}", slide_master_xml(pres)).map_err(|e| e.to_string())?;
-    zip.start_file("ppt/slideMasters/_rels/slideMaster1.xml.rels", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("ppt/slideMasters/_rels/slideMaster1.xml.rels")?;
     zip.write_all(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/><Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#.as_bytes()).map_err(|e| e.to_string())?;
-    zip.start_file("ppt/slideLayouts/slideLayout1.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("ppt/slideLayouts/slideLayout1.xml")?;
     write!(zip, "{}", slide_layout_xml()).map_err(|e| e.to_string())?;
-    zip.start_file("ppt/slideLayouts/_rels/slideLayout1.xml.rels", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("ppt/slideLayouts/_rels/slideLayout1.xml.rels")?;
     zip.write_all(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#.as_bytes()).map_err(|e| e.to_string())?;
 
     // docProps/core.xml — carries the title
-    zip.start_file("docProps/core.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("docProps/core.xml")?;
     write!(
         zip,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -196,8 +176,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
 
     // ppt/slides/slide{N}.xml
     for (i, (slide, slide_resources)) in pres.slides.iter().zip(resources.iter()).enumerate() {
-        zip.start_file(format!("ppt/slides/_rels/slide{}.xml.rels", i + 1), options)
-            .map_err(|e| e.to_string())?;
+        zip.start_file(format!("ppt/slides/_rels/slide{}.xml.rels", i + 1))?;
         write!(
             zip,
             "{}",
@@ -205,8 +184,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
         )
         .map_err(|e| e.to_string())?;
 
-        zip.start_file(format!("ppt/slides/slide{}.xml", i + 1), options)
-            .map_err(|e| e.to_string())?;
+        zip.start_file(format!("ppt/slides/slide{}.xml", i + 1))?;
         let xml = slide_to_xml(slide, slide_resources);
         if xml.len() as u64 > crate::ooxml::MAX_PART_BYTES {
             return Err("Native slide XML exceeds the Office part expansion budget".into());
@@ -214,8 +192,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
         write!(zip, "{}", xml).map_err(|e| e.to_string())?;
 
         if !slide.notes.is_empty() {
-            zip.start_file(format!("ppt/notesSlides/notesSlide{}.xml", i + 1), options)
-                .map_err(|e| e.to_string())?;
+            zip.start_file(format!("ppt/notesSlides/notesSlide{}.xml", i + 1))?;
             write!(zip, "{}", notes_slide_xml(&slide.notes)).map_err(|e| e.to_string())?;
         }
     }
@@ -227,18 +204,16 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
             .chain(slide_resources.videos.values())
         {
             if !media.bytes.is_empty() {
-                zip.start_file(format!("ppt/media/{}", media.file_name), options)
-                    .map_err(|e| e.to_string())?;
+                zip.start_file(format!("ppt/media/{}", media.file_name))?;
                 zip.write_all(&media.bytes).map_err(|e| e.to_string())?;
             }
         }
     }
     for (slide, slide_resources) in pres.slides.iter().zip(resources.iter()) {
-        write_chart_parts(&mut zip, options, &slide.elements, slide_resources)?;
+        write_chart_parts(&mut zip, &slide.elements, slide_resources)?;
     }
 
-    zip.finish().map_err(|e| e.to_string())?;
-    crate::native_package::seal(buf.into_inner(), "customXml/syntra-presentation.json")
+    zip.finish("customXml/syntra-presentation.json")
 }
 
 fn decode_data_url(url: &str) -> Option<(&'static str, Vec<u8>)> {
@@ -875,9 +850,8 @@ fn placeholder_box_to_xml(
     xml.push_str("</a:r></a:p></p:txBody></p:sp>");
 }
 
-fn write_chart_parts<W: Write + Seek>(
-    zip: &mut ZipWriter<W>,
-    options: SimpleFileOptions,
+fn write_chart_parts(
+    zip: &mut PackageWriter,
     elements: &[SlideElement],
     resources: &SlideResources,
 ) -> Result<(), String> {
@@ -885,13 +859,12 @@ fn write_chart_parts<W: Write + Seek>(
         match element {
             SlideElement::Chart(chart) => {
                 if let Some((_, chart_number)) = resources.charts.get(&chart.id) {
-                    zip.start_file(format!("ppt/charts/chart{chart_number}.xml"), options)
-                        .map_err(|error| error.to_string())?;
+                    zip.start_file(format!("ppt/charts/chart{chart_number}.xml"))?;
                     write!(zip, "{}", chart_part_xml(chart)?).map_err(|error| error.to_string())?;
                 }
             }
             SlideElement::Group(group) => {
-                write_chart_parts(zip, options, &group.elements, resources)?;
+                write_chart_parts(zip, &group.elements, resources)?;
             }
             _ => {}
         }

@@ -8,14 +8,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
 
+use crate::native_package::PackageWriter;
 use calamine::{Data, Reader, Xlsx};
 use serde::Serialize;
 use syntra_doc_engine::calc::{
-    Cell, CellRef, CellValue, ConditionalFormat, ConditionalRule, DataValidation, MergedRange,
-    NamedRange, PivotTable, Sheet, SheetChart, SheetChartType, SheetImage, ValidationRule,
-    Workbook, WorkbookMetadata,
+    Cell, CellRef, CellValue, ConditionalRule, MergedRange, Sheet, SheetChart, SheetChartType,
+    ValidationRule, Workbook,
 };
-use zip::write::{SimpleFileOptions, ZipWriter};
 
 #[path = "xlsx_import.rs"]
 mod external_import;
@@ -28,10 +27,9 @@ mod styles;
 ///
 /// A visit counts one source-map entry consumed by the named pass, or one
 /// chart/pivot coordinate lookup including an absent coordinate. Repeated
-/// passes count separately. Native snapshot visits count the source cells
-/// cloned for budget validation and for the native payload. Generic traversal
-/// of those cloned payloads by Serde, sorting, XML text processing, metadata,
-/// ZIP compression and allocation are outside these counters.
+/// passes count separately. The native snapshot serializes each map entry once
+/// through the workbook's canonical serializer. Sorting, XML text processing,
+/// metadata, ZIP compression and allocation are outside these counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct XlsxExportStats {
     pub native_snapshot_cell_visits: usize,
@@ -61,79 +59,6 @@ impl XlsxExportStats {
     }
 }
 
-#[derive(Serialize)]
-struct NativeWorkbook {
-    id: uuid::Uuid,
-    title: String,
-    sheets: Vec<NativeSheet>,
-    named_ranges: Vec<NamedRange>,
-    pivot_tables: Vec<PivotTable>,
-    metadata: WorkbookMetadata,
-}
-
-#[derive(Serialize)]
-struct NativeSheet {
-    id: uuid::Uuid,
-    name: String,
-    cells: Vec<(CellRef, Cell)>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    default_column_width: Option<f32>,
-    column_widths: HashMap<u32, f32>,
-    row_heights: HashMap<u32, f32>,
-    frozen_rows: u32,
-    frozen_cols: u32,
-    merged_cells: Vec<MergedRange>,
-    conditional_formats: Vec<ConditionalFormat>,
-    data_validations: Vec<DataValidation>,
-    charts: Vec<SheetChart>,
-    #[serde(default)]
-    images: Vec<SheetImage>,
-}
-
-impl From<&Workbook> for NativeWorkbook {
-    fn from(workbook: &Workbook) -> Self {
-        Self::from_with_stats(workbook, &mut XlsxExportStats::default())
-    }
-}
-
-impl NativeWorkbook {
-    fn from_with_stats(workbook: &Workbook, stats: &mut XlsxExportStats) -> Self {
-        Self {
-            id: workbook.id,
-            title: workbook.title.clone(),
-            sheets: workbook
-                .sheets
-                .iter()
-                .map(|sheet| NativeSheet {
-                    id: sheet.id,
-                    name: sheet.name.clone(),
-                    cells: sheet
-                        .cells
-                        .iter()
-                        .map(|(reference, cell)| {
-                            stats.native_snapshot_cell_visits += 1;
-                            (reference.clone(), cell.clone())
-                        })
-                        .collect(),
-                    default_column_width: sheet.default_column_width,
-                    column_widths: sheet.column_widths.clone(),
-                    row_heights: sheet.row_heights.clone(),
-                    frozen_rows: sheet.frozen_rows,
-                    frozen_cols: sheet.frozen_cols,
-                    merged_cells: sheet.merged_cells.clone(),
-                    conditional_formats: sheet.conditional_formats.clone(),
-                    data_validations: sheet.data_validations.clone(),
-                    charts: sheet.charts.clone(),
-                    images: sheet.images.clone(),
-                })
-                .collect(),
-            named_ranges: workbook.named_ranges.clone(),
-            pivot_tables: workbook.pivot_tables.clone(),
-            metadata: workbook.metadata.clone(),
-        }
-    }
-}
-
 /// Convert a [`Workbook`] to a `.xlsx` byte vector (ZIP archive with Open XML).
 pub fn workbook_to_xlsx(wb: &Workbook) -> Result<Vec<u8>, String> {
     workbook_to_xlsx_with_stats(wb).map(|(bytes, _)| bytes)
@@ -155,8 +80,11 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     {
         return Err("Workbook exceeds the drawing-count budget".into());
     }
-    let mut stats = XlsxExportStats::default();
-    crate::ooxml_import::model_budget(&NativeWorkbook::from_with_stats(wb, &mut stats))?;
+    let mut zip = PackageWriter::new(wb)?;
+    let mut stats = XlsxExportStats {
+        native_snapshot_cell_visits: wb.sheets.iter().map(|sheet| sheet.cells.len()).sum(),
+        ..Default::default()
+    };
     if wb
         .sheets
         .iter()
@@ -166,9 +94,6 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     {
         return Err("Cell coordinates exceed XLSX worksheet dimensions".into());
     }
-    let mut buf = Cursor::new(Vec::new());
-    let mut zip = ZipWriter::new(&mut buf);
-    let options = SimpleFileOptions::default();
     let mut points_remaining = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200;
     for chart in wb.sheets.iter().flat_map(|s| &s.charts) {
         let range_points = |start: &CellRef, end: &CellRef| -> usize {
@@ -213,8 +138,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     let styles = styles::Styles::new(wb, &mut stats);
 
     // [Content_Types].xml
-    zip.start_file("[Content_Types].xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("[Content_Types].xml")?;
     let mut ct = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -248,8 +172,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     write!(zip, "{}", ct).map_err(|e| e.to_string())?;
 
     // _rels/.rels
-    zip.start_file("_rels/.rels", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("_rels/.rels")?;
     write!(
         zip,
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -260,8 +183,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     .map_err(|e| e.to_string())?;
 
     // xl/workbook.xml
-    zip.start_file("xl/workbook.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("xl/workbook.xml")?;
     let mut wbxml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -303,8 +225,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     write!(zip, "{}", wbxml).map_err(|e| e.to_string())?;
 
     // xl/_rels/workbook.xml.rels
-    zip.start_file("xl/_rels/workbook.xml.rels", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("xl/_rels/workbook.xml.rels")?;
     let mut wbrels = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
@@ -330,13 +251,11 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     wbrels.push_str("\n</Relationships>");
     write!(zip, "{}", wbrels).map_err(|e| e.to_string())?;
 
-    zip.start_file("xl/styles.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("xl/styles.xml")?;
     write!(zip, "{}", styles.xml(wb)).map_err(|e| e.to_string())?;
 
     // xl/sharedStrings.xml
-    zip.start_file("xl/sharedStrings.xml", options)
-        .map_err(|e| e.to_string())?;
+    zip.start_file("xl/sharedStrings.xml")?;
     let mut ssxml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{}" uniqueCount="{}">"#,
@@ -353,8 +272,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     let mut differential_offset = 0usize;
     let mut chart_offset = 0usize;
     for (i, sheet) in wb.sheets.iter().enumerate() {
-        zip.start_file(format!("xl/worksheets/sheet{}.xml", i + 1), options)
-            .map_err(|e| e.to_string())?;
+        zip.start_file(format!("xl/worksheets/sheet{}.xml", i + 1))?;
         let mut sheet_xml = sheet_to_xml(
             sheet,
             &ss_index,
@@ -372,11 +290,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
 
         let pivot_rels = pivots::sheet_rels(&pivot_parts, i);
         if !sheet.charts.is_empty() || !sheet.images.is_empty() || !pivot_rels.is_empty() {
-            zip.start_file(
-                format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1),
-                options,
-            )
-            .map_err(|e| e.to_string())?;
+            zip.start_file(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1))?;
             let drawing = if !sheet.charts.is_empty() || !sheet.images.is_empty() {
                 format!(
                     "<Relationship Id=\"rIdDrawing\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{}.xml\"/>",
@@ -388,15 +302,10 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
             write!(zip,"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{drawing}{pivot_rels}</Relationships>").map_err(|e|e.to_string())?;
         }
         if !sheet.charts.is_empty() || !sheet.images.is_empty() {
-            zip.start_file(format!("xl/drawings/drawing{}.xml", i + 1), options)
-                .map_err(|e| e.to_string())?;
+            zip.start_file(format!("xl/drawings/drawing{}.xml", i + 1))?;
             write!(zip, "{}", drawing_xml(sheet, chart_offset)).map_err(|e| e.to_string())?;
 
-            zip.start_file(
-                format!("xl/drawings/_rels/drawing{}.xml.rels", i + 1),
-                options,
-            )
-            .map_err(|e| e.to_string())?;
+            zip.start_file(format!("xl/drawings/_rels/drawing{}.xml.rels", i + 1))?;
             write!(
                 zip,
                 "{}",
@@ -406,8 +315,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
 
             for chart in &sheet.charts {
                 chart_offset += 1;
-                zip.start_file(format!("xl/charts/chart{chart_offset}.xml"), options)
-                    .map_err(|e| e.to_string())?;
+                zip.start_file(format!("xl/charts/chart{chart_offset}.xml"))?;
                 write!(zip, "{}", sheet_chart_xml(chart, sheet, &mut stats)?)
                     .map_err(|e| e.to_string())?;
             }
@@ -444,11 +352,11 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
                         .write_to(&mut png, image::ImageFormat::Png)
                         .map_err(|e| e.to_string())?;
                 }
-                zip.start_file(
-                    format!("xl/media/sheet{}_image{}.png", i + 1, image_index + 1),
-                    options,
-                )
-                .map_err(|e| e.to_string())?;
+                zip.start_file(format!(
+                    "xl/media/sheet{}_image{}.png",
+                    i + 1,
+                    image_index + 1
+                ))?;
                 zip.write_all(png.get_ref()).map_err(|e| e.to_string())?;
             }
         }
@@ -482,18 +390,12 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
                 ),
             ),
         ] {
-            zip.start_file(path, options).map_err(|e| e.to_string())?;
+            zip.start_file(path)?;
             zip.write_all(content.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
     }
-    zip.start_file("customXml/syntra-workbook.json", options)
-        .map_err(|e| e.to_string())?;
-    serde_json::to_writer(&mut zip, &NativeWorkbook::from_with_stats(wb, &mut stats))
-        .map_err(|e| e.to_string())?;
-
-    zip.finish().map_err(|e| e.to_string())?;
-    let bytes = crate::native_package::seal(buf.into_inner(), "customXml/syntra-workbook.json")?;
+    let bytes = zip.finish("customXml/syntra-workbook.json")?;
     Ok((bytes, stats))
 }
 
@@ -1198,7 +1100,7 @@ pub fn xlsx_to_workbook(bytes: &[u8]) -> Result<Workbook, String> {
 
     external_import::enrich(bytes, &mut wb)?;
     wb.metadata.xlsx_import_revision = 2;
-    crate::ooxml_import::model_budget(&NativeWorkbook::from(&wb))?;
+    crate::ooxml_import::model_budget(&wb)?;
     Ok(wb)
 }
 
@@ -1224,7 +1126,7 @@ fn data_to_cell_value(data: &Data) -> Option<CellValue> {
 mod tests {
     use super::*;
     use std::io::Read;
-    use syntra_doc_engine::calc::{CellRef, CellValue, MergedRange, Workbook};
+    use syntra_doc_engine::calc::{CellRef, CellValue, MergedRange, PivotTable, Workbook};
     use zip::ZipArchive;
 
     #[test]
@@ -1249,15 +1151,12 @@ mod tests {
         book.sheets.push(target);
 
         let path = "customXml/syntra-workbook.json";
-        let mut model = serde_json::json!(NativeWorkbook::from(&book));
+        let mut model = serde_json::json!(&book);
         model["pivot_tables"][0]
             .as_object_mut()
             .unwrap()
             .remove("output_rows");
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        zip.start_file(path, SimpleFileOptions::default()).unwrap();
-        serde_json::to_writer(&mut zip, &model).unwrap();
-        let bytes = crate::native_package::seal(zip.finish().unwrap().into_inner(), path).unwrap();
+        let bytes = PackageWriter::new(&model).unwrap().finish(path).unwrap();
         let mut restored = xlsx_to_workbook(&bytes).unwrap();
         assert_eq!(restored.id, book.id);
         assert_eq!(restored.pivot_tables[0].output_rows, 1);

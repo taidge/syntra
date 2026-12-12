@@ -163,7 +163,7 @@ fn sparse_xlsx_visits_only_occupied_cells_and_writes_real_styles() {
         assert_eq!(
             stats,
             XlsxExportStats {
-                native_snapshot_cell_visits: 2,
+                native_snapshot_cell_visits: 1,
                 coordinate_cell_visits: 1,
                 shared_string_cell_visits: 1,
                 style_cell_visits: 1,
@@ -173,7 +173,7 @@ fn sparse_xlsx_visits_only_occupied_cells_and_writes_real_styles() {
                 ..Default::default()
             }
         );
-        assert_eq!(stats.source_cell_visits(), 7);
+        assert_eq!(stats.source_cell_visits(), 6);
         if let Some(near) = near_stats {
             assert_eq!(stats, near, "a larger empty rectangle adds no cell visits");
         } else {
@@ -211,13 +211,13 @@ fn xlsx_cell_counts_include_stored_empty_cells_and_all_sheets() {
     book.sheets.push(Sheet::new("Second".into()));
     book.sheets[1].set_cell(1_048_575, 16_383, CellValue::Text("edge".into()));
     let (bytes, stats) = workbook_to_xlsx_with_stats(&book).unwrap();
-    assert_eq!(stats.native_snapshot_cell_visits, 4);
+    assert_eq!(stats.native_snapshot_cell_visits, 2);
     assert_eq!(stats.coordinate_cell_visits, 2);
     assert_eq!(stats.shared_string_cell_visits, 2);
     assert_eq!(stats.style_cell_visits, 2);
     assert_eq!(stats.worksheet_grouping_cell_visits, 2);
     assert_eq!(stats.worksheet_cell_visits, 2);
-    assert_eq!(stats.source_cell_visits(), 14);
+    assert_eq!(stats.source_cell_visits(), 12);
     assert_eq!(stats.emitted_cells, 2);
     let emitted: usize = (1..=2)
         .map(|index| {
@@ -278,7 +278,7 @@ fn xlsx_cell_counts_include_chart_and_pivot_coordinate_lookups() {
         stats.pivot_cell_lookups, 4,
         "two data cells plus two headers"
     );
-    assert_eq!(stats.source_cell_visits(), 4 * 7 + 3 + 4);
+    assert_eq!(stats.source_cell_visits(), 4 * 6 + 3 + 4);
     assert_eq!(stats.emitted_cells, 4);
     let chart = part(&bytes, "xl/charts/chart1.xml");
     assert_eq!(chart.matches("<c:ser>").count(), 1);
