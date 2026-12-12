@@ -74,7 +74,7 @@ fn functional_saved_workbook_csv_recalculates_lazy_conditions_and_lookup_depende
     let mut loaded: Workbook = serde_json::from_slice(&saved).unwrap();
     loaded.sheets[0].recalculate();
     assert_eq!(
-        syntra_export::csv::sheet_to_csv(&loaded.sheets[0]),
+        syntra_export::csv::sheet_to_csv(&loaded.sheets[0]).unwrap(),
         "3,6,6,6\r\n"
     );
     loaded.sheets[0].set_formula(0, 0, "=IF(TRUE,4,A1)".into());
@@ -82,7 +82,7 @@ fn functional_saved_workbook_csv_recalculates_lazy_conditions_and_lookup_depende
     loaded.sheets[0].set_formula(0, 3, "=VLOOKUP(4,A1:B1,2,FALSE)".into());
     loaded.sheets[0].recalculate();
     assert_eq!(
-        syntra_export::csv::sheet_to_csv(&loaded.sheets[0]),
+        syntra_export::csv::sheet_to_csv(&loaded.sheets[0]).unwrap(),
         "4,8,8,8\r\n"
     );
 }
@@ -97,7 +97,11 @@ fn vlookup_threshold_result_is_written_to_standard_xlsx_and_csv() {
     }
     sheet.set_formula(0, 2, "=VLOOKUP(15,A1:B3,2,TRUE)".into());
     sheet.recalculate();
-    assert!(syntra_export::csv::sheet_to_csv(sheet).starts_with("0,1,11\r\n"));
+    assert!(
+        syntra_export::csv::sheet_to_csv(sheet)
+            .unwrap()
+            .starts_with("0,1,11\r\n")
+    );
     let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
     assert!(
         part(&bytes, "xl/worksheets/sheet1.xml")
@@ -114,7 +118,10 @@ fn exact_unicode_lookup_exports_the_recalculated_value() {
     sheet.set_cell(0, 2, CellValue::Text("ÉTÉ".into()));
     sheet.set_formula(0, 3, "=VLOOKUP(C1,A1:B1,2,FALSE)".into());
     sheet.recalculate();
-    assert_eq!(syntra_export::csv::sheet_to_csv(sheet), "Été,42,ÉTÉ,42\r\n");
+    assert_eq!(
+        syntra_export::csv::sheet_to_csv(sheet).unwrap(),
+        "Été,42,ÉTÉ,42\r\n"
+    );
     let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
     assert!(
         part(&bytes, "xl/worksheets/sheet1.xml")
