@@ -51,20 +51,21 @@ pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         let controller = scope.cage(None::<WriterController>);
         let change = session.clone();
         let edit_text: Rc<dyn Fn(Value)> = Rc::new(move |mut next| {
-            let base = change.content.get();
             let author = tracking.get().then(|| {
                 auth.get()
                     .user
                     .map(|user| user.username)
                     .unwrap_or_default()
             });
-            syntra_doc_engine::writer::track_text_changes(&base, &mut next, author.as_deref());
+            change.content.with(|base| {
+                syntra_doc_engine::writer::track_text_changes(base, &mut next, author.as_deref())
+            });
             change.edit(next);
         });
         let editor = writer_surface(
             scope,
-            content,
-            session.loaded,
+            session.clone(),
+            tracking,
             controller,
             edit_text.clone(),
         );

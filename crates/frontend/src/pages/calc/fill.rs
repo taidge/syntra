@@ -68,6 +68,7 @@ pub(super) fn plan_fill(
         || extent.end.1 >= NUM_COLS
         || source.end.0 >= NUM_ROWS
         || source.end.1 >= NUM_COLS
+        || !extent.fits_batch()
     {
         return Err(FillError::OutOfBounds);
     }

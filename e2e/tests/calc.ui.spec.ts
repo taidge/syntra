@@ -488,6 +488,36 @@ test.describe('Calc page UI @ui', () => {
         await expect(rowHeaders.nth(49)).toHaveText('50');
     });
 
+    test('jumps, edits and reopens distant cells with one bounded grid', async ({ page }) => {
+        const jump = async (address: string) => {
+            await page.getByRole('textbox', { name: 'Cell address or named range', exact: true }).fill(address);
+            await page.getByRole('button', { name: 'Go to cell', exact: true }).click();
+            await expect(namedCell(page, address)).toBeFocused();
+            await expect(page.locator('.sheet-grid .cell-button')).toHaveCount(26 * 50);
+        };
+        await jump('Z50');
+        await page.keyboard.press('ArrowRight');
+        await expect(namedCell(page, 'AA50')).toBeFocused();
+        await jump('AA60');
+        await enterCell(page, 'AA60', '7');
+        await jump('XFD1048576');
+        await enterCell(page, 'XFD1048576', '42');
+        await namedCell(page, 'XFD1048576').click();
+        await page.keyboard.press('Control+z');
+        await expect(namedCell(page, 'XFD1048576')).toHaveText('');
+        await namedCell(page, 'XFD1048576').click();
+        await page.keyboard.press('Control+y');
+        await expect(namedCell(page, 'XFD1048576')).toHaveText('42');
+        await page.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect(page.locator('.save-status')).toHaveText('Saved');
+        await page.reload();
+        await expect(namedCell(page, 'A1')).toBeVisible();
+        await jump('AA60');
+        await expect(namedCell(page, 'AA60')).toHaveText('7');
+        await jump('XFD1048576');
+        await expect(namedCell(page, 'XFD1048576')).toHaveText('42');
+    });
+
     test('single-click selects a cell and shows ref in status bar', async ({ page }) => {
         // (row=2, col=3) → D3
         await cellAt(page, 2, 3).click();

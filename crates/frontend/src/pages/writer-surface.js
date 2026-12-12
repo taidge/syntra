@@ -14,7 +14,6 @@ const paragraph = () => ({type:'Paragraph', id:freshId(), runs:[], alignment:'Le
   spacing:{before:0, after:8, line_height:1.15}});
 const renderedBlocks = new WeakMap();
 const generatedBlocks = new WeakMap();
-const lineBoxes = new WeakMap();
 
 function imageSource(value) {
   if (typeof value !== 'string') return null;
@@ -36,26 +35,20 @@ function applyRunStyle(element, run) {
   if (run.superscript) element.style.verticalAlign = 'super';
   else if (run.subscript) element.style.verticalAlign = 'sub';
 }
-function styleLineRun(element, run, line, metrics) {
-  if (!line || run.superscript || run.subscript) return;
-  const family = String(run.font_family || line.family), key = family.trim().replace(/^['"]|['"]$/g,'').toLowerCase();
-  const metric = metrics?.[key] || metrics?.[family];
-  if (!metric) return;
-  const size = finite(run.font_size,line.size,1,1000);
-  const browserBaseline = metric.ascent*size+(line.line-(metric.ascent+metric.descent)*size)/2;
+function styleLineRun(element, offset) {
+  if (offset == null) return;
   element.style.verticalAlign = 'top';
   element.style.position = 'relative';
-  element.style.top = `${finite(line.baseline-browserBaseline,0,-8000,8000)}pt`;
+  element.style.top = `${offset}pt`;
   element.style.lineHeight = 'inherit';
 }
-function appendRuns(parent, runs, metrics = {}) {
+function appendRuns(parent, runs) {
   for (const [index, run] of (Array.isArray(runs) ? runs : []).entries()) {
     const element = document.createElement(safeLink(run.link) ? 'a' : 'span');
     element.className = 'writer-surface-run';
     element.dataset.writerRun = String(index);
     if (safeLink(run.link)) element.href = run.link;
     applyRunStyle(element, run);
-    styleLineRun(element,run,lineBoxes.get(parent),metrics);
     element.textContent = String(run.text ?? '');
     parent.append(element);
   }
@@ -71,35 +64,36 @@ function formatMap(model) {
   }
   return result;
 }
-function officeLineBox(runs, spacing, format, metrics) {
-  if (format.line_height_at_least || !metrics || !Object.keys(metrics).length) return null;
-  let selected = null, descent = 0;
-  for (const run of runs || []) {
-    if (!run.text) continue;
-    if (!run.font_family) return null;
-    const family = String(run.font_family), key = family.trim().replace(/^['"]|['"]$/g,'').toLowerCase();
-    const metric = metrics[key] || metrics[family];
-    if (!metric) return null;
-    if (![metric.ascent,metric.descent,metric.line_gap].every(value => Number.isFinite(value) && value >= 0 && value <= 4)) return null;
-    if (run.font_size != null && !Number.isFinite(Number(run.font_size))) return null;
-    const size = finite(run.font_size,12,1,1000);
-    const rawAscent = Math.round(metric.ascent*size*20), rawDescent = Math.round(metric.descent*size*20), gap = Math.round(metric.line_gap*size*20);
-    const height = (metric.cjk ? Math.floor((rawAscent+rawDescent)*127/100) : rawAscent+rawDescent)+gap;
-    const ascent = (metric.cjk ? Math.floor(rawAscent*127/100) : rawAscent)+gap;
-    descent = Math.max(descent,height-ascent);
-    if (!selected || ascent > selected.ascent) selected = {ascent,family,size};
-  }
-  if (!selected) return null;
-  spacing = format.spacing || spacing || {};
-  const exact = Number(format.line_height_pt);
-  const line = format.line_height_pt != null && Number.isFinite(exact) && exact > 0 ? finite(exact,14,1,1000)
-    : Math.min(1000, Math.max(20,Math.floor((selected.ascent+descent)*Math.round(finite(spacing.line_height,1.15,.5,10)*240)/240))/20);
-  const baseline = Math.min(line,Math.max(0,format.line_height_pt != null && Number.isFinite(exact) && exact > 0 ? selected.ascent/20 : (selected.ascent+line*20-selected.ascent-descent)/20));
-  return {...selected,line,baseline};
+// Send a single compact batch per render. The shared Rust layout engine
+// needs to know whether a run is empty, but does not need its actual text.
+function measureParagraphs(batch, metrics, measure) {
+  if (!batch.length) return;
+  const describe = run => ({text:run.text ? 'x' : '', font_family:run.font_family, font_size:run.font_size});
+  const paragraphs = batch.map(({runs, format, spacing, marker}) => ({
+    runs:runs.map(describe), marker:marker && describe(marker),
+    format:{line_height_pt:format.line_height_pt, line_height_at_least:!!format.line_height_at_least},
+    spacing:{before:0, after:0, line_height:finite(spacing.line_height,1.15,.5,10)},
+  }));
+  const lines = JSON.parse(measure(JSON.stringify({metrics, paragraphs})));
+  lines.forEach((line, i) => {
+    if (!line) return;
+    const {element, runs} = batch[i];
+    element.style.fontFamily = line.family;
+    element.style.fontSize = `${line.size}pt`;
+    element.style.lineHeight = `${line.line}pt`;
+    for (const child of element.children) {
+      if (child.dataset.writerNumbering) styleLineRun(child, line.marker);
+      const index = child.dataset.writerRun;
+      if (index != null && !runs[index].superscript && !runs[index].subscript) styleLineRun(child, line.offsets[index]);
+    }
+  });
 }
-function blockStyle(element, block, formats, metrics = {}) {
+
+function blockStyle(element, block, formats, batch, marker) {
   const format = formats.get(String(block.id)) || {};
-  const spacing = format.spacing || block.spacing || {};
+  const spacing = format.spacing || block.spacing || (block.type === 'Heading'
+    ? {before:12, after:8, line_height:1.2} : {});
+  batch?.push({element, runs:block.runs || [], format, spacing, marker});
   element.style.marginTop = `${finite(spacing.before, 0, 0, 1000)}pt`;
   element.style.marginBottom = `${finite(spacing.after, 8, 0, 1000)}pt`;
   element.style.lineHeight = format.line_height_pt != null
@@ -110,24 +104,16 @@ function blockStyle(element, block, formats, metrics = {}) {
   element.style.marginRight = `${finite(format.right_indent_pt)}pt`;
   if (format.first_line_indent_chars != null) element.style.textIndent = `${finite(format.first_line_indent_chars)}em`;
   else element.style.textIndent = `${finite(format.first_line_indent_pt)}pt`;
-  const lineBox = officeLineBox(block.runs,spacing,format,metrics);
-  lineBoxes.set(element,lineBox);
-  if (lineBox) {
-    element.style.fontFamily = lineBox.family;
-    element.style.fontSize = `${lineBox.size}pt`;
-    element.style.lineHeight = `${lineBox.line}pt`;
-  }
   if (format.numbering_label) {
     const label = document.createElement('span');
     label.dataset.writerNumbering = 'true';
     label.contentEditable = 'false';
     label.className = 'writer-numbering-label';
     label.textContent = `${format.numbering_label} `;
-    if (lineBox) styleLineRun(label,{font_family:lineBox.family,font_size:lineBox.size},lineBox,metrics);
     element.append(label);
   }
 }
-function renderListItems(parent, items, metrics) {
+function renderListItems(parent, items, batch) {
   const imported = (items || []).some(item => item.layout);
   if (imported) { parent.style.paddingLeft = '0'; parent.style.margin = '0'; }
   for (const [index, item] of (items || []).entries()) {
@@ -138,15 +124,14 @@ function renderListItems(parent, items, metrics) {
     if (item.layout) {
       li.style.listStyle = 'none';
       const format = item.layout.format || {};
-      const runs = item.layout.label_font_family ? [...(item.runs || []),{text:format.numbering_label,font_family:item.layout.label_font_family,font_size:item.layout.label_font_size}] : item.runs;
-      blockStyle(text, {id:format.block_id, spacing:item.layout.spacing,runs}, new Map([[String(format.block_id),format]]),metrics);
+      const label = item.layout.label_font_family ? {text:format.numbering_label,font_family:item.layout.label_font_family,font_size:item.layout.label_font_size} : null;
+      blockStyle(text, {id:format.block_id, spacing:item.layout.spacing,runs:item.runs}, new Map([[String(format.block_id),format]]), batch, label);
       if (!text.style.fontSize && item.runs?.[0]?.font_size != null) text.style.fontSize = `${finite(item.runs[0].font_size,12,1,400)}pt`;
       if (format.contextual_spacing && items[index + 1]?.layout?.format?.contextual_spacing) text.style.marginBottom = '0pt';
       const marker = text.querySelector('[data-writer-numbering]');
-      if (marker && item.layout.label_font_family) marker.style.fontFamily = item.layout.label_font_family;
       if (marker && item.layout.label_font_family) {
+        marker.style.fontFamily = item.layout.label_font_family;
         if (item.layout.label_font_size != null) marker.style.fontSize = `${finite(item.layout.label_font_size,12,1,1000)}pt`;
-        styleLineRun(marker,{font_family:item.layout.label_font_family,font_size:item.layout.label_font_size},lineBoxes.get(text),metrics);
       }
       if (marker && format.first_line_indent_pt < 0) {
         marker.style.display = 'inline-block';
@@ -154,24 +139,24 @@ function renderListItems(parent, items, metrics) {
         marker.style.textIndent = '0';
       }
     }
-    appendRuns(text, item.runs,metrics);
+    appendRuns(text, item.runs);
     li.append(text);
     if (item.children?.length) {
       const nested = document.createElement(parent.tagName.toLowerCase());
-      renderListItems(nested, item.children,metrics);
+      renderListItems(nested, item.children, batch);
       li.append(nested);
     }
     parent.append(li);
   }
 }
-function renderBlock(block, formats, depth = 0, index = null, metrics = {}) {
+function renderBlock(block, formats, depth = 0, index = null, batch) {
   if (depth > 32) return document.createTextNode('Document nesting limit reached');
   let element;
   switch (block.type) {
     case 'Paragraph': case 'Heading': {
       element = document.createElement(block.type === 'Heading' ? `h${finite(block.level, 1, 1, 6)}` : 'p');
-      blockStyle(element, block, formats, metrics);
-      appendRuns(element, block.runs, metrics);
+      blockStyle(element, block, formats, batch);
+      appendRuns(element, block.runs);
       if (formats.get(String(block.id))?.line_height_at_least) {
         // A minimum is the paragraph strut; each run also contributes its natural line box.
         for (const run of element.children) run.style.lineHeight = 'normal';
@@ -181,7 +166,7 @@ function renderBlock(block, formats, depth = 0, index = null, metrics = {}) {
     }
     case 'List':
       element = document.createElement(block.ordered ? 'ol' : 'ul');
-      renderListItems(element, block.items,metrics);
+      renderListItems(element, block.items, batch);
       break;
     case 'Table': {
       element = document.createElement('table');
@@ -211,7 +196,7 @@ function renderBlock(block, formats, depth = 0, index = null, metrics = {}) {
             td.style.padding = (cell.layout.padding || [0,5.4,0,5.4]).map(v=>`${finite(v,0,0,1000)}pt`).join(' ');
           }
           if (cell.background_color && CSS.supports('color', cell.background_color)) td.style.backgroundColor = cell.background_color;
-          for (const [index, nested] of (cell.blocks || []).entries()) td.append(renderBlock(nested, formats, depth + 1, index,metrics));
+          for (const [index, nested] of (cell.blocks || []).entries()) td.append(renderBlock(nested, formats, depth + 1, index, batch));
           if (!td.childNodes.length) td.append(document.createElement('p'));
           tr.append(td);
         }
@@ -246,7 +231,7 @@ function renderBlock(block, formats, depth = 0, index = null, metrics = {}) {
       break;
     case 'Blockquote':
       element = document.createElement('blockquote');
-      for (const [index, nested] of (block.blocks || []).entries()) element.append(renderBlock(nested, formats, depth + 1, index,metrics));
+      for (const [index, nested] of (block.blocks || []).entries()) element.append(renderBlock(nested, formats, depth + 1, index, batch));
       break;
     case 'HorizontalRule': element = document.createElement('hr'); element.contentEditable = 'false'; break;
     case 'PageBreak':
@@ -264,7 +249,7 @@ function renderBlock(block, formats, depth = 0, index = null, metrics = {}) {
   element.dataset.writerBlockId = String(block.id || '');
   if (index != null) element.dataset.writerBlockIndex = String(index);
   element.dataset.writerType = block.type || 'Paragraph';
-  renderedBlocks.set(element, {model:clone(block), html:element.outerHTML});
+  renderedBlocks.set(element, {model:block});
   return element;
 }
 function applyInlineStyle(run, element, original = null) {
@@ -365,7 +350,7 @@ function readBlocks(container, originals, seen = new Set(), depth = 0, formatCop
     const rendered = renderedBlocks.get(node);
     if (rendered && node.outerHTML === rendered.html && (!rendered.model.id || !seen.has(rendered.model.id))) {
       if (rendered.model.id) seen.add(rendered.model.id);
-      result.push(clone(rendered.model));
+      result.push(rendered.model);
       continue;
     }
     const block = clone(original || paragraph());
@@ -426,8 +411,9 @@ function selectionOffsets(root) {
   return [offset(selection.anchorNode, selection.anchorOffset), offset(selection.focusNode, selection.focusOffset)];
 }
 function selectionCoversText(root) {
-  const offsets = selectionOffsets(root);
   const selection = document.getSelection();
+  if (!selection || selection.isCollapsed) return false;
+  const offsets = selectionOffsets(root);
   return !!offsets && !selection?.isCollapsed && Math.min(...offsets) === 0 &&
     Math.max(...offsets) === root.textContent.length;
 }
@@ -542,7 +528,7 @@ function replacementText(root) {
   return lines.join('\n');
 }
 
-export function createWriterSurface(selector, changed) {
+export function createWriterSurface(selector, changed, patch, measure) {
   const surface = {selector, changed, root:null, model:null, signature:'', enabled:false, destroyed:false,
     frame:0, selection:null, composing:false, wholeReplacement:false, pendingPlainDOM:null};
   surface.remember = () => {
@@ -555,8 +541,38 @@ export function createWriterSurface(selector, changed) {
     cancelAnimationFrame(surface.layoutFrame);
     surface.layoutFrame = requestAnimationFrame(() => layoutPages(surface));
   };
-  surface.emit = () => {
+  // Record only changes made between beforeinput and input. Never infer an
+  // isolated run edit from a selection alone (Enter, paste and IME can split DOM).
+  const observer = surface.observer = new MutationObserver(() => observer.disconnect());
+  surface.emit = event => {
     if (!surface.root || !surface.model || !surface.enabled || surface.composing) return;
+    const records = observer.takeRecords();
+    observer.disconnect();
+    // Chromium may normalize a trailing space and insert its successor
+    // as multiple character-data mutations of the same text node.
+    if (records.length && event && !surface.wholeReplacement && surface.pendingPlainDOM == null &&
+        records.every(record => record.type === 'characterData' && record.target === records[0].target)) {
+      const node = records[0].target;
+      const span = node.parentElement;
+      const paragraph = span?.parentElement;
+      const block = Number(paragraph?.dataset.writerBlockIndex);
+      const run = Number(span?.dataset.writerRun);
+      const model = surface.model.body?.[block];
+      const original = model?.runs?.[run];
+      if (paragraph?.parentElement === surface.root && span.childNodes.length === 1 &&
+          model?.id && model.id === paragraph.dataset.writerBlockId &&
+          original?.text && original.text === records[0].oldValue && node.data &&
+          patch(JSON.stringify({generation:surface.generation, block, id:model.id, run,
+            text:node.data, timestamp:event.timeStamp}))) {
+        const runs = model.runs.slice();
+        runs[run] = {...original, text:node.data};
+        surface.model.body[block] = {...model, runs};
+        surface.signature = null;
+        surface.layout();
+        surface.remember();
+        return;
+      }
+    }
     const dom = surface.root.outerHTML;
     // execCommand can synchronously dispatch input before the paste handler's
     // fallback emit; compositionend can likewise precede a final input. Until
@@ -570,14 +586,18 @@ export function createWriterSurface(selector, changed) {
       // Force the next controlled update to repair any opaque blocks removed
       // by a whole-text replacement, even when the replacement text is equal.
       surface.signature = '';
-      surface.changed(JSON.stringify({__writer_plain_text:replacementText(surface.root)}));
+      surface.generation = surface.changed(
+        JSON.stringify({__writer_plain_text:replacementText(surface.root)}), surface.generation);
       return;
     }
-    const next = clone(surface.model);
+    const next = {...surface.model};
     const formatCopies = [];
     // data-writer-run indices refer to the last DOM render, not a newly split
     // canonical run list emitted by an earlier local keystroke or format.
     next.body = readBlocks(surface.root, surface.renderModel?.body || surface.model.body, new Set(), 0, formatCopies);
+    if (formatCopies.length && next.professional) {
+      next.professional = {...next.professional, paragraph_formats:clone(next.professional.paragraph_formats)};
+    }
     const formats = next.professional?.paragraph_formats;
     if (Array.isArray(formats)) {
       for (const copy of formatCopies) {
@@ -594,13 +614,17 @@ export function createWriterSurface(selector, changed) {
     const signature = key(next);
     if (signature !== surface.signature) {
       surface.model = next; surface.signature = signature;
-      surface.changed(JSON.stringify(next));
+      surface.generation = surface.changed(JSON.stringify(next), surface.generation);
     }
     surface.layout();
     surface.remember();
   };
   surface.beforeInput = event => {
     if (!surface.enabled || !surface.root) return;
+    observer.disconnect();
+    if (!surface.composing && /^(insertText|deleteContentForward|deleteContentBackward)$/.test(event.inputType)) {
+      observer.observe(surface.root, {subtree:true, childList:true, attributes:true, characterData:true, characterDataOldValue:true});
+    }
     const replacesText = /^(insert|delete)/.test(event.inputType || '');
     const entireText = selectionCoversText(surface.root);
     // A local caret edit keeps the structured parser. Full selection + text
@@ -646,10 +670,16 @@ export function createWriterSurface(selector, changed) {
     if (!surface.root || !surface.model || surface.destroyed) return;
     const offsets = selectionOffsets(surface.root);
     const formats = formatMap(surface.model);
-    surface.renderModel = clone(surface.model);
+    surface.renderModel = {body:surface.model.body?.slice()};
+    const metrics = surface.model.professional?.font_metrics;
+    const batch = metrics && Object.keys(metrics).length ? [] : null;
     const fragment = document.createDocumentFragment();
-    for (const [index, block] of (surface.model.body || []).entries()) fragment.append(renderBlock(block, formats, 0, index,surface.model.professional?.font_metrics));
+    for (const [index, block] of (surface.model.body || []).entries()) fragment.append(renderBlock(block, formats, 0, index, batch));
     if (!fragment.childNodes.length) fragment.append(renderBlock(paragraph(), formats));
+    if (batch) measureParagraphs(batch, metrics, measure);
+    for (const element of fragment.querySelectorAll('[data-writer-block-id]')) {
+      renderedBlocks.get(element).html = element.outerHTML;
+    }
     surface.root.replaceChildren(fragment);
     surface.root.contentEditable = String(surface.enabled);
     surface.root.setAttribute('aria-disabled', String(!surface.enabled));
@@ -668,12 +698,15 @@ export function createWriterSurface(selector, changed) {
   surface.frame = requestAnimationFrame(surface.mount);
   return surface;
 }
-export function updateWriterSurface(surface, serialized, enabled) {
+export function updateWriterSurface(surface, serialized, enabled, generation) {
+  surface.generation = generation;
   if (surface.destroyed) return;
   surface.pendingPlainDOM = null;
   const model = JSON.parse(serialized);
   const signature = key(model);
-  const changed = signature !== surface.signature;
+  // A delayed acknowledgement may already include newer run patches.
+  // Preserve the live DOM and selection when the models agree.
+  const changed = signature !== (surface.signature ?? key(surface.model));
   surface.enabled = !!enabled;
   surface.model = model;
   surface.signature = signature;
@@ -761,6 +794,7 @@ export function formatWriterSurface(surface, serialized) {
 }
 export function destroyWriterSurface(surface) {
   surface.destroyed = true;
+  surface.observer.disconnect();
   cancelAnimationFrame(surface.frame);
   cancelAnimationFrame(surface.layoutFrame);
   window.removeEventListener('resize', surface.layout);

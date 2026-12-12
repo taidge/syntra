@@ -46,6 +46,19 @@ pub(super) fn guard_unsaved_navigation(
     }
 }
 
+type History = super::history::History<Value, 32>;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(serde::Deserialize)]
+pub(super) struct WriterInput {
+    generation: u32,
+    block: usize,
+    id: String,
+    run: usize,
+    text: String,
+    timestamp: f64,
+}
+
 #[derive(Clone)]
 pub(super) struct EditorSession {
     pub id: Rc<String>,
@@ -64,8 +77,10 @@ pub(super) struct EditorSession {
     kind: &'static str,
     timer: Rc<RefCell<Option<Timeout>>>,
     socket: Rc<RefCell<Option<CollabHandle>>>,
-    undo: Rc<RefCell<Vec<Value>>>,
-    redo: Rc<RefCell<Vec<Value>>>,
+    undo: Rc<RefCell<History>>,
+    redo: Rc<RefCell<History>>,
+    pub writer_generation: Cage<u32>,
+    typing: Rc<Cell<Option<(usize, usize, f64)>>>,
     pending: Rc<RefCell<Option<Value>>>,
     exports: Rc<RefCell<std::collections::VecDeque<&'static str>>>,
     saving: Rc<Cell<bool>>,
@@ -92,6 +107,8 @@ impl EditorSession {
             kind,
             timer: Default::default(),
             socket: Default::default(),
+            writer_generation: scope.cage(0),
+            typing: Default::default(),
             undo: Default::default(),
             redo: Default::default(),
             pending: Default::default(),
@@ -153,7 +170,7 @@ impl EditorSession {
                         return;
                     }
                     session.version.revise(|value| *value = document.version);
-                    session.content.revise(|value| *value = document.content);
+                    session.set_content(document.content);
                     session.loaded.revise(|value| *value = true);
                     session.dirty.set(false);
                     session
@@ -174,7 +191,7 @@ impl EditorSession {
         }
         if self.submitted.borrow().as_ref() == Some(&content) {
             self.version.revise(|value| *value = version);
-        } else if self.dirty.get() && self.content.get() != content {
+        } else if self.dirty.get() && self.content.with(|current| current != &content) {
             self.remote.revise(|value| *value = Some(content));
             self.remote_version.set(version);
             self.cancel_queued_save();
@@ -196,7 +213,7 @@ impl EditorSession {
             self.undo.borrow_mut().clear();
             self.redo.borrow_mut().clear();
             self.submitted.borrow_mut().take();
-            self.content.revise(|value| *value = content);
+            self.set_content(content);
         }
     }
     fn connect(&self) {
@@ -272,40 +289,82 @@ impl EditorSession {
             *self.socket.borrow_mut() = Some(handle);
         }
     }
+    fn set_content(&self, next: Value) {
+        self.typing.set(None);
+        self.content.revise(|value| *value = next);
+        self.writer_generation.revise(|n| *n = n.wrapping_add(1));
+    }
+
     pub fn edit(&self, next: Value) {
-        if !self.loaded.get() || self.content.get() == next {
+        if !self.loaded.get() || self.content.with(|current| *current == next) {
             return;
         }
-        let previous = self.content.get();
-        let mut undo = self.undo.borrow_mut();
-        undo.push(previous.clone());
-        if undo.len() > 32 {
-            undo.remove(0);
-        }
-        drop(undo);
+        self.content
+            .with(|value| self.undo.borrow_mut().push(value));
         self.redo.borrow_mut().clear();
-        self.replace(next, previous);
-    }
-    fn replace(&self, next: Value, _previous: Value) {
         self.dirty.set(true);
-        self.content.revise(|value| *value = next.clone());
+        self.set_content(next);
         self.schedule_save();
     }
-    pub fn undo(&self, redo: bool) {
-        let value = if redo {
-            self.redo.borrow_mut().pop()
-        } else {
-            self.undo.borrow_mut().pop()
-        };
-        if let Some(value) = value {
-            let previous = self.content.get();
-            if redo {
-                self.undo.borrow_mut().push(previous.clone());
-            } else {
-                self.redo.borrow_mut().push(previous.clone());
-            }
-            self.replace(value, previous);
+
+    // Only a text mutation on the currently rendered run can skip a full sync.
+    // Structural edits, undo and peer snapshots always change the generation.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn edit_writer_run(&self, input: WriterInput) -> bool {
+        let WriterInput {
+            generation,
+            block,
+            id,
+            run,
+            text,
+            timestamp,
+        } = input;
+        if !self.loaded.get_untracked() || generation != self.writer_generation.get_untracked() {
+            return false;
         }
+        let allowed = self.content.with_untracked(|value| {
+            let target = &value["body"][block];
+            target["id"].as_str() == Some(id.as_str())
+                && target["runs"][run]["text"].is_string()
+                && value
+                    .pointer("/professional/revisions")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+        });
+        if !allowed {
+            return false;
+        }
+        let continuing = self
+            .typing
+            .replace(Some((block, run, timestamp)))
+            .is_some_and(|(b, r, t)| {
+                (b, r) == (block, run) && (0.0..750.0).contains(&(timestamp - t))
+            });
+        if !continuing {
+            self.content
+                .with_untracked(|value| self.undo.borrow_mut().push(value));
+        }
+        self.redo.borrow_mut().clear();
+        self.dirty.set(true);
+        self.content
+            .revise(|value| value["body"][block]["runs"][run]["text"] = Value::String(text));
+        self.schedule_save();
+        true
+    }
+
+    pub fn undo(&self, redo: bool) {
+        let (source, target) = if redo {
+            (&self.redo, &self.undo)
+        } else {
+            (&self.undo, &self.redo)
+        };
+        let Some(next) = source.borrow_mut().pop() else {
+            return;
+        };
+        self.content.with(|value| target.borrow_mut().push(value));
+        self.dirty.set(true);
+        self.set_content(next);
+        self.schedule_save();
     }
     pub fn schedule_save(&self) {
         if self.save_unconfirmed.get() {
@@ -408,7 +467,7 @@ impl EditorSession {
                             continue;
                         }
                         session.version.revise(|value| *value = version);
-                        let current_is_saved = session.content.get() == body;
+                        let current_is_saved = session.content.with(|current| current == &body);
                         if current_is_saved {
                             session.dirty.set(false);
                             session.pending.borrow_mut().take();
@@ -566,7 +625,7 @@ pub(super) fn editor_header(
                                     accept_remote.version.revise(|value| *value = version);
                                     accept_remote.pending.borrow_mut().take();
                                     accept_remote.timer.borrow_mut().take();
-                                    accept_remote.content.revise(|value| *value = next);
+                                    accept_remote.set_content(next);
                                     accept_remote.dirty.set(false);
                                     accept_remote.undo.borrow_mut().clear();
                                     accept_remote.redo.borrow_mut().clear();
@@ -579,12 +638,12 @@ pub(super) fn editor_header(
                             .theme(crate::components::ui::theme())
                             .label("Keep my version")
                             .on_press(move || {
-                                if let Some(previous) = keep_local.remote.get() {
+                                if keep_local.remote.with(Option::is_some) {
                                     keep_local.remote.revise(|value| *value = None);
                                     keep_local
                                         .version
                                         .revise(|value| *value = keep_local.remote_version.get());
-                                    keep_local.replace(keep_local.content.get(), previous);
+                                    keep_local.dirty.set(true);
                                     keep_local.save();
                                 }
                             }),
@@ -903,6 +962,69 @@ mod snapshot_regressions {
     use super::*;
     use serde_json::json;
     #[test]
+    fn writer_typing_coalesces_within_a_run_and_rejects_stale_patches() {
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let session = EditorSession::prepare(
+                scope,
+                scope.cage(AuthState::default()),
+                "doc".into(),
+                "writer",
+            );
+            let initial =
+                json!({"body":[{"id":"a","runs":[{"text":"Hi","bold":true}]},{"opaque":true}]});
+            session.receive_snapshot(initial.clone(), 1);
+            let generation = session.writer_generation.get();
+            let patch = |text: &str, timestamp: f64| WriterInput {
+                generation,
+                block: 0,
+                id: "a".into(),
+                run: 0,
+                text: text.to_owned(),
+                timestamp,
+            };
+            assert!(session.edit_writer_run(patch("Hit", 1.)));
+            assert!(session.edit_writer_run(patch("Hits", 100.)));
+            assert_eq!(session.writer_generation.get(), generation);
+            assert_eq!(session.undo.borrow().entries.len(), 1);
+            let typed = session.content.get();
+            assert_eq!(
+                typed["body"][0]["runs"][0],
+                json!({"text":"Hits","bold":true})
+            );
+            assert_eq!(typed["body"][1], initial["body"][1]);
+            assert!(session.edit_writer_run(patch("Hits!", 1000.)));
+            session.undo(false);
+            assert_eq!(session.content.get(), typed);
+            assert!(!session.edit_writer_run(patch("old", 1100.)));
+            session.undo(false);
+            assert_eq!(session.content.get(), initial);
+            session.undo(true);
+            assert_eq!(session.content.get(), typed);
+            view().build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
+    }
+
+    #[test]
+    fn history_evicts_oldest_entries_by_count_and_encoded_size() {
+        let mut history = History::default();
+        for i in 0..33 {
+            history.push(&json!(i));
+        }
+        assert_eq!(history.entries.len(), 32);
+        assert_eq!(history.pop(), Some(json!(32)));
+        let large = Value::String("x".repeat(syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 2));
+        history.push(&large);
+        history.push(&large);
+        assert_eq!(history.entries.len(), 1);
+        assert!(history.bytes <= syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES);
+        history.clear();
+        assert_eq!(history.bytes, 0);
+    }
+
+    #[test]
     fn all_actual_editor_protocol_kinds_can_queue_a_loaded_snapshot() {
         let app = App::memory();
         app.mount(widget(|scope| {
@@ -975,7 +1097,10 @@ mod snapshot_regressions {
             session.edit(json!("first plus local"));
             session.edit(json!("another local edit"));
             session.undo(false);
-            assert!(!session.undo.borrow().is_empty() && !session.redo.borrow().is_empty());
+            assert!(
+                !session.undo.borrow().entries.is_empty()
+                    && !session.redo.borrow().entries.is_empty()
+            );
             session.dirty.set(false);
             let remote = json!("first plus local and peer edits");
             session.receive_snapshot(remote.clone(), 3);

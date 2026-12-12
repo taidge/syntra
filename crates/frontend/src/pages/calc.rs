@@ -34,7 +34,7 @@ struct SheetLite {
     merged_cells: Vec<ModelMergedRange>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 struct MergedRange {
     start: (u32, u32),
     end: (u32, u32),
@@ -358,28 +358,11 @@ fn swap_sheets_in_merged(
 }
 
 fn parse_cell_ref(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim().to_uppercase();
-    let mut col = 0u32;
-    let mut row_start = 0usize;
-    for (i, ch) in s.char_indices() {
-        if ch.is_ascii_alphabetic() {
-            col = col * 26 + (ch as u32 - 'A' as u32 + 1);
-        } else {
-            row_start = i;
-            break;
-        }
-    }
-    if row_start == 0 {
-        return None;
-    }
-    let row: u32 = s[row_start..].parse().ok()?;
-    if row == 0 || col == 0 {
-        return None;
-    }
-    Some((row - 1, col - 1))
+    let cell = syntra_doc_engine::CellRef::from_a1(s)?;
+    (cell.row < NUM_ROWS && cell.col < NUM_COLS).then_some((cell.row, cell.col))
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
 struct CellBorders {
     top: bool,
     right: bool,
@@ -387,7 +370,7 @@ struct CellBorders {
     left: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
 struct CellStyle {
     bold: bool,
     italic: bool,
@@ -409,12 +392,33 @@ struct CellStyle {
     font_size: String,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
 struct CalcSnapshot {
+    #[serde(with = "cell_map")]
     cells: HashMap<(usize, u32, u32), String>,
+    #[serde(with = "cell_map")]
     styles: HashMap<(usize, u32, u32), CellStyle>,
     merged_cells: HashMap<usize, Vec<MergedRange>>,
     sheets: Vec<String>,
+}
+
+// History uses arrays of pairs because JSON object keys cannot be tuples.
+mod cell_map {
+    use super::{CellKey, HashMap};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, T: Serialize>(
+        map: &HashMap<CellKey, T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(map)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<CellKey, T>, D::Error> {
+        Vec::<(CellKey, T)>::deserialize(deserializer).map(|pairs| pairs.into_iter().collect())
+    }
 }
 
 type CellKey = (usize, u32, u32);
@@ -746,19 +750,52 @@ fn hydrate_workbook(content: &serde_json::Value) -> HydratedWorkbook {
     (names, cells, styles, merged_cells)
 }
 
-/// Total number of columns in the spreadsheet grid.
-const NUM_COLS: u32 = 26;
-/// Total number of rows in the spreadsheet grid.
-const NUM_ROWS: u32 = 50;
+const NUM_COLS: u32 = syntra_doc_engine::CellRef::WORKSHEET_COLUMNS;
+const NUM_ROWS: u32 = syntra_doc_engine::CellRef::WORKSHEET_ROWS;
+const WINDOW_COLS: u32 = 26;
+const WINDOW_ROWS: u32 = 50;
+// A jump to a distant cell is cheap. Expanding a rectangle into individual
+// edits (or padding uneven clipboard rows) has a separate allocation limit.
+const MAX_RANGE_CELLS: usize = syntra_doc_engine::calc::MAX_RANGE_CELLS as usize;
 
-/// Convert a 0-based column index to a letter (A-Z).
-fn col_letter(col: u32) -> char {
-    (b'A' + col as u8) as char
+impl MergedRange {
+    const INITIAL_WINDOW: Self = Self {
+        start: (0, 0),
+        end: (WINDOW_ROWS - 1, WINDOW_COLS - 1),
+    };
+
+    fn fits_batch(self) -> bool {
+        u64::from(self.row_span()) * u64::from(self.col_span()) <= MAX_RANGE_CELLS as u64
+    }
+
+    fn reveal(self, point: (u32, u32)) -> Self {
+        fn origin(at: u32, start: u32, width: u32, limit: u32) -> u32 {
+            if at < start {
+                (at + 1).saturating_sub(width)
+            } else if at >= start + width {
+                at.min(limit - width)
+            } else {
+                start
+            }
+        }
+        let row = origin(point.0, self.start.0, WINDOW_ROWS, NUM_ROWS);
+        let col = origin(point.1, self.start.1, WINDOW_COLS, NUM_COLS);
+        Self {
+            start: (row, col),
+            end: (row + WINDOW_ROWS - 1, col + WINDOW_COLS - 1),
+        }
+    }
+}
+
+fn col_letter(col: u32) -> String {
+    let mut label = cell_ref(0, col);
+    label.pop();
+    label
 }
 
 /// Human-readable cell reference (e.g. "A1", "C12").
 fn cell_ref(row: u32, col: u32) -> String {
-    format!("{}{}", col_letter(col), row + 1)
+    syntra_doc_engine::CellRef::new(row, col).to_a1()
 }
 
 fn format_number_default(n: f64) -> String {

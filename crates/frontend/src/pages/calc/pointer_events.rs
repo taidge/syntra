@@ -129,10 +129,13 @@ fn update(document: &web_sys::Document, ed: Editor, gesture_state: &Drag, x: i32
                         return;
                     }
                     let end = match axis {
-                        Some(true) => (NUM_ROWS - 1, point.1),
-                        Some(false) => (point.0, NUM_COLS - 1),
+                        Some(true) => (ed.window.get().end.0, point.1),
+                        Some(false) => (point.0, ed.window.get().end.1),
                         None => point,
                     };
+                    if !ed.check_size(MergedRange { start: *start, end }) {
+                        return;
+                    }
                     ed.anchor.revise(|v| *v = *start);
                     ed.end.revise(|v| *v = end);
                 }
@@ -229,10 +232,7 @@ pub(super) fn install(scope: &Scope, ed: Editor) {
                 event.prevent_default();
                 focus(&header);
                 if header.class_list().contains("calc-select-all") {
-                    ed.select_range(MergedRange {
-                        start: (0, 0),
-                        end: (NUM_ROWS - 1, NUM_COLS - 1),
-                    });
+                    ed.select_range(ed.window.get());
                     None
                 } else {
                     let column = header.class_list().contains("calc-column-header");
@@ -249,19 +249,19 @@ pub(super) fn install(scope: &Scope, ed: Editor) {
                     };
                     let start = if event.shift_key() {
                         if column {
-                            (0, ed.anchor.get().1)
+                            (ed.window.get().start.0, ed.anchor.get().1)
                         } else {
-                            (ed.anchor.get().0, 0)
+                            (ed.anchor.get().0, ed.window.get().start.1)
                         }
                     } else if column {
-                        (0, index)
+                        (ed.window.get().start.0, index)
                     } else {
-                        (index, 0)
+                        (index, ed.window.get().start.1)
                     };
                     let end = if column {
-                        (NUM_ROWS - 1, index)
+                        (ed.window.get().end.0, index)
                     } else {
-                        (index, NUM_COLS - 1)
+                        (index, ed.window.get().end.1)
                     };
                     ed.select_range(MergedRange { start, end });
                     (event.pointer_type() != "touch").then_some(Gesture::Selection {

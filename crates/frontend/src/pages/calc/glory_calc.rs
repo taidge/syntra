@@ -78,13 +78,17 @@ struct CalculationCache {
     pending: Option<Rc<CalculationInput>>,
 }
 
+// Store both layers verbatim. The save format normalizes formulas and styles,
+// so a serialized workbook alone cannot restore the exact editing state.
+type History = crate::pages::history::History<(CalcSnapshot, serde_json::Value), 100>;
+
 #[derive(Clone)]
 struct Book {
     snapshot: CalcSnapshot,
     content: serde_json::Value,
     baseline: serde_json::Value,
-    undo: Vec<(CalcSnapshot, serde_json::Value)>,
-    redo: Vec<(CalcSnapshot, serde_json::Value)>,
+    undo: History,
+    redo: History,
     revision: u64,
     dirty: bool,
     calculation: RefCell<Option<CalculationCache>>,
@@ -101,8 +105,8 @@ impl Default for Book {
             },
             content: serde_json::json!({"sheets": []}),
             baseline: serde_json::Value::Null,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: History::default(),
+            redo: History::default(),
             revision: 0,
             dirty: false,
             calculation: RefCell::new(None),
@@ -196,22 +200,24 @@ impl Book {
             self.hydrate(remote);
             return true;
         }
-        let rebase = |history: Vec<(CalcSnapshot, serde_json::Value)>| {
-            history
-                .into_iter()
-                .filter_map(|(snapshot, content)| {
-                    let old = Book {
-                        snapshot,
-                        content,
-                        ..Default::default()
-                    }
-                    .serialize_raw();
-                    let content = merged.rebase_history(&old)?;
+        let rebase = |history: History| {
+            let mut rebased = History::default();
+            for data in history.entries {
+                let (snapshot, content) =
+                    serde_json::from_slice(&data).expect("encoded Calc history");
+                let old = Book {
+                    snapshot,
+                    content,
+                    ..Default::default()
+                }
+                .serialize_raw();
+                if let Some(content) = merged.rebase_history(&old) {
                     let mut book = Book::default();
                     book.hydrate(content);
-                    Some((book.snapshot, book.content))
-                })
-                .collect()
+                    rebased.push(&(&book.snapshot, &book.content));
+                }
+            }
+            rebased
         };
         let undo = rebase(std::mem::take(&mut self.undo));
         let redo = rebase(std::mem::take(&mut self.redo));
@@ -233,12 +239,8 @@ impl Book {
         self.content["collaboration_structure"] = serde_json::json!(uuid::Uuid::new_v4());
     }
     fn checkpoint(&mut self) {
-        self.undo
-            .push((self.snapshot.clone(), self.content.clone()));
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
-        }
         self.redo.clear();
+        self.undo.push(&(&self.snapshot, &self.content));
         self.changed();
     }
     fn changed(&mut self) {
@@ -531,6 +533,8 @@ struct Editor {
     calculation_epoch: Cage<u64>,
     sheet: Cage<usize>,
     active: Cage<(u32, u32)>,
+    window: Cage<MergedRange>,
+    pending_focus: Cage<Option<(u32, u32)>>,
     anchor: Cage<(u32, u32)>,
     end: Cage<(u32, u32)>,
     extra: Cage<Vec<(u32, u32)>>,
@@ -553,6 +557,55 @@ impl Editor {
         }
         .normalized()
     }
+    fn reveal(self, point: (u32, u32)) {
+        let window = self.window.get_untracked();
+        if !window.contains(point) {
+            self.window.revise(|v| *v = window.reveal(point));
+            self.pending_focus.revise(|v| *v = Some(point));
+            self.layout.revise(|v| *v += 1);
+        }
+    }
+    fn check_size(self, range: MergedRange) -> bool {
+        if !range.fits_batch() {
+            self.status
+                .revise(|v| *v = format!("Select at most {MAX_RANGE_CELLS} cells at once"));
+            return false;
+        }
+        true
+    }
+    fn go_to(self, address: &str) {
+        let destination = parse_cell_ref(address)
+            .map(|point| {
+                (
+                    self.sheet.get(),
+                    MergedRange {
+                        start: point,
+                        end: point,
+                    },
+                )
+            })
+            .or_else(|| self.book.with(|b| resolve_named_range(&b.content, address)));
+        let Some((sheet, range)) = destination else {
+            self.status
+                .revise(|v| *v = "Unknown cell address or named range".into());
+            return;
+        };
+        if !self.check_size(range) || !self.finish_edit(false) {
+            return;
+        }
+        if sheet != self.sheet.get() || self.filter.get().is_some() {
+            self.sheet.revise(|v| *v = sheet);
+            self.filter.revise(|v| *v = None);
+            self.layout.revise(|v| *v += 1);
+        }
+        if range.start == range.end {
+            self.activate(range.start);
+        } else {
+            self.select_range(range);
+        }
+        self.pending_focus
+            .revise(|v| *v = Some(self.active.get_untracked()));
+    }
     fn read_active(self) {
         let si = self.sheet.get();
         let (r, c) = self.active.get();
@@ -573,6 +626,10 @@ impl Editor {
             return;
         }
         let range = range.normalized();
+        if !self.check_size(range) {
+            return;
+        }
+        self.reveal(range.start);
         self.active.revise(|v| *v = range.start);
         self.anchor.revise(|v| *v = range.start);
         self.end.revise(|v| *v = range.end);
@@ -584,6 +641,12 @@ impl Editor {
             return;
         }
         if extend || self.extend.get() {
+            if !self.check_size(MergedRange {
+                start: self.anchor.get(),
+                end: point,
+            }) {
+                return;
+            }
             self.end.revise(|v| *v = point);
         } else if additive || self.additive.get() {
             let mut cells = self.selected();
@@ -693,25 +756,33 @@ impl Editor {
             (origin.0 as i32 + dr).clamp(0, NUM_ROWS as i32 - 1) as u32,
             (origin.1 as i32 + dc).clamp(0, NUM_COLS as i32 - 1) as u32,
         );
-        // Filtered-out rows must never receive an invisible active cell.
-        while dr != 0
-            && self.filter.with(|filter| {
-                filter.as_ref().is_some_and(|(col, query)| {
-                    target.0 > 0
-                        && self.book.with(|b| {
-                            !b.snapshot
-                                .cells
-                                .get(&(si, target.0, *col))
-                                .is_some_and(|v| v.to_lowercase().contains(&query.to_lowercase()))
-                        })
-                })
-            })
+        // A sparse filtered sheet can have a million empty rows between matches.
+        if dr != 0
+            && let Some((column, query)) = self.filter.get()
         {
-            let next = (target.0 as i32 + dr.signum()).clamp(0, NUM_ROWS as i32 - 1) as u32;
-            if next == target.0 {
-                return;
+            let query = query.to_lowercase();
+            let row = self.book.with(|book| {
+                book.snapshot
+                    .cells
+                    .iter()
+                    .filter_map(|(&(sheet, row, col), value)| {
+                        (sheet == si
+                            && col == column
+                            && (if dr > 0 {
+                                row >= target.0 && row < NUM_ROWS
+                            } else {
+                                row <= target.0
+                            })
+                            && value.to_lowercase().contains(&query))
+                        .then_some(row)
+                    })
+                    .min_by_key(|row| row.abs_diff(target.0))
+            });
+            match row {
+                Some(row) => target.0 = row,
+                None if dr < 0 => target.0 = 0, // Header
+                None => return,
             }
-            target.0 = next;
         }
         if extend || self.extend.get() {
             let target = self.book.with(|b| {
@@ -719,6 +790,13 @@ impl Editor {
                     .map(|range| range.start)
                     .unwrap_or(target)
             });
+            if !self.check_size(MergedRange {
+                start: self.anchor.get(),
+                end: target,
+            }) {
+                return;
+            }
+            self.reveal(target);
             self.active.revise(|v| *v = target);
             self.end.revise(|v| *v = target);
             let raw = self.book.with(|b| {
@@ -743,6 +821,7 @@ impl Editor {
                 .map(|range| range.start)
                 .unwrap_or(point)
         });
+        self.reveal(point);
         self.active.revise(|v| *v = point);
         self.anchor.revise(|v| *v = point);
         self.end.revise(|v| *v = point);
@@ -845,15 +924,10 @@ impl Editor {
         self.book.revise(|b| {
             let previous = if redo { b.redo.pop() } else { b.undo.pop() };
             if let Some((previous, content)) = previous {
-                let current = (
-                    std::mem::replace(&mut b.snapshot, previous),
-                    std::mem::replace(&mut b.content, content),
-                );
-                if redo {
-                    b.undo.push(current)
-                } else {
-                    b.redo.push(current)
-                }
+                let target = if redo { &mut b.undo } else { &mut b.redo };
+                target.push(&(&b.snapshot, &b.content));
+                b.snapshot = previous;
+                b.content = content;
                 b.changed();
             }
         });
@@ -884,8 +958,9 @@ impl Editor {
         let si = self.sheet.get();
         let a = self.anchor.get();
         let z = self.end.get();
+        let window = self.window.get();
         let (first, last) = if a.0 == z.0 {
-            (0, NUM_ROWS - 1)
+            (window.start.0, window.end.0)
         } else {
             (a.0.min(z.0), a.0.max(z.0))
         };
@@ -905,23 +980,16 @@ impl Editor {
         self.book.revise(|b| {
             b.checkpoint();
             b.structure_changed();
+            // Move stored cells including columns outside the visible window.
             let mut rows: Vec<_> = (first..=last)
                 .map(|r| {
-                    let values: Vec<_> = (0..NUM_COLS)
-                        .map(|c| {
-                            (
-                                b.snapshot.cells.get(&(si, r, c)).cloned(),
-                                b.snapshot.styles.get(&(si, r, c)).cloned(),
-                            )
-                        })
-                        .collect();
                     (
                         b.snapshot
                             .cells
                             .get(&(si, r, col))
                             .cloned()
                             .unwrap_or_default(),
-                        values,
+                        r,
                     )
                 })
                 .collect();
@@ -937,19 +1005,30 @@ impl Editor {
                 };
                 if descending { ord.reverse() } else { ord }
             });
-            for (offset, (_, values)) in rows.into_iter().enumerate() {
-                for (c, (value, style)) in values.into_iter().enumerate() {
-                    let key = (si, first + offset as u32, c as u32);
-                    b.snapshot.cells.remove(&key);
-                    b.snapshot.styles.remove(&key);
-                    if let Some(value) = value {
-                        b.snapshot.cells.insert(key, value);
-                    }
-                    if let Some(style) = style {
-                        b.snapshot.styles.insert(key, style);
-                    }
-                }
+            let positions: HashMap<_, _> = rows
+                .into_iter()
+                .enumerate()
+                .map(|(offset, (_, row))| (row, first + offset as u32))
+                .collect();
+            fn reorder<T>(
+                map: &mut HashMap<CellKey, T>,
+                sheet: usize,
+                positions: &HashMap<u32, u32>,
+            ) {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|((si, r, c), value)| {
+                        let row = if sheet == si {
+                            positions.get(&r).copied().unwrap_or(r)
+                        } else {
+                            r
+                        };
+                        ((si, row, c), value)
+                    })
+                    .collect();
             }
+            reorder(&mut b.snapshot.cells, si, &positions);
+            reorder(&mut b.snapshot.styles, si, &positions);
         });
     }
     fn fill(self, down: bool) {
@@ -1240,6 +1319,8 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         calculation_epoch: scope.cage(0),
         sheet: scope.cage(0),
         active: scope.cage((0, 0)),
+        window: scope.cage(MergedRange::INITIAL_WINDOW),
+        pending_focus: scope.cage(None),
         anchor: scope.cage((0, 0)),
         end: scope.cage((0, 0)),
         extra: scope.cage(Vec::new()),
@@ -1806,6 +1887,8 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         ),
         toolbar_action("Chart selection", move || {
             ed.metadata(|content, si, range| {
+                let row = range.start.0.min(NUM_ROWS - 1 - 12);
+                let col = (range.end.1 + 2).min(NUM_COLS - 1 - 8);
                 append_array_entry(
                     &mut content["sheets"][si],
                     "charts",
@@ -1813,8 +1896,8 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                         "id":uuid::Uuid::new_v4(),"title":"Chart","chart_type":"Bar",
                         "data_start":{"row":range.start.0,"col":range.start.1},
                         "data_end":{"row":range.end.0,"col":range.end.1},
-                        "anchor_start":{"row":range.start.0,"col":range.end.1+2},
-                        "anchor_end":{"row":range.start.0+12,"col":range.end.1+10}
+                        "anchor_start":{"row":row,"col":col},
+                        "anchor_end":{"row":row+12,"col":col+8}
                     }),
                 );
             });
@@ -2224,22 +2307,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 address.revise(|s| *s = v)
             }),
             sapid::button().theme(crate::components::ui::theme()).name("Go to cell").label("↵").on_press(move || {
-                let address = address.get();
-                if let Some(point) =
-                    parse_cell_ref(&address).filter(|p| p.0 < NUM_ROWS && p.1 < NUM_COLS)
-                {
-                    ed.activate(point);
-                } else if let Some((si, range)) =
-                    ed.book.with(|b| resolve_named_range(&b.content, &address))
-                {
-                    ed.sheet.revise(|v| *v = si);
-                    ed.activate(range.start);
-                    ed.end.revise(|v| *v = range.end);
-                    ed.layout.revise(|v| *v += 1);
-                } else {
-                    ed.status
-                        .revise(|v| *v = "Unknown cell address or named range".into());
-                }
+                ed.go_to(&address.get());
             }),
             sapid::button().theme(crate::components::ui::theme())
                 .class("formula-icon")
@@ -2316,10 +2384,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 let mut parts = value.split(':');
                 if let Some(a) = parts.next().and_then(parse_cell_ref) {
                     let z = parts.next().and_then(parse_cell_ref).unwrap_or(a);
-                    if a.0 < NUM_ROWS && z.0 < NUM_ROWS && a.1 < NUM_COLS && z.1 < NUM_COLS {
-                        ed.activate(a);
-                        ed.end.revise(|v| *v = z);
-                    }
+                    ed.select_range(MergedRange {start:a,end:z});
                 }
             }),
             sapid::checkbox().theme(crate::components::ui::theme())
@@ -2702,6 +2767,7 @@ fn grid_context(scope: &Scope, ed: Editor) -> impl Widget {
 
 fn grid(scope: &Scope, ed: Editor) -> impl Widget {
     let si = ed.sheet.get();
+    let window = ed.window.get();
     let ranges = ed.book.with(|b| {
         b.snapshot
             .merged_cells
@@ -2717,15 +2783,10 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                     .class("calc-grid-header calc-select-all")
                     .name("Select all cells")
                     .label("◢")
-                    .on(EventKind::Activate, move |_| {
-                        ed.select_range(MergedRange {
-                            start: (0, 0),
-                            end: (NUM_ROWS - 1, NUM_COLS - 1),
-                        })
-                    })
+                    .on(EventKind::Activate, move |_| ed.select_range(window))
             }),
     );
-    for c in 0..NUM_COLS {
+    for c in window.start.1..=window.end.1 {
         head = head.cell(
             sapid::table_header_cell(format!("h{c}"))
                 .style(scope.bond(move || {
@@ -2738,7 +2799,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         if (c as u64) < sheet["frozen_cols"].as_u64().unwrap_or(0) {
                             style.position = Some(Position::Sticky);
                             style.left = Some(Length::Px(
-                                80.0 + (0..c)
+                                80.0 + (window.start.1..c)
                                     .map(|prior| ed.dimension(sheet, true, prior))
                                     .sum::<f64>(),
                             ));
@@ -2752,11 +2813,11 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         glory::ui::button()
                             .class("calc-grid-header calc-column-header")
                             .name(format!("Select column {}", col_letter(c)))
-                            .label(col_letter(c).to_string())
+                            .label(col_letter(c))
                             .on(EventKind::Activate, move |_| {
                                 ed.select_range(MergedRange {
-                                    start: (0, c),
-                                    end: (NUM_ROWS - 1, c),
+                                    start: (window.start.0, c),
+                                    end: (window.end.0, c),
                                 })
                             }),
                         glory::ui::button()
@@ -2770,7 +2831,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
     }
     let mut nodes = HashMap::new();
     let mut body = sapid::table_body();
-    for r in 0..NUM_ROWS {
+    for r in window.start.0..=window.end.0 {
         if r > 0
             && ed.filter.with(|filter| {
                 filter.as_ref().is_some_and(|(col, query)| {
@@ -2793,7 +2854,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         let sheet = &book.content["sheets"][si];
                         let mut style = Style::new();
                         if (r as u64) < sheet["frozen_rows"].as_u64().unwrap_or(0) {
-                            let preceding_height: f64 = (0..r)
+                            let preceding_height: f64 = (window.start.0..r)
                                 .filter(|prior| {
                                     *prior == 0
                                         || !ed.filter.with(|filter| {
@@ -2826,8 +2887,8 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                             .label((r + 1).to_string())
                             .on(EventKind::Activate, move |_| {
                                 ed.select_range(MergedRange {
-                                    start: (r, 0),
-                                    end: (r, NUM_COLS - 1),
+                                    start: (r, window.start.1),
+                                    end: (r, window.end.1),
                                 })
                             }),
                         glory::ui::button()
@@ -2838,8 +2899,17 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                     ))
                 }),
         );
-        for c in 0..NUM_COLS {
-            let merged = ranges.iter().find(|range| range.contains((r, c))).copied();
+        for c in window.start.1..=window.end.1 {
+            let merged = ranges
+                .iter()
+                .find(|range| range.contains((r, c)))
+                .map(|range| MergedRange {
+                    start: (
+                        window.start.0.max(range.start.0),
+                        window.start.1.max(range.start.1),
+                    ),
+                    end: (window.end.0.min(range.end.0), window.end.1.min(range.end.1)),
+                });
             if merged.is_some_and(|range| range.start != (r, c)) {
                 continue;
             }
@@ -2873,7 +2943,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         }
                         if (r as u64) < sheet["frozen_rows"].as_u64().unwrap_or(0) {
                             style.position = Some(Position::Sticky);
-                            let preceding_height: f64 = (0..r)
+                            let preceding_height: f64 = (window.start.0..r)
                                 .filter(|prior| {
                                     *prior == 0
                                         || !ed.filter.with(|filter| {
@@ -2895,8 +2965,9 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         }
                         if (c as u64) < sheet["frozen_cols"].as_u64().unwrap_or(0) {
                             style.position = Some(Position::Sticky);
-                            let preceding_width: f64 =
-                                (0..c).map(|prior| ed.dimension(sheet, true, prior)).sum();
+                            let preceding_width: f64 = (window.start.1..c)
+                                .map(|prior| ed.dimension(sheet, true, prior))
+                                .sum();
                             style.left = Some(Length::Px(80.0 + preceding_width));
                         }
                         style
@@ -3188,13 +3259,25 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                 });
             if let Some(range) = merged {
                 cell = cell
-                    .row_span(range.row_span().min(NUM_ROWS - r) as u16)
-                    .column_span(range.col_span().min(NUM_COLS - c) as u16);
+                    .row_span(range.row_span() as u16)
+                    .column_span(range.col_span() as u16);
             }
             row = row.cell(cell);
         }
         body = body.row(row);
     }
+    let nodes = Rc::new(nodes);
+    let focus_nodes = nodes.clone();
+    let focus_scope = scope.downgrade();
+    scope.effect(move || {
+        if let Some(point) = ed.pending_focus.get()
+            && let Some(node) = focus_nodes.get(&point).and_then(|node| node.get())
+            && let Some(scope) = focus_scope.upgrade()
+        {
+            ed.pending_focus.revise(|v| *v = None);
+            let _ = scope.action(glory::render::Action::Focus(node));
+        }
+    });
     let weak = scope.downgrade();
     view()
         .role(Role::Grid)
@@ -3249,7 +3332,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         ed.book.with(|book| {
                             let sheet = &book.content["sheets"][si];
                             let width: f64 = 80.0
-                                + (0..NUM_COLS)
+                                + (window.start.1..=window.end.1)
                                     .map(|column| ed.dimension(sheet, true, column))
                                     .sum::<f64>();
                             Style::new().width(Length::Px(width))
@@ -3264,7 +3347,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                     .alt("Worksheet drawings")
                     .source(scope.bond(move || {
                         let _ = ed.calculation_epoch.get();
-                        ed.book.with(|book| sheet_drawing_image(book, si))
+                        ed.book.with(|book| sheet_drawing_image(book, si, window))
                     })),
             )),
         )
@@ -3332,7 +3415,7 @@ fn cell_border_image(style: &CellStyle, width: f64, height: f64) -> String {
     svg.push_str("</svg>");
     svg_image(svg)
 }
-fn sheet_drawing_image(book: &Book, si: usize) -> String {
+fn sheet_drawing_image(book: &Book, si: usize, window: MergedRange) -> String {
     use serde::Deserialize;
     use syntra_doc_engine::calc::{MAX_SHEET_DRAWINGS, Sheet};
     let raw = &book.content["sheets"][si];
@@ -3354,10 +3437,12 @@ fn sheet_drawing_image(book: &Book, si: usize) -> String {
         return svg_image("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into());
     };
     let layout = sheet.drawing_layout();
-    let width = (0..NUM_COLS).map(|c| sheet.column_width_px(c)).sum::<f64>();
-    let height = (0..NUM_ROWS).map(|r| sheet.row_height_px(r)).sum::<f64>();
+    let x = layout.column_offset(window.start.1);
+    let y = layout.row_offset(window.start.0);
+    let width = layout.column_offset(window.end.1 + 1) - x;
+    let height = layout.row_offset(window.end.0 + 1) - y;
     let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\">"
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}">"#
     );
     for (i, picture) in sheet.images.iter().take(MAX_SHEET_DRAWINGS).enumerate() {
         if ![
@@ -3532,7 +3617,7 @@ mod tests {
             .map(|sheet| sheet["id"].clone())
             .collect::<Vec<_>>();
         assert_eq!(ids, after);
-        assert_eq!(book.undo.len(), 1);
+        assert_eq!(book.undo.entries.len(), 1);
         assert!(book.dirty);
     }
 
@@ -3601,6 +3686,8 @@ mod tests {
                 calculation_epoch: scope.cage(0),
                 sheet: scope.cage(0),
                 active: scope.cage((0, 0)),
+                window: scope.cage(MergedRange::INITIAL_WINDOW),
+                pending_focus: scope.cage(None),
                 anchor: scope.cage((0, 0)),
                 end: scope.cage((0, 0)),
                 extra: scope.cage(Vec::new()),
@@ -3621,6 +3708,90 @@ mod tests {
         assert!(app.stats().nodes > 1300);
         app.clear().expect("grid disposes its Owners");
         assert_eq!(app.stats().nodes, 0);
+    }
+
+    #[test]
+    fn distant_cells_round_trip_and_navigation_keeps_the_grid_bounded() {
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let mut book = Book::default();
+            book.hydrate(serde_json::json!(syntra_doc_engine::Workbook::new(
+                "Sparse".into()
+            )));
+            let ed = fill_test_editor(scope, book);
+            ed.go_to("Z50");
+            ed.step(0, 1, false);
+            ed.step(1, 0, false);
+            assert_eq!(ed.active.get(), (50, 26));
+            assert!(ed.window.get().contains((50, 26)));
+            ed.go_to("aa60");
+            assert_eq!(ed.active.get(), (59, 26));
+            ed.commit("7".into());
+            ed.go_to("XFD1048576");
+            let last = (NUM_ROWS - 1, NUM_COLS - 1);
+            assert_eq!(ed.active.get(), last);
+            assert_eq!(cell_ref(last.0, last.1), "XFD1048576");
+            assert_eq!(ed.window.get().end, last);
+            assert_eq!(ed.window.get().col_span(), WINDOW_COLS);
+            assert_eq!(ed.window.get().row_span(), WINDOW_ROWS);
+            ed.commit("42".into());
+            ed.history(false);
+            assert_eq!(ed.formula.get(), "");
+            ed.history(true);
+            assert_eq!(ed.formula.get(), "42");
+            let mut reopened = Book::default();
+            reopened.hydrate(ed.book.with(|b| b.serialize()));
+            assert_eq!(reopened.snapshot.cells.len(), 2);
+            assert_eq!(reopened.snapshot.cells[&(0, 59, 26)], "7");
+            assert_eq!(reopened.snapshot.cells[&(0, last.0, last.1)], "42");
+            ed.go_to("XFE1");
+            ed.go_to("A1048577");
+            ed.select_range(MergedRange {
+                start: (0, 0),
+                end: last,
+            });
+            assert_eq!(ed.active.get(), last);
+            assert_eq!(ed.selected(), [last]);
+            grid(scope, ed).build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
+    }
+
+    #[test]
+    fn distant_filter_and_sort_use_sparse_rows_and_keep_offscreen_columns_attached() {
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let mut book = Book::default();
+            let far = NUM_ROWS - 1;
+            let right = NUM_COLS - 1;
+            for (row, col, value) in [
+                (0, 0, "2"),
+                (1, 0, "1"),
+                (1, right, "moved"),
+                (far, 0, "Match"),
+            ] {
+                book.snapshot.cells.insert((0, row, col), value.into());
+            }
+            book.snapshot.styles.entry((0, 1, right)).or_default().bold = true;
+            let ed = fill_test_editor(scope, book);
+            ed.sort(false);
+            ed.book.with(|book| {
+                assert_eq!(book.snapshot.cells[&(0, 0, right)], "moved");
+                assert!(book.snapshot.styles[&(0, 0, right)].bold);
+                assert_eq!(book.snapshot.cells[&(0, far, 0)], "Match");
+            });
+            ed.filter.revise(|v| *v = Some((0, "match".into())));
+            ed.step(1, 0, false);
+            assert_eq!(ed.active.get(), (far, 0));
+            assert_eq!(ed.window.get().end.0, far);
+            ed.step(-1, 0, false);
+            assert_eq!(ed.active.get(), (0, 0));
+            assert_eq!(ed.window.get(), MergedRange::INITIAL_WINDOW);
+            view().build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
     }
 
     #[test]
@@ -3656,6 +3827,8 @@ mod tests {
             calculation_epoch: scope.cage(0),
             sheet: scope.cage(0),
             active: scope.cage((0, 0)),
+            window: scope.cage(MergedRange::INITIAL_WINDOW),
+            pending_focus: scope.cage(None),
             anchor: scope.cage((0, 0)),
             end: scope.cage((0, 0)),
             extra: scope.cage(Vec::new()),
@@ -3689,7 +3862,7 @@ mod tests {
             let ed = fill_test_editor(scope, book);
             ed.rename_sheet("rEpOrT".into());
             assert!(!ed.status.get().is_empty());
-            assert!(ed.book.with(|b| !b.dirty && b.undo.is_empty()));
+            assert!(ed.book.with(|b| !b.dirty && b.undo.entries.is_empty()));
             assert!(ed.commit_at((1,2,0), "=Data!A1+1".into()));
             ed.active.revise(|p| *p=(0,1));
             ed.edit_formula("=Data!A1*2".into());
@@ -3751,13 +3924,16 @@ mod tests {
         let data = worksheet_chart_data(&book, 1, &chart).unwrap();
         assert_eq!(data.labels, ["30%"]);
         assert_eq!(data.datasets[0].values, [4.]);
-        let initial_image = sheet_drawing_image(&book, 1);
+        let initial_image = sheet_drawing_image(&book, 1, MergedRange::INITIAL_WINDOW);
         book.checkpoint();
         book.snapshot.cells.insert((0, 0, 0), "7".into());
         let updated = worksheet_chart_data(&book, 1, &chart).unwrap();
         assert_eq!(updated.labels, ["70%"]);
         assert_eq!(updated.datasets[0].values, [8.]);
-        assert_ne!(sheet_drawing_image(&book, 1), initial_image);
+        assert_ne!(
+            sheet_drawing_image(&book, 1, MergedRange::INITIAL_WINDOW),
+            initial_image
+        );
         book.calculation
             .borrow_mut()
             .as_mut()
@@ -4070,7 +4246,7 @@ mod tests {
             ed.row_column(false, false);
             ed.book.with(|book| {
                 assert!(!book.dirty);
-                assert!(book.undo.is_empty());
+                assert!(book.undo.entries.is_empty());
                 let saved = workbook_cells(&book.serialize());
                 assert_eq!(saved[&(0, 1_048_575, 26)]["comment"], "edge");
                 assert_eq!(saved[&(0, 59, 26)]["value"]["type"], "Boolean");
@@ -4103,15 +4279,15 @@ mod tests {
             book.snapshot.styles.insert((0, 1, 0), CellStyle { underline: true, ..Default::default() });
             let original_snapshot = book.snapshot.clone();
             let original_content = book.content.clone();
-            book.undo.push((original_snapshot.clone(), original_content.clone()));
-            book.redo.push((original_snapshot.clone(), original_content.clone()));
+            book.undo.push(&(&original_snapshot, &original_content));
+            book.redo.push(&(&original_snapshot, &original_content));
             let ed = fill_test_editor(scope, book);
             let source = MergedRange { start: (0, 0), end: (0, 1) };
             let extent = MergedRange { start: (0, 0), end: (2, 1) };
             assert!(ed.drag_fill(source, extent));
             ed.book.with(|book| {
-                assert_eq!(book.undo.len(), 2, "one drop creates exactly one checkpoint");
-                assert!(book.redo.is_empty());
+                assert_eq!(book.undo.entries.len(), 2, "one drop creates exactly one checkpoint");
+                assert!(book.redo.entries.is_empty());
                 assert_eq!(book.snapshot.cells[&(0, 1, 0)], "7");
                 assert_eq!(book.snapshot.cells[&(0, 2, 1)], "=A3+$D$1");
                 assert_eq!(book.snapshot.styles[&(0, 2, 0)], source_style);
@@ -4125,8 +4301,8 @@ mod tests {
             ed.book.with(|book| {
                 assert!(book.snapshot == original_snapshot, "undo restores all values and styles");
                 assert_eq!(book.content, original_content);
-                assert_eq!(book.undo.len(), 1);
-                assert_eq!(book.redo.len(), 1);
+                assert_eq!(book.undo.entries.len(), 1);
+                assert_eq!(book.redo.entries.len(), 1);
             });
             view().build(scope)
         })).expect("fill transaction runs in an active editor Owner");
@@ -4162,8 +4338,8 @@ mod tests {
             ed.book.with(|book| {
                 assert!(book.snapshot == original_snapshot, "no earlier target or source is partially overwritten");
                 assert_eq!(book.content, original_content);
-                assert!(book.undo.is_empty());
-                assert!(book.redo.is_empty());
+                assert!(book.undo.entries.is_empty());
+                assert!(book.redo.entries.is_empty());
                 assert_eq!(book.revision, revision);
                 assert!(!book.dirty);
             });
@@ -4261,11 +4437,41 @@ mod snapshot_merge_regressions {
         book.serialize()
     }
     #[test]
+    fn calc_history_evicts_by_count_and_the_combined_size_of_both_layers() {
+        let mut book = book();
+        for n in 0..101 {
+            book.snapshot.cells.insert((0, 0, 0), n.to_string());
+            book.checkpoint();
+        }
+        assert_eq!(book.undo.entries.len(), 100);
+        for n in (1..101).rev() {
+            let (snapshot, _) = book.undo.pop().unwrap();
+            assert_eq!(snapshot.cells[&(0, 0, 0)], n.to_string());
+        }
+        assert_eq!(book.undo.bytes, 0);
+
+        // Neither layer alone reaches the cap in two entries, but together they do.
+        let chunk = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 4;
+        book.content["note"] = "x".repeat(chunk).into();
+        book.snapshot.cells.insert((0, 0, 0), "y".repeat(chunk));
+        book.checkpoint();
+        book.snapshot.cells.insert((0, 0, 1), "=01+2".into());
+        book.checkpoint();
+        assert_eq!(book.undo.entries.len(), 1);
+        assert_eq!(book.undo.bytes, book.undo.entries[0].len());
+        let (snapshot, content) = book.undo.pop().unwrap();
+        assert!(snapshot == book.snapshot);
+        assert_eq!(content, book.content);
+        assert_eq!(book.undo.bytes, 0);
+    }
+
+    #[test]
     fn disjoint_snapshots_keep_pending_cells_and_rebase_undo_redo() {
         let mut book = book();
         let base = book.content.clone();
         edit(&mut book, 0, 0, "local");
         book.redo = book.undo.clone();
+        let size_before_merge = book.undo.bytes;
         let remote = peer(&base, 0, 1, "remote");
         assert!(book.apply_snapshot(remote.clone()));
         assert!(book.dirty);
@@ -4273,12 +4479,15 @@ mod snapshot_merge_regressions {
         assert_eq!(book.baseline, remote);
         assert_eq!(book.display(0, 0, 0), "local");
         assert_eq!(book.display(0, 0, 1), "remote");
-        assert_eq!(book.undo.len(), 1);
-        assert_eq!(book.redo.len(), 1);
-        for (snapshot, content) in book.undo.iter().chain(&book.redo) {
+        assert_eq!(book.undo.entries.len(), 1);
+        assert_eq!(book.redo.entries.len(), 1);
+        for stack in [&book.undo, &book.redo] {
+            assert!(stack.bytes > size_before_merge);
+            assert_eq!(stack.bytes, stack.entries[0].len());
+            let (snapshot, content) = stack.clone().pop().unwrap();
             let checkpoint = Book {
-                snapshot: snapshot.clone(),
-                content: content.clone(),
+                snapshot,
+                content,
                 ..Default::default()
             };
             assert_eq!(
@@ -4295,6 +4504,7 @@ mod snapshot_merge_regressions {
         assert_eq!(book.display(0, 0, 1), "remote");
         assert!(book.apply_snapshot(book.baseline.clone()));
         assert!(!book.dirty, "undoing back to server baseline is clean");
+        assert_eq!((book.undo.bytes, book.redo.bytes), (0, 0));
     }
     #[test]
     fn overlapping_snapshot_preserves_local_value_history_and_baseline() {
@@ -4307,7 +4517,7 @@ mod snapshot_merge_regressions {
         assert_eq!(book.baseline, base);
         assert_eq!(book.conflict, Some(remote));
         assert!(book.dirty);
-        assert_eq!(book.undo.len(), 1);
+        assert_eq!(book.undo.entries.len(), 1);
     }
     #[test]
     fn derived_formula_cache_does_not_create_a_false_cell_conflict() {
@@ -4459,7 +4669,7 @@ mod new_cell_format_regressions {
             ),
             Err("calc.pivot_selection")
         );
-        assert!(book.undo.is_empty() && !book.dirty);
+        assert!(book.undo.entries.is_empty() && !book.dirty);
         assert!(!ConditionalRule::IsEmpty.matches(&CellValue::Number(0.)));
         assert!(ConditionalRule::IsNotEmpty.matches(&CellValue::Number(0.)));
     }

@@ -3,6 +3,7 @@ pub mod calc;
 pub mod dashboard;
 pub mod document_editor;
 pub mod file_manager;
+mod history;
 pub mod home;
 pub mod login;
 pub mod pdf;

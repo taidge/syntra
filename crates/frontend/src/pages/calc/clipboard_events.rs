@@ -191,7 +191,11 @@ fn parse_tsv(value: &str) -> ClipboardResult<Vec<Vec<String>>> {
         records.push(row);
     }
     let width = records.iter().map(Vec::len).max().unwrap_or(0);
-    if width == 0 || width > NUM_COLS as usize || records.len() > NUM_ROWS as usize {
+    if width == 0
+        || width.saturating_mul(records.len()) > MAX_RANGE_CELLS
+        || width > NUM_COLS as usize
+        || records.len() > NUM_ROWS as usize
+    {
         return Err("Clipboard range exceeds the worksheet bounds".into());
     }
     for row in &mut records {
@@ -421,6 +425,7 @@ fn paste(ed: Editor, plain: &str, internal: &str) -> ClipboardResult<()> {
     if height == 0
         || width == 0
         || height > NUM_ROWS as usize
+        || width.saturating_mul(height) > MAX_RANGE_CELLS
         || width > NUM_COLS as usize
         || values.iter().any(|row| row.len() != width)
     {
@@ -515,6 +520,7 @@ fn paste(ed: Editor, plain: &str, internal: &str) -> ClipboardResult<()> {
             }
         }
     });
+    ed.reveal(start);
     ed.active.revise(|value| *value = start);
     ed.anchor.revise(|value| *value = start);
     ed.end.revise(|value| *value = end);
@@ -636,8 +642,8 @@ pub(super) fn install(scope: &Scope, ed: Editor) {
                 "a" => {
                     event.prevent_default();
                     event.stop_immediate_propagation();
-                    ed.anchor.revise(|value| *value = (0, 0));
-                    ed.end.revise(|value| *value = (NUM_ROWS - 1, NUM_COLS - 1));
+                    ed.anchor.revise(|value| *value = ed.window.get().start);
+                    ed.end.revise(|value| *value = ed.window.get().end);
                     ed.extra.revise(Vec::clear);
                 }
                 _ => {}
