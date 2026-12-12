@@ -777,8 +777,16 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         .await
         .optional();
 
-    let (doc_type_str, content_opt, file_name, source_file_id, source_version) = match row {
-        Ok(Some(r)) => r,
+    let (doc_type, content_opt, file_name, source_file_id, source_version) = match row {
+        Ok(Some((stored_type, content, name, file_id, version))) => {
+            match DocumentType::from_stored(&stored_type) {
+                Ok(kind) => (kind, content, name, file_id, version),
+                Err(error) => {
+                    render_error(res, error);
+                    return;
+                }
+            }
+        }
         Ok(None) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
@@ -792,13 +800,6 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         }
     };
 
-    let doc_type = match DocumentType::from_stored(&doc_type_str) {
-        Ok(kind) => kind,
-        Err(error) => {
-            render_error(res, error);
-            return;
-        }
-    };
     let prepared = if export_format == ExportFormat::Pdf {
         crate::services::pdf_resources::prepare_document(
             &state.db,
