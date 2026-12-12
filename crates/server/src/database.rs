@@ -1021,6 +1021,7 @@ mod tests {
         // Exercise cancellation with an established connection, just as a running server would.
         database.run_startup_migrations(|_| Ok(())).await.unwrap();
         settled(&database).await;
+        let initial_checkouts = database.state().checkouts;
         let (started, running) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let (finished, completion) = oneshot::channel();
@@ -1064,7 +1065,7 @@ mod tests {
             .is_err(),
             "the busy slot cannot be borrowed before cleanup"
         );
-        assert_eq!(database.state().checkouts, 1);
+        assert_eq!(database.state().checkouts, initial_checkouts + 1);
         assert_eq!(database.state().admitted_operations, 2);
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(3), completion)
