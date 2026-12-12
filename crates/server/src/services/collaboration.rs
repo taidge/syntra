@@ -1005,16 +1005,17 @@ mod tests {
     #[tokio::test]
     async fn missing_or_invalid_stored_snapshot_never_becomes_empty_content() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::state::DbPool::with_timeouts(
-            &dir.path().join("db.sqlite").to_string_lossy(),
-            1,
-            std::time::Duration::from_millis(100),
-            std::time::Duration::from_secs(1),
-            std::time::Duration::from_millis(100),
-        )
+        let db = crate::state::DbPool::test_pool(&dir.path().join("db.sqlite"), 1);
+        db.run_startup_migrations(|conn| {
+            diesel::RunQueryDsl::execute(
+                diesel::sql_query("CREATE TABLE documents(id TEXT PRIMARY KEY,content TEXT,version INTEGER,doc_type TEXT)"),
+                conn,
+            )?;
+            Ok(())
+        })
+        .await
         .unwrap();
         let mut provider = db.clone();
-        diesel::sql_query("CREATE TABLE documents(id TEXT PRIMARY KEY,content TEXT,version INTEGER,doc_type TEXT)").execute(&mut provider).await.unwrap();
         assert!(snapshot(&db, Uuid::new_v4()).await.is_err());
         let id = Uuid::new_v4();
         diesel::sql_query("INSERT INTO documents VALUES (?, 'invalid',1,'writer')")

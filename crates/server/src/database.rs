@@ -641,6 +641,18 @@ impl deadpool::managed::Manager for SqliteManager {
 }
 
 impl Database {
+    #[cfg(test)]
+    pub(crate) fn test_pool(path: &std::path::Path, max_connections: u32) -> Self {
+        Self::with_timeouts(
+            path.to_str().unwrap(),
+            max_connections,
+            Duration::from_secs(3),
+            Duration::from_secs(15),
+            Duration::from_secs(3),
+        )
+        .unwrap()
+    }
+
     pub fn connect(config: &DatabaseConfig) -> QueryResult<Self> {
         let path = crate::services::database_backup::sqlite_url_to_path(&config.url)
             .map_err(|error| failure(error.to_string()))?;
