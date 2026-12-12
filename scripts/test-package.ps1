@@ -486,13 +486,13 @@ try {
     $initial = Wait-SyntraSmokeSocket $sender 'DocumentState'
     Assert-SyntraSmoke ($initial.version -eq $collaborative.version -and $initial.content.title -eq $collaborative.content.title) 'Initial WebSocket snapshot differs from the durable document.'
     $wsMarker = "ACK survives process restart $taskNonce 世界"
-    $replacement = $initial.content | ConvertTo-Json -Depth 100 -Compress | ConvertFrom-Json -Depth 100
-    $replacement.title = $wsMarker
+    # Compare only the edited field. JSON round trips through PowerShell can
+    # normalize timestamps and numeric literals in unrelated snapshot fields.
     $opId = @{ counter = 1; client_id = [guid]::NewGuid().ToString() }
     $operation = @{
         type = 'Operation'; id = $opId; timestamp = [DateTimeOffset]::UtcNow.ToString('o')
         user_id = [string]$registered.user.id; base_version = [long]$initial.version
-        op_type = @{ type = 'Replace'; path = @(); old_value = $initial.content; new_value = $replacement }
+        op_type = @{ type = 'Replace'; path = @('title'); old_value = $initial.content.title; new_value = $wsMarker }
     } | ConvertTo-Json -Depth 100 -Compress
     [IO.File]::WriteAllText((Join-Path $taskRoot 'websocket-operation.json'), $operation)
     Send-SyntraSmokeSocket $sender $operation
