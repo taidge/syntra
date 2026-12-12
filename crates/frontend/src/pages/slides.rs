@@ -2,139 +2,59 @@ use super::document_editor::{EditorSession, editor_header};
 use crate::state::AuthState;
 use glory::prelude::*;
 use glory::style::AspectRatio;
-use serde::Deserialize;
 use serde_json::{Value, json};
-#[derive(Deserialize, Default)]
-struct SlideDto {
-    #[serde(default)]
-    id: serde_json::Value,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    notes: String,
-    #[serde(default = "default_transition")]
-    transition: serde_json::Value,
-    #[serde(default = "default_bg")]
-    bg_color: String,
-    #[serde(default = "default_layout")]
-    layout: String,
-    #[serde(default)]
-    elements: Vec<serde_json::Value>,
-    #[serde(default)]
-    background: serde_json::Value,
-}
+use syntra_doc_engine::slides::TextBoxRole;
 
-fn default_transition() -> serde_json::Value {
-    serde_json::json!("none")
-}
-fn default_bg() -> String {
-    "#ffffff".into()
-}
-fn default_layout() -> String {
-    "title-body".into()
-}
-
-#[derive(Deserialize)]
-struct PresentationLite {
-    #[serde(default)]
-    slides: Vec<SlideDto>,
-}
-
-fn text_from_element(element: &serde_json::Value) -> Option<String> {
-    (element.get("type")?.as_str()? == "TextBox").then(|| {
-        element
-            .get("content")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|run| run.get("text").and_then(|text| text.as_str()))
-            .collect::<String>()
-    })
-}
-
-fn hydrate_presentation(content: &serde_json::Value) -> Vec<SlideData> {
-    let parsed = serde_json::from_value::<PresentationLite>(content.clone()).ok();
-    let Some(presentation) = parsed else {
-        return vec![SlideData::empty(0)];
-    };
-    let slides = presentation
-        .slides
-        .into_iter()
+fn text_box_index(elements: &[Value], role: TextBoxRole) -> Option<usize> {
+    let requested = json!(role);
+    let boxes = elements
+        .iter()
         .enumerate()
-        .map(|(i, slide)| {
-            let native_id = slide
-                .id
-                .as_str()
-                .filter(|id| id.parse::<uuid::Uuid>().is_ok())
-                .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let source = content
-                .get("slides")
-                .and_then(|value| value.as_array())
-                .and_then(|items| items.get(i))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let texts: Vec<String> = slide
-                .elements
-                .iter()
-                .filter_map(text_from_element)
-                .collect();
-            let background = slide
-                .background
-                .get("Solid")
-                .and_then(|value| value.as_str())
-                .unwrap_or(&slide.bg_color)
-                .to_string();
-            let transition = slide
-                .transition
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| {
-                    slide
-                        .transition
-                        .get("transition_type")
-                        .and_then(|value| value.as_str())
-                        .map(|value| value.to_ascii_lowercase())
-                })
-                .unwrap_or_else(|| "none".into());
-            let layout = match slide.layout.as_str() {
-                "Blank" => "blank",
-                "TitleOnly" => "title-only",
-                "TwoColumn" => "two-column",
-                "SectionHeader" => "section-header",
-                "TitleSlide" => "title-slide",
-                "TitleAndContent" => "title-body",
-                other => other,
-            }
-            .to_string();
-            SlideData {
-                id: i,
-                native_id,
-                source,
-                title: if slide.title.is_empty() {
-                    texts.first().cloned().unwrap_or_default()
-                } else {
-                    slide.title
-                },
-                body: if slide.body.is_empty() {
-                    texts.get(1).cloned().unwrap_or_default()
-                } else {
-                    slide.body
-                },
-                notes: slide.notes,
-                transition,
-                bg_color: background,
-                layout,
-            }
-        })
-        .collect::<Vec<_>>();
-    if slides.is_empty() {
-        vec![SlideData::empty(0)]
-    } else {
-        slides
+        .filter(|(_, element)| element["type"] == "TextBox");
+    if let Some((index, _)) = boxes
+        .clone()
+        .find(|(_, element)| element["role"] == requested)
+    {
+        return Some(index);
     }
+    // Only unmarked native boxes used the original title/body ordering.
+    boxes
+        .filter(|(_, element)| element["role"].is_null())
+        .nth(usize::from(role == TextBoxRole::Body))
+        .map(|(index, _)| index)
+}
+
+fn slide_text(slide: &Value, role: TextBoxRole) -> String {
+    let elements = slide["elements"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let Some(index) = text_box_index(elements, role) else {
+        return String::new();
+    };
+    elements[index]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|run| run["text"].as_str())
+        .collect()
+}
+
+fn slide_layout(slide: &Value) -> String {
+    match slide["layout"].as_str().unwrap_or("TitleAndContent") {
+        "Blank" => "blank",
+        "TitleOnly" => "title-only",
+        "TwoColumn" => "two-column",
+        "SectionHeader" => "section-header",
+        "TitleSlide" => "title-slide",
+        "TitleAndContent" => "title-body",
+        other => other,
+    }
+    .into()
+}
+
+fn slide_count(content: &Value) -> usize {
+    content["slides"].as_array().map_or(0, Vec::len)
 }
 
 fn canonical_layout(layout: &str) -> &'static str {
@@ -167,7 +87,7 @@ fn canonical_transition(transition: &str) -> serde_json::Value {
 
 fn text_box(id: serde_json::Value, text: &str, title: bool) -> serde_json::Value {
     serde_json::json!({
-        "type": "TextBox", "id": id,
+        "type": "TextBox", "id": id, "role": if title { TextBoxRole::Title } else { TextBoxRole::Body },
         "x": 120.0, "y": if title { 100.0 } else { 300.0 },
         "width": 1680.0, "height": if title { 160.0 } else { 600.0 }, "rotation": 0.0,
         "content": [{"text": text, "bold": title, "italic": false, "underline": false,
@@ -177,130 +97,49 @@ fn text_box(id: serde_json::Value, text: &str, title: bool) -> serde_json::Value
     })
 }
 
-fn merge_presentation(
-    base: &serde_json::Value,
-    slides: &[SlideData],
-    title: &str,
-) -> serde_json::Value {
-    let mut result = base.clone();
-    if !result.is_object() {
-        result = serde_json::json!({});
+fn set_slide_text(slide: &mut Value, role: TextBoxRole, text: &str) {
+    if slide_text(slide, role) == text {
+        return;
     }
-    let object = result.as_object_mut().expect("object initialized above");
-    object
-        .entry("id")
-        .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4()));
-    object.insert("title".into(), serde_json::json!(title));
-    object.entry("master").or_insert_with(|| {
-        serde_json::json!({
-            "background": {"Solid":"#FFFFFF"}, "default_font":"Arial", "default_font_size":18.0,
-            "title_style":null, "body_style":null
-        })
-    });
-    object.entry("theme").or_insert_with(|| {
-        serde_json::json!({
-            "name":"syntra Light", "primary_color":"#2563EB", "secondary_color":"#0F172A",
-            "accent_colors":["#2563EB","#7C3AED","#059669","#D97706","#DC2626","#0891B2"],
-            "heading_font":"Aptos Display", "body_font":"Aptos"
-        })
-    });
-    object.entry("metadata").or_insert_with(|| {
-        serde_json::json!({
-            "author":null, "created_at":chrono::Utc::now(), "modified_at":chrono::Utc::now(),
-            "slide_width":1920.0, "slide_height":1080.0
-        })
-    });
-    if let Some(metadata) = object
-        .get_mut("metadata")
-        .and_then(|value| value.as_object_mut())
-    {
-        metadata.insert("modified_at".into(), serde_json::json!(chrono::Utc::now()));
+    let Some(elements) = slide["elements"].as_array_mut() else {
+        return;
+    };
+    if let Some(index) = text_box_index(elements, role) {
+        let runs = elements[index]["content"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        elements[index]["content"] = json!(super::writer::replace_writer_runs(runs, text));
+    } else if !text.is_empty() {
+        elements.push(text_box(
+            json!(uuid::Uuid::new_v4()),
+            text,
+            role == TextBoxRole::Title,
+        ));
     }
-    let previous = base.get("slides").and_then(|value| value.as_array());
-    let canonical = slides
-        .iter()
-        .map(|slide| {
-            let old = previous
-                .and_then(|items| {
-                    items.iter().find(|item| {
-                        item.get("id").and_then(Value::as_str) == Some(slide.native_id.as_str())
-                    })
-                })
-                .or_else(|| slide.source.is_object().then_some(&slide.source));
-            let mut result = old.cloned().unwrap_or_else(|| json!({}));
-            let mut replaced = 0usize;
-            let mut elements = Vec::new();
-            for element in old
-                .and_then(|old| old["elements"].as_array())
-                .into_iter()
-                .flatten()
-            {
-                if element["type"] == "TextBox" && replaced < 2 {
-                    let text = if replaced == 0 {
-                        &slide.title
-                    } else {
-                        &slide.body
-                    };
-                    let mut next = element.clone();
-                    if text_from_element(element).as_deref() != Some(text.as_str()) {
-                        let runs = element["content"]
-                            .as_array()
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        next["content"] = json!(super::writer::replace_writer_runs(runs, text));
-                    }
-                    elements.push(next);
-                    replaced += 1;
-                } else {
-                    elements.push(element.clone());
-                }
-            }
-            for (index, text) in [&slide.title, &slide.body]
-                .into_iter()
-                .enumerate()
-                .skip(replaced)
-            {
-                elements.push(text_box(json!(uuid::Uuid::new_v4()), text, index == 0));
-            }
-            let original = old.map(|old| hydrate_presentation(&json!({"slides":[old]})).remove(0));
-            result["id"] = json!(slide.native_id);
-            result["elements"] = json!(elements);
-            if original
-                .as_ref()
-                .is_none_or(|old| old.bg_color != slide.bg_color)
-                || result.get("background").is_none()
-            {
-                result["background"] = json!({"Solid":slide.bg_color});
-            }
-            if original
-                .as_ref()
-                .is_none_or(|old| old.transition != slide.transition)
-                || result.get("transition").is_none()
-            {
-                result["transition"] = canonical_transition(&slide.transition);
-            }
-            if original
-                .as_ref()
-                .is_none_or(|old| old.layout != slide.layout)
-                || result.get("layout").is_none()
-            {
-                result["layout"] = json!(canonical_layout(&slide.layout));
-            }
-            if result.get("animations").is_none() {
-                result["animations"] = json!([]);
-            }
-            result["notes"] = json!(slide.notes);
-            if result.get("title").is_some() {
-                result["title"] = json!(slide.title);
-            }
-            if result.get("body").is_some() {
-                result["body"] = json!(slide.body);
-            }
-            result
-        })
-        .collect::<Vec<_>>();
-    object.insert("slides".into(), serde_json::Value::Array(canonical));
-    result
+}
+
+fn update_slide(content: &mut Value, id: &str, edit: impl FnOnce(&mut Value)) {
+    let Some(slide) = content["slides"].as_array_mut().and_then(|slides| {
+        slides
+            .iter_mut()
+            .find(|slide| slide["id"].as_str() == Some(id))
+    }) else {
+        return;
+    };
+    edit(slide);
+    if let Some(metadata) = content["metadata"].as_object_mut() {
+        metadata.insert("modified_at".into(), json!(chrono::Utc::now()));
+    }
+}
+
+fn edit_slide(session: &EditorSession, index: usize, edit: impl FnOnce(&mut Value)) {
+    let mut content = session.content.get();
+    let Some(id) = content["slides"][index]["id"].as_str().map(str::to_owned) else {
+        return;
+    };
+    update_slide(&mut content, &id, edit);
+    session.edit(content);
 }
 
 #[cfg(test)]
@@ -387,66 +226,55 @@ fn set_presentation_theme(content: &mut serde_json::Value, name: &str) {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct SlideData {
-    id: usize,
-    native_id: String,
-    source: serde_json::Value,
-    title: String,
-    body: String,
-    notes: String,
-    transition: String,
-    bg_color: String,
-    layout: String,
-}
-
-impl SlideData {
-    fn empty(id: usize) -> Self {
-        Self {
-            id,
-            native_id: uuid::Uuid::new_v4().to_string(),
-            source: serde_json::Value::Null,
-            title: String::new(),
-            body: String::new(),
-            notes: String::new(),
-            transition: "none".into(),
-            bg_color: "#ffffff".into(),
-            layout: "title-body".into(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod model_tests {
     use super::*;
+    use syntra_doc_engine::{Presentation, Slide, SlideLayout};
 
     #[test]
-    fn simplified_slides_are_upgraded_to_canonical_elements() {
-        let slides = vec![SlideData {
-            id: 0,
-            native_id: uuid::Uuid::new_v4().to_string(),
-            source: serde_json::Value::Null,
-            title: "Quarterly review".into(),
-            body: "Revenue grew".into(),
-            notes: "Mention margin".into(),
-            transition: "fade".into(),
-            bg_color: "#ffffff".into(),
-            layout: "title-body".into(),
-        }];
-        let content = merge_presentation(&serde_json::json!({}), &slides, "Review");
-        assert!(
-            content
-                .pointer("/slides/0/elements/0/content/0/text")
-                .is_some_and(|v| v == "Quarterly review")
-        );
-        assert_eq!(
-            content
-                .pointer("/slides/0/transition/transition_type")
-                .and_then(|v| v.as_str()),
-            Some("Fade")
-        );
-        assert_eq!(hydrate_presentation(&content)[0].body, "Revenue grew");
-        serde_json::from_value::<syntra_doc_engine::Presentation>(content).unwrap();
+    fn notes_leave_target_elements_and_all_other_slides_untouched() {
+        let mut deck = Presentation::new("Deck".into());
+        deck.slides = vec![
+            Slide::new(SlideLayout::Blank),
+            Slide::new(SlideLayout::Blank),
+        ];
+        let id = deck.slides[0].id.to_string();
+        let mut content = json!(deck);
+        let mut expected = content["slides"].clone();
+        expected[0]["notes"] = json!("Note");
+        update_slide(&mut content, &id, |slide| slide["notes"] = json!("Note"));
+        assert_eq!(content["slides"], expected);
+        serde_json::from_value::<Presentation>(content).unwrap();
+    }
+
+    #[test]
+    fn reordering_keeps_native_objects_and_updates_by_id() {
+        let mut deck = Presentation::new("Deck".into());
+        let id = deck.slides[0].id.to_string();
+        deck.slides[0].add_image(10., 20., 40., 50., "image.png");
+        deck.add_slide(SlideLayout::Blank);
+        let mut content = json!(deck);
+        content["slides"].as_array_mut().unwrap().swap(0, 1);
+        let mut expected = content["slides"].clone();
+        expected[1]["notes"] = json!("Moved");
+        update_slide(&mut content, &id, |slide| slide["notes"] = json!("Moved"));
+        assert_eq!(content["slides"], expected);
+    }
+
+    #[test]
+    fn explicit_body_and_title_are_independent_of_object_order() {
+        let mut slide = Slide::new(SlideLayout::Blank);
+        slide.add_text_box(10., 30., 120., 24., "Footer");
+        let mut value = json!(slide);
+        let original = value["elements"][0].clone();
+        set_slide_text(&mut value, TextBoxRole::Body, "Revenue grew");
+        assert_eq!(value["elements"].as_array().unwrap().len(), 2);
+        assert_eq!(slide_text(&value, TextBoxRole::Title), "");
+        set_slide_text(&mut value, TextBoxRole::Title, "Quarterly review");
+        assert_eq!(slide_text(&value, TextBoxRole::Title), "Quarterly review");
+        assert_eq!(slide_text(&value, TextBoxRole::Body), "Revenue grew");
+        assert_eq!(value["elements"][0], original);
+        serde_json::from_value::<Slide>(value).unwrap();
     }
 
     #[test]
@@ -457,42 +285,8 @@ mod model_tests {
             Some("peer".into())
         );
     }
-
-    #[test]
-    fn reordering_keeps_each_slides_native_objects() {
-        let mut first = SlideData::empty(0);
-        first.title = "First".into();
-        let mut second = SlideData::empty(1);
-        second.title = "Second".into();
-        let mut base = merge_presentation(
-            &serde_json::json!({}),
-            &[first.clone(), second.clone()],
-            "Deck",
-        );
-        append_slide_element(
-            &mut base,
-            0,
-            serde_json::json!({"type":"Image","id":uuid::Uuid::new_v4(),"url":"https://example.com/image.png"}),
-        );
-        let reordered = merge_presentation(&base, &[second, first], "Deck");
-        assert!(reordered.pointer("/slides/0/elements/2").is_none());
-        assert_eq!(
-            reordered
-                .pointer("/slides/1/elements/2/type")
-                .and_then(|value| value.as_str()),
-            Some("Image")
-        );
-    }
 }
 
-fn edit_slide(session: &EditorSession, index: usize, edit: impl FnOnce(&mut SlideData)) {
-    let base = session.content.get();
-    let mut slides = hydrate_presentation(&base);
-    if let Some(slide) = slides.get_mut(index) {
-        edit(slide);
-    }
-    session.edit(merge_presentation(&base, &slides, &session.name.get()));
-}
 fn svg_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -810,11 +604,9 @@ fn slide_svg(content: &Value, index: usize) -> String {
         }
     }
     if elements.is_none_or(Vec::is_empty) {
-        let slides = hydrate_presentation(content);
-        let Some(slide) = slides.get(index) else {
-            return String::new();
-        };
-        svg.push_str(&format!("<text x=\"120\" y=\"160\" font-size=\"48\">{}</text><text x=\"120\" y=\"320\" font-size=\"28\">{}</text>",svg_escape(&slide.title),svg_escape(&slide.body)));
+        let title = slide_text(slide_value, TextBoxRole::Title);
+        let body = slide_text(slide_value, TextBoxRole::Body);
+        svg.push_str(&format!(r#"<text x="120" y="160" font-size="48">{}</text><text x="120" y="320" font-size="28">{}</text>"#,svg_escape(&title),svg_escape(&body)));
     }
     svg.push_str("</svg>");
     format!(
@@ -824,17 +616,21 @@ fn slide_svg(content: &Value, index: usize) -> String {
 }
 
 fn slides_command(session: &EditorSession, current: Cage<usize>, command: &str) {
-    let base = session.content.get();
-    let mut slides = hydrate_presentation(&base);
+    let mut content = session.content.get();
+    let Some(slides) = content["slides"].as_array_mut() else {
+        return;
+    };
     let pos = current.get().min(slides.len().saturating_sub(1));
     match command {
         "new-slide" => {
-            slides.push(SlideData::empty(slides.len()));
+            slides.push(json!(syntra_doc_engine::Slide::new(
+                syntra_doc_engine::SlideLayout::TitleAndContent
+            )));
             current.revise(|value| *value = slides.len() - 1);
         }
         "duplicate-slide" => {
             if let Some(mut slide) = slides.get(pos).cloned() {
-                slide.native_id = uuid::Uuid::new_v4().to_string();
+                slide["id"] = json!(uuid::Uuid::new_v4());
                 slides.insert(pos + 1, slide);
                 current.revise(|value| *value = pos + 1);
             }
@@ -853,7 +649,7 @@ fn slides_command(session: &EditorSession, current: Cage<usize>, command: &str) 
         }
         _ => return,
     }
-    session.edit(merge_presentation(&base, &slides, &session.name.get()));
+    session.edit(content);
 }
 
 #[allow(non_snake_case)]
@@ -867,47 +663,48 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         let versions = scope.cage(false);
         let objects = scope.cage(false);
         let titles = content.map(|value| {
-            hydrate_presentation(value)
+            value["slides"]
+                .as_array()
                 .into_iter()
+                .flatten()
                 .enumerate()
-                .map(|(index, slide)| (index, slide.title))
+                .map(|(index, slide)| (index, slide_text(slide, TextBoxRole::Title)))
                 .collect::<Vec<_>>()
         });
         let title = scope.bond(move || {
-            hydrate_presentation(&content.get())
-                .get(current.get())
-                .map(|slide| slide.title.clone())
-                .unwrap_or_default()
+            content.with(|value| slide_text(&value["slides"][current.get()], TextBoxRole::Title))
         });
         let body = scope.bond(move || {
-            hydrate_presentation(&content.get())
-                .get(current.get())
-                .map(|slide| slide.body.clone())
-                .unwrap_or_default()
+            content.with(|value| slide_text(&value["slides"][current.get()], TextBoxRole::Body))
         });
         let notes = scope.bond(move || {
-            hydrate_presentation(&content.get())
-                .get(current.get())
-                .map(|slide| slide.notes.clone())
-                .unwrap_or_default()
+            content.with(|value| {
+                value["slides"][current.get()]["notes"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
         });
         let bg = scope.bond(move || {
-            hydrate_presentation(&content.get())
-                .get(current.get())
-                .map(|slide| slide.bg_color.clone())
-                .unwrap_or_else(|| "#ffffff".into())
+            content.with(|value| {
+                value["slides"][current.get()]["background"]["Solid"]
+                    .as_str()
+                    .unwrap_or("#ffffff")
+                    .to_owned()
+            })
         });
         let transition = scope.bond(move || {
-            hydrate_presentation(&content.get())
-                .get(current.get())
-                .map(|slide| Some(slide.transition.clone()))
-                .unwrap_or_default()
+            content.with(|value| {
+                Some(
+                    value["slides"][current.get()]["transition"]["transition_type"]
+                        .as_str()
+                        .unwrap_or("none")
+                        .to_ascii_lowercase(),
+                )
+            })
         });
         let layout = scope.bond(move || {
-            hydrate_presentation(&content.get())
-                .get(current.get())
-                .map(|slide| Some(slide.layout.clone()))
-                .unwrap_or_default()
+            content.with(|value| Some(slide_layout(&value["slides"][current.get()])))
         });
         let preview = scope.bond(move || slide_background_source(&content.get(), current.get()));
         let render_objects = scope.bond(move || {
@@ -1061,8 +858,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                         .theme(crate::components::ui::theme())
                                         .label("Previous")
                                         .on_press(move || {
-                                            let count =
-                                                hydrate_presentation(&previous.content.get()).len();
+                                            let count = previous.content.with(slide_count);
                                             current.revise(|value| {
                                                 *value = value
                                                     .saturating_sub(1)
@@ -1073,15 +869,14 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                         format!(
                                             "Slide {} / {}",
                                             current.get() + 1,
-                                            hydrate_presentation(&content.get()).len()
+                                            content.with(slide_count)
                                         )
                                     })),
                                     sapid::button()
                                         .theme(crate::components::ui::theme())
                                         .label("Next")
                                         .on_press(move || {
-                                            let count =
-                                                hydrate_presentation(&next.content.get()).len();
+                                            let count = next.content.with(slide_count);
                                             current.revise(|value| {
                                                 *value = (*value + 1).min(count.saturating_sub(1))
                                             });
@@ -1113,7 +908,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                     .value(bg)
                                     .on_value_change(move |value| {
                                         edit_slide(&edit_bg, current.get(), |slide| {
-                                            slide.bg_color = value
+                                            slide["background"] = json!({"Solid":value})
                                         })
                                     }),
                                 text().class("property-label").content("Transition"),
@@ -1131,7 +926,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                     .on_value_change(move |value| {
                                         if let Some(value) = value {
                                             edit_slide(&edit_transition, current.get(), |slide| {
-                                                slide.transition = value
+                                                slide["transition"] = canonical_transition(&value)
                                             })
                                         }
                                     }),
@@ -1154,7 +949,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                     .on_value_change(move |value| {
                                         if let Some(value) = value {
                                             edit_slide(&edit_layout, current.get(), |slide| {
-                                                slide.layout = value
+                                                slide["layout"] = json!(canonical_layout(&value))
                                             })
                                         }
                                     }),
@@ -1167,7 +962,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                 .value(notes)
                                 .on_value_change(move |value| {
                                     edit_slide(&edit_notes, current.get(), |slide| {
-                                        slide.notes = value
+                                        slide["notes"] = value.into()
                                     })
                                 }),
                             sapid::button()
@@ -1186,7 +981,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                         .value(title)
                                         .on_value_change(move |value| {
                                             edit_slide(&edit_title, current.get(), |slide| {
-                                                slide.title = value
+                                                set_slide_text(slide, TextBoxRole::Title, &value)
                                             })
                                         }),
                                     text().class("property-label").content("Slide body"),
@@ -1197,7 +992,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                         .value(body)
                                         .on_value_change(move |value| {
                                             edit_slide(&edit_body, current.get(), |slide| {
-                                                slide.body = value
+                                                set_slide_text(slide, TextBoxRole::Body, &value)
                                             })
                                         }),
                                 ))
@@ -1208,7 +1003,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     format!(
                         "Slide {} of {}",
                         current.get() + 1,
-                        hydrate_presentation(&content.get()).len()
+                        content.with(slide_count)
                     )
                 })),
                 when(objects, move || {
@@ -1245,10 +1040,10 @@ fn slide_objects(session: EditorSession, current: Cage<usize>) -> impl Widget {
         let apply = session.clone();
         let theme = session.clone();
         col().class("slide-object-panel").fill((sapid::title(2).theme(crate::components::ui::theme()).content("Objects & theme"),
-            row().fill((sapid::button().theme(crate::components::ui::theme()).label("Insert rectangle").on_press(move||{let mut value=merge_presentation(&shapes.content.get(),&hydrate_presentation(&shapes.content.get()),&shapes.name.get());append_slide_element(&mut value,current.get(),json!({"type":"Shape","id":uuid::Uuid::new_v4(),"shape_type":"Rectangle","x":300.,"y":300.,"width":400.,"height":240.,"rotation":0.,"fill_color":"#DBEAFE","stroke_color":"#2563eb","stroke_width":2.}));shapes.edit(value);}),
+            row().fill((sapid::button().theme(crate::components::ui::theme()).label("Insert rectangle").on_press(move||{let mut value=shapes.content.get();append_slide_element(&mut value,current.get(),json!({"type":"Shape","id":uuid::Uuid::new_v4(),"shape_type":"Rectangle","x":300.,"y":300.,"width":400.,"height":240.,"rotation":0.,"fill_color":"#DBEAFE","stroke_color":"#2563eb","stroke_width":2.}));shapes.edit(value);}),
                 sapid::text_field().theme(crate::components::ui::theme()).name("Image URL").value(url).on_value_change(move|value|url.revise(|current|*current=value)),
-                sapid::button().theme(crate::components::ui::theme()).label("Insert image").on_press(move||{let mut value=merge_presentation(&image.content.get(),&hydrate_presentation(&image.content.get()),&image.name.get());append_slide_element(&mut value,current.get(),json!({"type":"Image","id":uuid::Uuid::new_v4(),"url":url.get(),"alt_text":"Slide image","x":300.,"y":300.,"width":640.,"height":360.,"rotation":0.}));image.edit(value);}),
-                sapid::button().theme(crate::components::ui::theme()).label("Insert chart").on_press(move||{let mut value=merge_presentation(&chart.content.get(),&hydrate_presentation(&chart.content.get()),&chart.name.get());append_slide_element(&mut value,current.get(),json!({"type":"Chart","id":uuid::Uuid::new_v4(),"chart_type":"Bar","x":800.,"y":400.,"width":800.,"height":400.,"data":{"labels":["A","B","C"],"datasets":[{"name":"Series 1","values":[12.,24.,18.],"color":"#2563eb"}]}}));chart.edit(value);}),
+                sapid::button().theme(crate::components::ui::theme()).label("Insert image").on_press(move||{let mut value=image.content.get();append_slide_element(&mut value,current.get(),json!({"type":"Image","id":uuid::Uuid::new_v4(),"url":url.get(),"alt_text":"Slide image","x":300.,"y":300.,"width":640.,"height":360.,"rotation":0.}));image.edit(value);}),
+                sapid::button().theme(crate::components::ui::theme()).label("Insert chart").on_press(move||{let mut value=chart.content.get();append_slide_element(&mut value,current.get(),json!({"type":"Chart","id":uuid::Uuid::new_v4(),"chart_type":"Bar","x":800.,"y":400.,"width":800.,"height":400.,"data":{"labels":["A","B","C"],"datasets":[{"name":"Series 1","values":[12.,24.,18.],"color":"#2563eb"}]}}));chart.edit(value);}),
                 sapid::button().theme(crate::components::ui::theme()).label("Animate first object").on_press(move||{let mut value=animation.content.get();add_default_animation(&mut value,current.get());animation.edit(value);}),
                 sapid::native_select("presentation-theme").theme(crate::components::ui::theme()).name("Theme").options(["syntra Light","Midnight","Editorial"].map(|key|sapid::select_option(key,key))).on_value_change(move|value|if let Some(value)=value{let mut next=theme.content.get();set_presentation_theme(&mut next,&value);theme.edit(next);})
             )),
@@ -1265,8 +1060,9 @@ mod glory_roundtrip_tests {
     use super::*;
     #[test]
     fn editing_text_preserves_geometry_formatting_and_slide_metadata() {
-        let slides = vec![SlideData::empty(0)];
-        let mut base = merge_presentation(&json!({}), &slides, "Deck");
+        let mut base = json!(syntra_doc_engine::Presentation::new("Deck".into()));
+        base["slides"][0]["elements"] =
+            json!([text_box(json!(uuid::Uuid::new_v4()), "Original", true)]);
         base["slides"][0]["elements"][0]["content"][0]["text"] = json!("Original");
         base["slides"][0]["elements"][0]["content"][0]["font_family"] = json!("Georgia");
         base["slides"][0]["elements"][0]["content"][0]["underline"] = json!(true);
@@ -1274,9 +1070,16 @@ mod glory_roundtrip_tests {
         base["slides"][0]["elements"][0]["rotation"] = json!(15.);
         base["slides"][0]["custom_metadata"] = json!({"preserve":"yes"});
         base["slides"][0]["transition"] = json!({"transition_type":"Fade","duration_ms":3500});
-        let mut hydrated = hydrate_presentation(&base);
-        hydrated[0].title = "Original edited".into();
-        let saved = merge_presentation(&base, &hydrated, "Deck");
+        let mut saved = base.clone();
+        set_slide_text(
+            &mut saved["slides"][0],
+            TextBoxRole::Title,
+            "Original edited",
+        );
+        assert_eq!(
+            slide_text(&saved["slides"][0], TextBoxRole::Title),
+            "Original edited"
+        );
         assert_eq!(saved["slides"][0]["elements"][0]["x"], 245.);
         assert_eq!(saved["slides"][0]["elements"][0]["rotation"], 15.);
         assert_eq!(

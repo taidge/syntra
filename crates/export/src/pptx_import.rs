@@ -1312,8 +1312,19 @@ impl Context<'_, '_> {
             || preset.is_none()
             || (!content.is_empty() && preset == Some("rect"));
         if text_box {
+            use syntra_doc_engine::slides::TextBoxRole;
+            let placeholder_type = node
+                .desc("ph")
+                .and_then(|ph| ph.attr("type"))
+                .or_else(|| fallback.as_ref()?.desc("ph")?.attr("type"));
+            let role = match placeholder_type {
+                Some("title" | "ctrTitle") => TextBoxRole::Title,
+                Some("body" | "subTitle" | "obj") => TextBoxRole::Body,
+                _ => TextBoxRole::Other,
+            };
             return Some(SlideElement::TextBox(TextBox {
                 id,
+                role: Some(role),
                 x: b.x,
                 y: b.y,
                 width: b.width,

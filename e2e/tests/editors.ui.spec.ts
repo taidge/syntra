@@ -79,6 +79,23 @@ test.describe('Glory document editors @ui', () => {
     await expect(page.getByRole('textbox', { name: 'Document body', exact: true })).toContainText('Glory Writer saved 世界');
   });
 
+  test('Changing speaker notes leaves both blank slides free of generated text boxes', async ({ page, request }) => {
+    const fixture = await createDocument(request, 'slides');
+    const content = await documentContent(request, fixture);
+    content.slides[0].layout = 'Blank';
+    content.slides.push({ ...content.slides[0], id: '35edf612-887a-412e-9e18-da0820b18d3e' });
+    const seeded = await request.put(`${API_BASE}/documents/${fixture.id}`, {
+      headers: { Authorization: `Bearer ${fixture.token}` }, data: { content, expected_version: 1 },
+    });
+    expect(seeded.ok()).toBeTruthy();
+    await openEditor(page, fixture, 'slides');
+    await page.getByRole('button', { name: 'Content', exact: true }).click();
+    await page.getByRole('textbox', { name: 'Speaker notes', exact: true }).fill('Only these notes change');
+    content.slides[0].notes = 'Only these notes change';
+    await expect.poll(async () => (await documentContent(request, fixture)).slides, { timeout: 15_000 })
+      .toEqual(content.slides);
+  });
+
   test('Slides saves title, body, notes and newly created slides', async ({ page, request }) => {
     const fixture = await createDocument(request, 'slides');
     await openEditor(page, fixture, 'slides');

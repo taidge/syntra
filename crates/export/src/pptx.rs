@@ -13,6 +13,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use syntra_doc_engine::slides::{
     ChartType, ElementGroup, Presentation, Shape, ShapeType, Slide, SlideChart, SlideElement,
     SlideImage, SlideTable, SlideTextLayout, SlideTextRun, SlideVideo, TableCellBorders, TextBox,
+    TextBoxRole,
 };
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -1112,9 +1113,22 @@ fn text_box_to_xml(tb: &TextBox, sp_id: u32, resources: &SlideResources, xml: &m
     let h_emu = (tb.height * 9525.0) as i64;
 
     xml.push_str(&format!(
-        "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"TextBox {}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>",
-        sp_id, sp_id
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="{sp_id}" name="TextBox {sp_id}"/><p:cNvSpPr txBox="1"/>"#
     ));
+    let placeholder = match tb.role {
+        Some(TextBoxRole::Title) => Some("title"),
+        Some(TextBoxRole::Body) => Some("body"),
+        Some(TextBoxRole::Other) | None => None,
+    };
+    if let Some(kind) = placeholder {
+        // The generated blank layout has no inherited indices. Keep each placeholder distinct.
+        xml.push_str(&format!(
+            r#"<p:nvPr><p:ph type="{kind}" idx="{sp_id}"/></p:nvPr>"#
+        ));
+    } else {
+        xml.push_str("<p:nvPr/>");
+    }
+    xml.push_str("</p:nvSpPr>");
     xml.push_str(&format!(
         "<p:spPr><a:xfrm rot=\"{rotation}\"><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>",
         x_emu, y_emu, w_emu, h_emu
