@@ -140,6 +140,22 @@ impl Book {
                 }
             }
         }
+        // Structural edits read the raw pivot metadata. Apply the engine's migration
+        // before any edits, preserving unrelated fields in the original JSON.
+        if content["pivot_tables"]
+            .as_array()
+            .is_some_and(|pivots| pivots.iter().any(|p| p.get("output_rows").is_none()))
+            && let Ok(book) = serde_json::from_value::<syntra_doc_engine::Workbook>(content.clone())
+            && let Some(pivots) = content["pivot_tables"].as_array_mut()
+        {
+            for (raw, migrated) in pivots.iter_mut().zip(book.pivot_tables) {
+                if raw.get("output_rows").is_none() {
+                    raw["output_rows"] = migrated.output_rows.into();
+                    raw["source_start"]["row"] = migrated.source_start.row.into();
+                    raw["target"]["row"] = migrated.target.row.into();
+                }
+            }
+        }
         let (mut sheets, cells, styles, merged_cells) = hydrate_workbook(&content);
         if sheets.is_empty() {
             sheets.push("Sheet1".into());
@@ -4469,6 +4485,14 @@ mod new_cell_format_regressions {
             CellValue::Number(7.)
         ));
         result.refresh_pivot(pivot.id).unwrap();
+        let mut legacy = serde_json::json!(result);
+        legacy["pivot_tables"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_rows");
+        let mut hydrated = Book::default();
+        hydrated.hydrate(legacy);
+        assert_eq!(hydrated.content["pivot_tables"][0]["output_rows"], 2);
         assert_eq!(before, serde_json::json!(result.sheets[target]));
         assert!(book.conditional_style(1, 1, 1).unwrap().bold);
         assert!(book.conditional_style(1, 2, 1).is_none());

@@ -890,3 +890,50 @@ fn new_summary_round_trips_through_office_pivot_parts_without_custom_cache() {
         CellValue::Number(21.)
     ));
 }
+
+#[test]
+fn blank_pivot_keys_do_not_grant_ownership_of_the_next_row() {
+    for with_group in [true, false] {
+        let mut book = Workbook::new("Totals".into());
+        let source = &mut book.sheets[0];
+        source.set_cell(0, 0, CellValue::Text("Group".into()));
+        source.set_cell(0, 1, CellValue::Text("Amount".into()));
+        if with_group {
+            source.set_cell(1, 0, CellValue::Text("East".into()));
+        }
+        source.set_cell(1, 1, CellValue::Number(10.));
+        source.set_cell(2, 1, CellValue::Number(20.));
+        source.set_cell(3, 0, CellValue::Text(String::new()));
+        source.set_cell(3, 1, CellValue::Number(30.));
+        let (pivot, mut output) = PivotTable::summary(
+            source,
+            MergedRange {
+                start: CellRef::new(0, 0),
+                end: CellRef::new(3, 1),
+            },
+            "Pivot1".into(),
+        )
+        .unwrap();
+        let below = 1 + pivot.output_rows;
+        output.set_cell(below, 0, CellValue::Text("Keep".into()));
+        output.set_cell(below, 1, CellValue::Number(99.));
+        book.sheets.push(output);
+        book.pivot_tables.push(pivot);
+        let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+        let definition = part(&bytes, "xl/pivotTables/pivotTable1.xml");
+        assert!(definition.contains(&format!(r#"<location ref="A1:B{below}""#)));
+        assert!(definition.contains(&format!(r#"<rowItems count="{}""#, below - 1)));
+        let standard = replace(&bytes, "unused", "");
+        let mut reopened = syntra_export::xlsx::xlsx_to_workbook(&standard).unwrap();
+        assert_eq!(reopened.pivot_tables[0].output_rows, below - 1);
+        reopened.sheets[0].set_cell(1, 0, CellValue::Empty);
+        reopened.refresh_pivot(reopened.pivot_tables[0].id).unwrap();
+        assert!(
+            matches!(&reopened.sheets[1].get_cell(below, 0).unwrap().value, CellValue::Text(v) if v == "Keep")
+        );
+        assert!(matches!(
+            reopened.sheets[1].get_cell(below, 1).unwrap().value,
+            CellValue::Number(99.)
+        ));
+    }
+}

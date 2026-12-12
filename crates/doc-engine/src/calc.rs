@@ -20,7 +20,7 @@ pub use structure::{AxisEdit, SheetAxis, rename_sheet_references};
 // ---------------------------------------------------------------------------
 
 /// A Calc workbook — spreadsheet similar to Excel / Google Sheets.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Workbook {
     pub id: Uuid,
     pub title: String,
