@@ -190,6 +190,7 @@ impl Slide {
         let id = Uuid::new_v4();
         self.elements.push(SlideElement::TextBox(TextBox {
             id,
+            role: Some(TextBoxRole::Other),
             x,
             y,
             width,
@@ -268,10 +269,20 @@ pub enum SlideElement {
     Group(ElementGroup),
 }
 
+/// Explicit editing targets. Imported annotations and free text are not placeholders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextBoxRole {
+    Title,
+    Body,
+    Other,
+}
+
 /// A text box on a slide.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextBox {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TextBoxRole>,
     pub x: f32,
     pub y: f32,
     pub width: f32,
