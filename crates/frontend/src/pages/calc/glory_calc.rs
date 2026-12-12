@@ -1420,6 +1420,9 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             })
     });
     let failed = scope.cage(false);
+    // A request belongs to the exact local edit revision, including a draft
+    // committed by the export button. Never drain it on an unrelated save.
+    let pending_export = scope.cage(None::<(u64, &'static str)>);
     #[cfg(target_arch = "wasm32")]
     let waiting_for_calculation = scope.cage(false);
     #[cfg(target_arch = "wasm32")]
@@ -1473,6 +1476,10 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 } else {
                     DocumentSave::Unconfirmed
                 };
+                if !matches!(outcome, DocumentSave::Saved(_)) {
+                    pending_export.revise(|request| *request = None);
+                }
+                let mut download = None;
                 match outcome {
                     DocumentSave::Saved(next_version) => {
                         if next_version >= version.get() && ed.book.with(|book| book.conflict.is_none()) {
@@ -1481,6 +1488,13 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             ed.status.revise(|value| {
                                 *value = if ed.book.with(|book| book.dirty) { "Unsaved changes" } else { "Saved" }.into();
                             });
+                            if let Some((requested, format)) = pending_export.get()
+                                && requested == revision {
+                                download = Some((format, next_version));
+                                pending_export.revise(|request| *request = None);
+                            }
+                        } else {
+                            pending_export.revise(|request| *request = None);
                         }
                     }
                     DocumentSave::Changed(snapshot) => {
@@ -1531,6 +1545,11 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     }
                 }
                 saving.revise(|v| *v = false);
+                if let Some((format, confirmed)) = download
+                    && let Err(error) = export_document(&id, format, confirmed, &token).await
+                    && weak.upgrade().is_some() {
+                    ed.status.revise(|v| *v = error);
+                }
             });
         }
     });
@@ -1921,20 +1940,44 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         )),
     ];
     let extra_formats = formats.split_off(2);
-    let export: Vec<Box<dyn Widget>> = ["xlsx", "csv", "pdf", "ods"]
+    scope.effect(move || {
+        if let Some((revision, _)) = pending_export.get()
+            && ed
+                .book
+                .with(|book| book.conflict.is_some() || book.revision != revision)
+        {
+            pending_export.revise(|request| *request = None);
+        }
+    });
+    let export: Vec<Box<dyn Widget>> = ["xlsx", "csv", "pdf"]
         .into_iter()
         .map(|format| {
             let id = id.clone();
             let token = token.clone();
             let weak = scope.downgrade();
+            let save = save.clone();
             action(&format!("Export {format}"), move || {
+                if !loaded.get()
+                    || ed.book.with(|book| book.conflict.is_some())
+                    || !auth.with(|state| state.token.as_deref() == Some(token.as_str()))
+                    || !ed.finish_edit(false)
+                {
+                    return;
+                }
+                if ed.book.with(|book| book.dirty) {
+                    let revision = ed.book.with(|book| book.revision);
+                    pending_export.revise(|request| *request = Some((revision, format)));
+                    save();
+                    return;
+                }
                 let Some(scope) = weak.upgrade() else {
                     return;
                 };
                 let id = id.clone();
                 let token = token.clone();
+                let confirmed = version.get();
                 let _ = scope.spawn(async move {
-                    if let Err(error) = export_document(&id, format, &token).await {
+                    if let Err(error) = export_document(&id, format, confirmed, &token).await {
                         ed.status.revise(|v| *v = error);
                     }
                 });

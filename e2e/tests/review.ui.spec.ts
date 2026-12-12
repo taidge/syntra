@@ -139,7 +139,7 @@ test.describe('Review browser regressions @ui', () => {
     for (const [address, , displayed] of cells) {
       await expect(page.getByRole('button', { name: address, exact: true })).toHaveText(displayed);
     }
-    const response = page.waitForResponse(value => value.url().endsWith(`/api/v1/documents/${id}/export/csv`) && value.request().method() === 'POST');
+    const response = page.waitForResponse(value => value.url().endsWith(`/api/v1/documents/${id}/export/csv?expected_version=${persisted.version}`) && value.request().method() === 'POST');
     const download = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Export csv', exact: true }).click();
     const exported = await response;
@@ -271,6 +271,36 @@ test.describe('Ambiguous document saves @ui', () => {
     await expect(page.locator('.save-status')).toHaveText(kind === 'writer' ? 'All changes saved' : 'Saved');
     return { document: body.data, headers, endpoint: `/api/v1/documents/${body.data.id}` };
   }
+
+  test('Calc export commits the formula draft before downloading the confirmed revision', async ({ page, request }) => {
+    const { endpoint } = await openEditor(page, request, 'calc');
+    const requests: string[] = [];
+    page.on('request', req => {
+      if (req.url().includes(endpoint) && ['PUT', 'POST'].includes(req.method()))
+        requests.push(req.method() + ' ' + req.url().split(endpoint)[1]);
+    });
+    await expect(page.getByRole('button', { name: 'Export ods', exact: true })).toHaveCount(0);
+    await page.getByRole('textbox', { name: 'Formula', exact: true }).fill('=6*7');
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export csv', exact: true }).click();
+    expect(await readFile((await (await download).path())!, 'utf8')).toBe('42\r\n');
+    expect(requests).toEqual(['PUT ', 'POST /export/csv?expected_version=2']);
+  });
+
+  test('Clean Writer export skips PUT and pins the displayed revision', async ({ page, request }) => {
+    const { endpoint } = await openEditor(page, request, 'writer');
+    const requests: string[] = [];
+    page.on('request', req => {
+      if (req.url().includes(endpoint) && ['PUT', 'POST'].includes(req.method()))
+        requests.push(req.method() + ' ' + req.url().split(endpoint)[1]);
+    });
+    await page.getByRole('menuitem', { name: 'File', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Export', exact: true }).press('ArrowRight');
+    const download = page.waitForEvent('download');
+    await page.getByRole('menuitem', { name: 'DOCX', exact: true }).click();
+    await download;
+    expect(requests).toEqual(['POST /export/docx?expected_version=1']);
+  });
 
   for (const exit of ['back link', 'refresh after blur'] as const) {
     test(`Calc retains an unapplied formula draft on ${exit}`, async ({ page, request }) => {

@@ -177,7 +177,7 @@ impl EditorSession {
         } else if self.dirty.get() && self.content.get() != content {
             self.remote.revise(|value| *value = Some(content));
             self.remote_version.set(version);
-            self.timer.borrow_mut().take();
+            self.cancel_queued_save();
             self.status.revise(|value| {
                 *value = "Conflict: local changes preserved; choose a version before saving.".into()
             });
@@ -400,7 +400,13 @@ impl EditorSession {
                 let Some(body) = body else {
                     let format = session.exports.borrow_mut().pop_front();
                     if let Some(format) = format {
-                        let result = export_document(&session.id, format, &session.token()).await;
+                        let result = export_document(
+                            &session.id,
+                            format,
+                            session.version.get(),
+                            &session.token(),
+                        )
+                        .await;
                         if session.scope.upgrade().is_none() {
                             break;
                         }
@@ -435,6 +441,10 @@ impl EditorSession {
                             break;
                         }
                         if version < session.version.get() {
+                            session.cancel_queued_save();
+                            session.status.revise(|text| {
+                                *text = "The document changed. Review it before exporting.".into()
+                            });
                             continue;
                         }
                         session.version.revise(|value| *value = version);
@@ -477,8 +487,24 @@ impl EditorSession {
         });
     }
     pub fn export(&self, format: &'static str) {
-        self.exports.borrow_mut().push_back(format);
-        self.save();
+        if !self.loaded.get() || self.remote.get().is_some() || self.save_unconfirmed.get() {
+            return;
+        }
+        if self.dirty.get() {
+            self.exports.borrow_mut().push_back(format);
+            self.save();
+        } else if let Some(scope) = self.scope.upgrade() {
+            let version = self.version.get();
+            let session = self.clone();
+            let token = self.token();
+            let _ = scope.spawn(async move {
+                if let Err(error) = export_document(&session.id, format, version, &token).await
+                    && session.scope.upgrade().is_some()
+                {
+                    session.status.revise(|value| *value = error);
+                }
+            });
+        }
     }
 }
 pub(super) fn editor_header(
