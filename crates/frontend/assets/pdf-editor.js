@@ -494,29 +494,29 @@ async function save(editor) {
 async function convert(editor) {
   if (editor.busy || editor.protected || !editor.pdf) return;
   if (editor.dirty && !await save(editor)) return;
+  if (editor.destroyed) return;
   setBusy(editor, true);
   try {
-    showMessage(editor, 'Converting text to an editable Writer document…');
+    showMessage(editor, 'Reading PDF text…');
+    const controller = new AbortController();
+    editor.ocrAbort = controller;
+    const cancelled = () => controller.abort();
+    editor.abort.signal.addEventListener('abort', cancelled, { once: true });
+    editor.root.querySelector('[data-action="cancel-ocr"]').hidden = false;
     let ocr_pages;
-    for (let index = 1; index <= editor.pdf.numPages; index++) {
-      const page = await editor.pdf.getPage(index);
-      const text = await page.getTextContent();
-      if (!text.items.some(item => item.str?.trim())) {
-        editor.ocrAbort = new AbortController();
-        editor.root.querySelector('[data-action="cancel-ocr"]').hidden = false;
-        const cancelled = () => editor.ocrAbort?.abort();
-        editor.abort.signal.addEventListener('abort', cancelled, { once: true });
-        try {
-          showMessage(editor, 'Recognizing scanned pages locally…');
-          const { recognizePdfPages } = await import('/assets/pdf-ocr.js');
-          ocr_pages = await recognizePdfPages(editor.pdf, {
-            signal: editor.ocrAbort.signal,
-            onProgress: progress => showMessage(editor, typeof progress === 'string' ? progress : progress.message || `${progress.status || 'Recognizing text'} ${Math.round((progress.progress || 0) * 100)}%`),
-          });
-        } finally { editor.abort.signal.removeEventListener('abort', cancelled); }
-        break;
-      }
+    try {
+      const { recognizePdfPages } = await import('/assets/pdf-ocr.js');
+      ocr_pages = await recognizePdfPages(editor.pdf, {
+        signal: controller.signal,
+        onProgress: progress => showMessage(editor, progress.message),
+      });
+      controller.signal.throwIfAborted();
+    } finally {
+      editor.abort.signal.removeEventListener('abort', cancelled);
+      editor.ocrAbort = null;
+      if (editor.root) editor.root.querySelector('[data-action="cancel-ocr"]').hidden = true;
     }
+    showMessage(editor, 'Converting text to an editable Writer document…');
     const response = await api(editor, `/files/${editor.fileId}/pdf/convert`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expected_etag: editor.etag, name: editor.name.replace(/\.pdf$/i, ''), ...(ocr_pages ? { ocr_pages } : {}) }),
@@ -527,8 +527,6 @@ async function convert(editor) {
     if (error.name === 'AbortError') showMessage(editor, 'Text recognition cancelled. Your PDF is unchanged.');
     else throw error;
   } finally {
-    editor.ocrAbort = null;
-    if (editor.root) editor.root.querySelector('[data-action="cancel-ocr"]').hidden = true;
     setBusy(editor, false);
   }
 }
