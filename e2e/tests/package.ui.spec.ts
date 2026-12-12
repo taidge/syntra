@@ -6,6 +6,14 @@ test('package smoke: real login saves and reloads Writer and Calc Worker results
   const email=uniqueEmail();const password='PackageSmoke@12345';
   await registerUser(request,uniqueUsername(),email,password);
   const errors:string[]=[];page.on('pageerror',error=>errors.push(error.message));
+  page.context().on('response', response => {
+    const path = new URL(response.url()).pathname;
+    if (response.status() === 429 && path.startsWith('/assets/')) {
+      const message = 'Asset request limit exceeded for ' + path;
+      errors.push(message);
+      console.error(message);
+    }
+  });
   await page.addInitScript(()=>localStorage.setItem('locale','en'));
   await page.goto('/login');
   await expect(page).toHaveTitle('Syntra Office');

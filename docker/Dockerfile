@@ -17,11 +17,16 @@ RUN target="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import j
 RUN cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown \
     | python3 -c 'import json, shutil, sys; from pathlib import Path; sapid = next(p for p in json.load(sys.stdin)["packages"] if p["name"] == "sapid"); shutil.copyfile(Path(sapid["manifest_path"]).parent / "styles/sapid.css", "/app/distribution/static/assets/sapid.css")'
 
+FROM pdf-assets AS web-assets
+COPY --from=builder /app/distribution/static/ /web-assets/
+COPY crates/frontend/bundle-wasm-glue.mjs ./crates/frontend/
+RUN node crates/frontend/bundle-wasm-glue.mjs /web-assets/assets
+
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 chromium chromium-sandbox fonts-liberation && rm -rf /var/lib/apt/lists/* && useradd --uid 10001 --create-home syntra && mkdir /data && chown syntra:syntra /data
 WORKDIR /app
-COPY --from=builder /app/distribution/ /app/
-COPY --from=pdf-assets /web-assets/assets/pdf-vendor/ /app/static/assets/pdf-vendor/
+COPY --from=builder /app/distribution/syntra-server /app/syntra-server
+COPY --from=web-assets /web-assets/ /app/static/
 COPY config/ /app/config/
 COPY migrations/ /app/migrations/
 ENV RUST_LOG=info SYNTRA_ENV=production

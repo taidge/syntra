@@ -268,7 +268,8 @@ function Start-SyntraSmokeServer {
     }
     $port = Get-SyntraSmokePort
     # Write an isolated overlay in the copied package, using stable paths and
-    # secret across both starts. The caller's config files are never modified.
+    # secret across both starts. Keep the default asset request limit, as in
+    # the production container. The caller's config files are never modified.
     $database = (Join-Path $taskRuntime 'office.sqlite').Replace('\', '/') | ConvertTo-Json -Compress
     $storage = (Join-Path $taskRuntime 'files').Replace('\', '/') | ConvertTo-Json -Compress
     @"
@@ -290,8 +291,6 @@ default_quota_mb = 100
 enabled = false
 [trash]
 auto_delete_enabled = false
-[rate_limit]
-enabled = false
 "@ | Set-Content -LiteralPath (Join-Path $taskPackage 'config/package-smoke.toml') -Encoding utf8NoBOM
     $record = Start-SyntraSmokeProcess -Executable $taskExecutable -Directory $taskPackage -Arguments @() -Environment @{ SYNTRA_ENV = 'package-smoke' } -Label "server-$Round"
     $script:taskBaseUrl = "http://127.0.0.1:$port"
