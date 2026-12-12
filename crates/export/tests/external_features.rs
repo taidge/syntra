@@ -842,3 +842,98 @@ fn calc_reader_preserves_excel_column_widths_merges_and_short_dates() {
         "The far-right column must remain on the printed page"
     );
 }
+
+#[test]
+fn new_summary_round_trips_through_office_pivot_parts_without_custom_cache() {
+    use syntra_doc_engine::calc::{MergedRange, PivotTable, Workbook};
+    let mut book = Workbook::new("Totals".into());
+    let sheet = &mut book.sheets[0];
+    sheet.set_cell(0, 0, CellValue::Text("Group".into()));
+    sheet.set_cell(0, 1, CellValue::Text("Amount".into()));
+    for (row, label) in [(1, "A"), (2, "B"), (3, "A")] {
+        sheet.set_cell(row, 0, CellValue::Text(label.into()));
+        sheet.set_cell(row, 1, CellValue::Number(7.));
+    }
+    let (pivot, result) = PivotTable::summary(
+        sheet,
+        MergedRange {
+            start: CellRef::new(0, 0),
+            end: CellRef::new(3, 1),
+        },
+        "Pivot1".into(),
+    )
+    .unwrap();
+    book.sheets.push(result);
+    book.pivot_tables.push(pivot);
+    let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    assert!(
+        part(&bytes, "xl/pivotCache/pivotCacheDefinition1.xml")
+            .contains(r#"<worksheetSource ref="A1:B4""#)
+    );
+    assert!(part(&bytes, "xl/pivotTables/pivotTable1.xml").contains(r#"<location ref="A1:B3""#));
+    let external = replace(&bytes, "unused", "");
+    let mut reopened = syntra_export::xlsx::xlsx_to_workbook(&external).unwrap();
+    let pivot = &reopened.pivot_tables[0];
+    assert_eq!(pivot.output_rows, 2);
+    assert_eq!(pivot.target, CellRef::new(1, 0));
+    assert_eq!(pivot.source_start, CellRef::new(1, 0));
+    let id = pivot.id;
+    assert!(matches!(
+        reopened.sheets[1].get_cell(1, 1).unwrap().value,
+        CellValue::Number(14.)
+    ));
+    reopened.sheets[0].set_cell(2, 0, CellValue::Text("A".into()));
+    reopened.refresh_pivot(id).unwrap();
+    assert_eq!(reopened.pivot_tables[0].output_rows, 1);
+    assert!(matches!(
+        reopened.sheets[1].get_cell(1, 1).unwrap().value,
+        CellValue::Number(21.)
+    ));
+}
+
+#[test]
+fn blank_pivot_keys_do_not_grant_ownership_of_the_next_row() {
+    for with_group in [true, false] {
+        let mut book = Workbook::new("Totals".into());
+        let source = &mut book.sheets[0];
+        source.set_cell(0, 0, CellValue::Text("Group".into()));
+        source.set_cell(0, 1, CellValue::Text("Amount".into()));
+        if with_group {
+            source.set_cell(1, 0, CellValue::Text("East".into()));
+        }
+        source.set_cell(1, 1, CellValue::Number(10.));
+        source.set_cell(2, 1, CellValue::Number(20.));
+        source.set_cell(3, 0, CellValue::Text(String::new()));
+        source.set_cell(3, 1, CellValue::Number(30.));
+        let (pivot, mut output) = PivotTable::summary(
+            source,
+            MergedRange {
+                start: CellRef::new(0, 0),
+                end: CellRef::new(3, 1),
+            },
+            "Pivot1".into(),
+        )
+        .unwrap();
+        let below = 1 + pivot.output_rows;
+        output.set_cell(below, 0, CellValue::Text("Keep".into()));
+        output.set_cell(below, 1, CellValue::Number(99.));
+        book.sheets.push(output);
+        book.pivot_tables.push(pivot);
+        let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+        let definition = part(&bytes, "xl/pivotTables/pivotTable1.xml");
+        assert!(definition.contains(&format!(r#"<location ref="A1:B{below}""#)));
+        assert!(definition.contains(&format!(r#"<rowItems count="{}""#, below - 1)));
+        let standard = replace(&bytes, "unused", "");
+        let mut reopened = syntra_export::xlsx::xlsx_to_workbook(&standard).unwrap();
+        assert_eq!(reopened.pivot_tables[0].output_rows, below - 1);
+        reopened.sheets[0].set_cell(1, 0, CellValue::Empty);
+        reopened.refresh_pivot(reopened.pivot_tables[0].id).unwrap();
+        assert!(
+            matches!(&reopened.sheets[1].get_cell(below, 0).unwrap().value, CellValue::Text(v) if v == "Keep")
+        );
+        assert!(matches!(
+            reopened.sheets[1].get_cell(below, 1).unwrap().value,
+            CellValue::Number(99.)
+        ));
+    }
+}

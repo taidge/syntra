@@ -140,6 +140,22 @@ impl Book {
                 }
             }
         }
+        // Structural edits read the raw pivot metadata. Apply the engine's migration
+        // before any edits, preserving unrelated fields in the original JSON.
+        if content["pivot_tables"]
+            .as_array()
+            .is_some_and(|pivots| pivots.iter().any(|p| p.get("output_rows").is_none()))
+            && let Ok(book) = serde_json::from_value::<syntra_doc_engine::Workbook>(content.clone())
+            && let Some(pivots) = content["pivot_tables"].as_array_mut()
+        {
+            for (raw, migrated) in pivots.iter_mut().zip(book.pivot_tables) {
+                if raw.get("output_rows").is_none() {
+                    raw["output_rows"] = migrated.output_rows.into();
+                    raw["source_start"]["row"] = migrated.source_start.row.into();
+                    raw["target"]["row"] = migrated.target.row.into();
+                }
+            }
+        }
         let (mut sheets, cells, styles, merged_cells) = hydrate_workbook(&content);
         if sheets.is_empty() {
             sheets.push("Sheet1".into());
@@ -415,25 +431,69 @@ impl Book {
         conditional_style_for(&self.content, si, row, col, value)
     }
 
-    fn pivot_sum_rows(&self, si: usize, range: MergedRange) -> Option<Vec<(String, f64)>> {
+    fn add_pivot(
+        &mut self,
+        si: usize,
+        range: MergedRange,
+    ) -> std::result::Result<usize, &'static str> {
+        use syntra_doc_engine::calc::{PivotTable, Sheet};
+        let mut content = self.serialize_raw();
+        // Project only the selection, preserving typed constants and requiring
+        // all selected formulas to have completed in the worker.
+        let mut source = Sheet::new(self.snapshot.sheets[si].clone());
+        source.id = serde_json::from_value(content["sheets"][si]["id"].clone())
+            .map_err(|_| "calc.pivot_selection")?;
         self.ensure_calculated();
-        let cache = self.calculation.borrow();
-        let values = &cache.as_ref()?.values;
-        let value_col = (range.start.1 + 1).min(range.end.1);
-        let mut groups = std::collections::BTreeMap::<String, f64>::new();
-        for row in range.start.0..=range.end.0 {
-            let label = self.resolved_cell(values, (si, row, range.start.1))?;
-            let value = self.resolved_cell(values, (si, row, value_col))?;
-            let number = match value {
-                CellValue::Number(n) => Some(*n),
-                CellValue::Text(text) => text.parse::<f64>().ok(),
-                _ => None,
-            };
-            if let Some(n) = number {
-                *groups.entry(calculated_text(label)).or_default() += n;
+        {
+            let cache = self.calculation.borrow();
+            let values = &cache.as_ref().expect("calculated").values;
+            for row in range.start.0..=range.end.0 {
+                for col in range.start.1..=range.end.1 {
+                    let value = self
+                        .resolved_cell(values, (si, row, col))
+                        .ok_or("calc.pivot_needs_values")?;
+                    if !matches!(value, CellValue::Empty) {
+                        source.set_cell(row, col, value.clone());
+                    }
+                }
             }
         }
-        Some(groups.into_iter().collect())
+        let target = self.snapshot.sheets.len();
+        let mut suffix = target;
+        let name = loop {
+            let name = format!("Pivot{suffix}");
+            if !sheet_name_taken(&self.snapshot.sheets, &name, None)
+                && !content["pivot_tables"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| {
+                        p["name"]
+                            .as_str()
+                            .is_some_and(|other| other.eq_ignore_ascii_case(&name))
+                    })
+            {
+                break name;
+            }
+            suffix += 1;
+        };
+        let (pivot, summary) = PivotTable::summary(&source, range.into(), name.clone())
+            .map_err(|_| "calc.pivot_selection")?;
+        if !append_array_entry(&mut content, "pivot_tables", serde_json::json!(pivot)) {
+            return Err("calc.pivot_selection");
+        }
+        self.checkpoint();
+        self.snapshot.sheets.push(name);
+        for (reference, cell) in &summary.cells {
+            self.snapshot.cells.insert(
+                (target, reference.row, reference.col),
+                cell_value_to_string(&serde_json::json!(cell.value)),
+            );
+        }
+        append_array_entry(&mut content, "sheets", serde_json::json!(summary));
+        self.content = content;
+        self.structure_changed();
+        Ok(target)
     }
 
     fn serialize(&self) -> serde_json::Value {
@@ -2146,27 +2206,17 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 content["sheets"][si]["frozen_cols"]=serde_json::json!(if current>0{0}else{range.start.1+1});
             })),
             sapid::button().theme(crate::components::ui::theme()).label("Pivot summary").on_press(move||{
-                let si=ed.sheet.get();let range=MergedRange{start:ed.anchor.get(),end:ed.end.get()}.normalized();
-                let Some(values)=ed.book.with(|b| b.pivot_sum_rows(si,range)) else {
-                    ed.status.revise(|v| *v=crate::i18n::t("calc.pivot_needs_values"));
-                    return;
-                };
-                ed.book.revise(|b|{
-                    b.checkpoint();b.content=b.serialize_raw();
-                    let target=b.snapshot.sheets.len();let name=format!("Pivot{target}");
-                    b.snapshot.sheets.push(name.clone());
-                    b.snapshot.cells.insert((target,0,0),"Group".into());b.snapshot.cells.insert((target,0,1),"Sum".into());
-                    for(i,(label,value))in values.into_iter().take((NUM_ROWS-1)as usize).enumerate(){
-                        b.snapshot.cells.insert((target,i as u32+1,0),label);b.snapshot.cells.insert((target,i as u32+1,1),value.to_string());
+                if !ed.finish_edit(false) { return; }
+                let si = ed.sheet.get();
+                let range = ed.range().normalized();
+                match ed.book.revise(|book| book.add_pivot(si,range)) {
+                    Ok(target) => {
+                        ed.sheet.revise(|v| *v = target);
+                        ed.activate((0,0));
+                        ed.layout.revise(|v| *v += 1);
                     }
-                    let target_id=uuid::Uuid::new_v4();let source=b.content["sheets"][si]["id"].clone();
-                    append_array_entry(&mut b.content,"sheets",serde_json::json!({"id":target_id,"name":name,"cells":[]}));
-                    append_array_entry(&mut b.content,"pivot_tables",serde_json::json!({"id":uuid::Uuid::new_v4(),"name":name,
-                        "source_sheet_id":source,"source_start":{"row":range.start.0,"col":range.start.1},"source_end":{"row":range.end.0,"col":range.end.1},
-                        "target_sheet_id":target_id,"target":{"row":0,"col":0},"row_field_col":range.start.1,
-                        "value_field_col":(range.start.1+1).min(range.end.1),"aggregation":"Sum"}));
-                    ed.sheet.revise(|v|*v=target);
-                });ed.activate((0,0));ed.layout.revise(|v|*v+=1);
+                    Err(message) => ed.status.revise(|v| *v=crate::i18n::t(message)),
+                }
             }),
         )),
         row().class("formula-bar").fill((
@@ -3952,6 +4002,62 @@ mod tests {
     }
 
     #[test]
+    fn axis_edits_relocate_pivot_fields_and_rule_ranges_with_undo() {
+        use syntra_doc_engine::calc::{
+            CellFormat, ConditionalFormat, DataValidation, ValidationRule,
+        };
+        use syntra_doc_engine::{CellRef, Workbook};
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let mut workbook = Workbook::new("Sales".into());
+            let sheet = &mut workbook.sheets[0];
+            sheet.set_cell(0,0,CellValue::Text("Group".into()));
+            sheet.set_cell(0,1,CellValue::Text("Amount".into()));
+            sheet.set_cell(1,0,CellValue::Text("North".into()));
+            sheet.set_cell(1,1,CellValue::Number(4.));
+            sheet.conditional_formats.push(ConditionalFormat {
+                range_start:CellRef::new(1,1),range_end:CellRef::new(2,1),
+                rule:ConditionalRule::GreaterThan(1.),format:CellFormat::default()
+            });
+            sheet.data_validations.push(DataValidation {
+                range_start:CellRef::new(1,1),range_end:CellRef::new(1,1),
+                rule:ValidationRule::CustomFormula("=B2>0".into()),input_message:None,error_message:None
+            });
+            let mut book = Book::default();
+            book.hydrate(serde_json::json!(workbook));
+            book.add_pivot(0,MergedRange{start:(0,0),end:(1,1)}).unwrap();
+            let before = book.serialize_raw();
+            let ed = fill_test_editor(scope,book);
+            ed.row_column(false,false);
+            ed.row_column(true,false);
+            let saved = ed.book.with(Book::serialize_raw);
+            let mut native: Workbook = serde_json::from_value(before.clone()).unwrap();
+            let source = native.sheets[0].id;
+            assert!(native.apply_axis_edit(source,AxisEdit::insert(SheetAxis::Row,0,1)));
+            assert!(native.apply_axis_edit(source,AxisEdit::insert(SheetAxis::Column,0,1)));
+            let sheet = &native.sheets[0];
+            assert_eq!(sheet.conditional_formats[0].range_start,CellRef::new(2,2));
+            assert_eq!(sheet.data_validations[0].range_end,CellRef::new(2,2));
+            assert!(matches!(&sheet.data_validations[0].rule,ValidationRule::CustomFormula(f) if f=="=C3>0"));
+            assert_eq!(saved["pivot_tables"],serde_json::json!(native.pivot_tables));
+            for field in ["conditional_formats","data_validations"] {
+                assert_eq!(saved["sheets"][0][field],serde_json::json!(sheet)[field]);
+            }
+            ed.activate((0,2));
+            ed.row_column(true,true);
+            assert_eq!(ed.book.with(Book::serialize_raw),saved);
+            ed.history(false);
+            ed.history(false);
+            assert_eq!(ed.book.with(Book::serialize_raw),before);
+            ed.history(true);
+            ed.history(true);
+            assert_eq!(ed.book.with(Book::serialize_raw),saved);
+            view().build(scope)
+        })).unwrap();
+        app.clear().unwrap();
+    }
+
+    #[test]
     fn insertion_at_a_full_worksheet_edge_preserves_legacy_cells() {
         let app = App::memory();
         app.mount(widget(move |scope| {
@@ -4303,10 +4409,34 @@ mod new_cell_format_regressions {
             start: (0, 0),
             end: (3, 1),
         };
-        assert_eq!(
-            book.pivot_sum_rows(1, range).unwrap(),
-            vec![("East".into(), 15.), ("West".into(), 7.)]
-        );
+        let mut projected = book.clone();
+        let target = projected.add_pivot(1, range).unwrap();
+        let mut result: syntra_doc_engine::Workbook =
+            serde_json::from_value(projected.serialize()).unwrap();
+        assert_eq!(target, 2);
+        let pivot = &result.pivot_tables[0];
+        assert_eq!(pivot.source_start.row, 1);
+        assert_eq!(pivot.target.row, 1);
+        assert_eq!(pivot.output_rows, 2);
+        let before = serde_json::json!(result.sheets[target]);
+        assert!(matches!(
+            result.sheets[target].get_cell(1, 1).unwrap().value,
+            CellValue::Number(15.)
+        ));
+        assert!(matches!(
+            result.sheets[target].get_cell(2, 1).unwrap().value,
+            CellValue::Number(7.)
+        ));
+        result.refresh_pivot(pivot.id).unwrap();
+        let mut legacy = serde_json::json!(result);
+        legacy["pivot_tables"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_rows");
+        let mut hydrated = Book::default();
+        hydrated.hydrate(legacy);
+        assert_eq!(hydrated.content["pivot_tables"][0]["output_rows"], 2);
+        assert_eq!(before, serde_json::json!(result.sheets[target]));
         assert!(book.conditional_style(1, 1, 1).unwrap().bold);
         assert!(book.conditional_style(1, 2, 1).is_none());
 
@@ -4317,18 +4447,19 @@ mod new_cell_format_regressions {
             .unwrap()
             .values
             .remove(&(1, 1, 1));
-        assert!(book.pivot_sum_rows(1, range).is_none());
+        assert_eq!(book.add_pivot(1, range), Err("calc.pivot_needs_values"));
         assert!(book.conditional_style(1, 1, 1).is_none());
-        assert!(
-            book.pivot_sum_rows(
+        assert_eq!(
+            book.add_pivot(
                 1,
                 MergedRange {
                     start: (3, 0),
                     end: (3, 1)
                 }
-            )
-            .is_some()
+            ),
+            Err("calc.pivot_selection")
         );
+        assert!(book.undo.is_empty() && !book.dirty);
         assert!(!ConditionalRule::IsEmpty.matches(&CellValue::Number(0.)));
         assert!(ConditionalRule::IsNotEmpty.matches(&CellValue::Number(0.)));
     }

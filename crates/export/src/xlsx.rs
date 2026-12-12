@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
 
 use calamine::{Data, Reader, Xlsx};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use syntra_doc_engine::calc::{
     Cell, CellRef, CellValue, ConditionalFormat, ConditionalRule, DataValidation, MergedRange,
     NamedRange, PivotTable, Sheet, SheetChart, SheetChartType, SheetImage, ValidationRule,
@@ -61,7 +61,7 @@ impl XlsxExportStats {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct NativeWorkbook {
     id: uuid::Uuid,
     title: String,
@@ -71,7 +71,7 @@ struct NativeWorkbook {
     metadata: WorkbookMetadata,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct NativeSheet {
     id: uuid::Uuid,
     name: String,
@@ -130,37 +130,6 @@ impl NativeWorkbook {
             named_ranges: workbook.named_ranges.clone(),
             pivot_tables: workbook.pivot_tables.clone(),
             metadata: workbook.metadata.clone(),
-        }
-    }
-}
-
-impl From<NativeWorkbook> for Workbook {
-    fn from(workbook: NativeWorkbook) -> Self {
-        Self {
-            id: workbook.id,
-            title: workbook.title,
-            sheets: workbook
-                .sheets
-                .into_iter()
-                .map(|sheet| Sheet {
-                    id: sheet.id,
-                    name: sheet.name,
-                    cells: sheet.cells.into_iter().collect(),
-                    default_column_width: sheet.default_column_width,
-                    column_widths: sheet.column_widths,
-                    row_heights: sheet.row_heights,
-                    frozen_rows: sheet.frozen_rows,
-                    frozen_cols: sheet.frozen_cols,
-                    merged_cells: sheet.merged_cells,
-                    conditional_formats: sheet.conditional_formats,
-                    data_validations: sheet.data_validations,
-                    charts: sheet.charts,
-                    images: sheet.images,
-                })
-                .collect(),
-            named_ranges: workbook.named_ranges,
-            pivot_tables: workbook.pivot_tables,
-            metadata: workbook.metadata,
         }
     }
 }
@@ -1158,9 +1127,8 @@ pub fn xlsx_to_workbook(bytes: &[u8]) -> Result<Workbook, String> {
         "customXml/\x63ontrix-workbook.json",
     ];
     if let Some(model) = crate::native_package::read(bytes, &native_paths)
-        && let Ok(workbook) = serde_json::from_value::<NativeWorkbook>(model)
+        && let Ok(mut workbook) = serde_json::from_value::<Workbook>(model)
     {
-        let mut workbook: Workbook = workbook.into();
         workbook.metadata.xlsx_import_revision = 2;
         return Ok(workbook);
     }
@@ -1205,7 +1173,7 @@ pub fn xlsx_to_workbook(bytes: &[u8]) -> Result<Workbook, String> {
         let start = formulas.start().unwrap_or((0, 0));
         for (row, col, formula) in formulas.cells() {
             if !formula.is_empty() {
-                sheet.set_formula(
+                sheet.import_formula(
                     start.0 + row as u32,
                     start.1 + col as u32,
                     format!("={}", formula.trim_start_matches('=')),
@@ -1258,6 +1226,51 @@ mod tests {
     use std::io::Read;
     use syntra_doc_engine::calc::{CellRef, CellValue, MergedRange, Workbook};
     use zip::ZipArchive;
+
+    #[test]
+    fn legacy_native_pivot_cache_recovers_materialized_rows_on_load() {
+        let mut book = Workbook::new("Saved".into());
+        let source = &mut book.sheets[0];
+        source.set_cell(0, 0, CellValue::Text("Region".into()));
+        source.set_cell(0, 1, CellValue::Text("Amount".into()));
+        source.set_cell(1, 0, CellValue::Text("East".into()));
+        source.set_cell(1, 1, CellValue::Number(7.));
+        let (pivot, mut target) = PivotTable::summary(
+            source,
+            MergedRange {
+                start: CellRef::new(0, 0),
+                end: CellRef::new(1, 1),
+            },
+            "Summary".into(),
+        )
+        .unwrap();
+        target.set_cell(2, 0, CellValue::Text("Keep".into()));
+        book.pivot_tables.push(pivot);
+        book.sheets.push(target);
+
+        let path = "customXml/syntra-workbook.json";
+        let mut model = serde_json::json!(NativeWorkbook::from(&book));
+        model["pivot_tables"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("output_rows");
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(path, SimpleFileOptions::default()).unwrap();
+        serde_json::to_writer(&mut zip, &model).unwrap();
+        let bytes = crate::native_package::seal(zip.finish().unwrap().into_inner(), path).unwrap();
+        let mut restored = xlsx_to_workbook(&bytes).unwrap();
+        assert_eq!(restored.id, book.id);
+        assert_eq!(restored.pivot_tables[0].output_rows, 1);
+        restored.sheets[0].set_cell(1, 1, CellValue::Number(12.));
+        restored.refresh_pivot(book.pivot_tables[0].id).unwrap();
+        assert!(matches!(
+            restored.sheets[1].get_cell(1, 1).unwrap().value,
+            CellValue::Number(12.)
+        ));
+        assert!(
+            matches!(&restored.sheets[1].get_cell(2, 0).unwrap().value, CellValue::Text(s) if s == "Keep")
+        );
+    }
 
     #[test]
     fn test_xlsx_generation() {

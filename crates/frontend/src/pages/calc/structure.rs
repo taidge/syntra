@@ -59,6 +59,44 @@ impl Book {
         }
     }
 
+    fn rewrite_rules(&mut self, edit: AxisEdit, edited_sheet: usize) {
+        let names = &self.snapshot.sheets;
+        for (si, sheet) in self.content["sheets"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            for key in ["conditional_formats", "data_validations"] {
+                let Some(rules) = sheet.get_mut(key).and_then(|value| value.as_array_mut()) else {
+                    continue;
+                };
+                rules.retain_mut(|rule| {
+                    if let Some(formula) = rule.pointer_mut("/rule/CustomFormula")
+                        && let Some(text) = formula.as_str()
+                    {
+                        *formula = edit
+                            .rewrite_formula(text, &names[si], &names[edited_sheet])
+                            .into();
+                    }
+                    if si == edited_sheet
+                        && let (Ok(start), Ok(end)) = (
+                            serde_json::from_value(rule["range_start"].clone()),
+                            serde_json::from_value(rule["range_end"].clone()),
+                        )
+                    {
+                        let Some((start, end)) = edit.range(&start, &end) else {
+                            return false;
+                        };
+                        rule["range_start"] = serde_json::json!(start);
+                        rule["range_end"] = serde_json::json!(end);
+                    }
+                    true
+                });
+            }
+        }
+    }
+
     fn rewrite_names(&mut self, edit: AxisEdit, edited_sheet: usize) {
         let Some(sheet_id) = self.content["sheets"][edited_sheet]["id"]
             .as_str()
@@ -194,11 +232,31 @@ impl Editor {
                     .revise(|v| *v = crate::i18n::t("editor.calc.insert_exceeds_bounds"));
                 return;
             }
-            b.checkpoint();
+            // Check every pivot before mutating the snapshot or the undo stack.
+            if let Some(pivots) = b
+                .content
+                .get("pivot_tables")
+                .filter(|p| !p.as_array().is_some_and(Vec::is_empty))
+            {
+                let planned = serde_json::from_value(b.content["sheets"][si]["id"].clone())
+                    .ok()
+                    .zip(serde_json::from_value::<Vec<_>>(pivots.clone()).ok())
+                    .and_then(|(id, pivots)| edit.relocate_pivots(id, &pivots));
+                let Some(planned) = planned else {
+                    self.status
+                        .revise(|v| *v = crate::i18n::t("calc.pivot_edit_conflict"));
+                    return;
+                };
+                b.checkpoint();
+                b.content["pivot_tables"] = serde_json::json!(planned);
+            } else {
+                b.checkpoint();
+            }
             b.structure_changed();
             let edited_name = b.snapshot.sheets[si].clone();
             b.rewrite_formulas(|formula, local| edit.rewrite_formula(formula, local, &edited_name));
             b.rewrite_names(edit, si);
+            b.rewrite_rules(edit, si);
             fn shift<T>(
                 map: &mut HashMap<CellKey, T>,
                 si: usize,

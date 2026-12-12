@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[path = "calc_format.rs"]
 mod display_format;
 mod lookup;
+mod pivot;
 mod workbook_eval;
 pub use display_format::{FormattedCell, format_cell_value, format_display_value};
 use workbook_eval::{CellKey, FormulaEvaluator, WorkbookView};
@@ -19,7 +20,7 @@ pub use structure::{AxisEdit, SheetAxis, rename_sheet_references};
 // ---------------------------------------------------------------------------
 
 /// A Calc workbook — spreadsheet similar to Excel / Google Sheets.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Workbook {
     pub id: Uuid,
     pub title: String,
@@ -85,11 +86,16 @@ impl Workbook {
         let Some(sheet) = self.sheets.iter_mut().find(|sheet| sheet.id == sheet_id) else {
             return false;
         };
+        let Some(pivots) = edit.relocate_pivots(sheet_id, &self.pivot_tables) else {
+            return false;
+        };
         if !sheet.apply_axis_edit(edit) {
             return false;
         }
+        self.pivot_tables = pivots;
         let edited_name = sheet.name.clone();
         for other in self.sheets.iter_mut().filter(|sheet| sheet.id != sheet_id) {
+            other.rewrite_validations(edit, &edited_name);
             for cell in other.cells.values_mut() {
                 if let Some(formula) = &mut cell.formula {
                     *formula = edit.rewrite_formula(formula, &other.name, &edited_name);
@@ -104,103 +110,6 @@ impl Workbook {
             range.apply_axis_edit(edit);
         }
         true
-    }
-
-    /// Recalculate one persisted pivot table and write a two-column
-    /// key/value result into its target sheet.
-    pub fn refresh_pivot(&mut self, pivot_id: Uuid) -> Result<(), String> {
-        let pivot = self
-            .pivot_tables
-            .iter()
-            .find(|pivot| pivot.id == pivot_id)
-            .cloned()
-            .ok_or_else(|| "Pivot table not found".to_string())?;
-        let source = self
-            .sheets
-            .iter()
-            .find(|sheet| sheet.id == pivot.source_sheet_id)
-            .ok_or_else(|| "Pivot source sheet not found".to_string())?;
-        if pivot.source_start.row > pivot.source_end.row
-            || pivot.source_end.row >= 1_048_576
-            || pivot.source_start.col > pivot.source_end.col
-            || pivot.source_end.col >= 16_384
-            || pivot.row_field_col < pivot.source_start.col
-            || pivot.row_field_col > pivot.source_end.col
-            || pivot.value_field_col < pivot.source_start.col
-            || pivot.value_field_col > pivot.source_end.col
-        {
-            return Err("Invalid pivot source bounds or fields".into());
-        }
-        let mut groups: std::collections::BTreeMap<String, (f64, u64, u64)> =
-            std::collections::BTreeMap::new();
-        for row in pivot.source_start.row..=pivot.source_end.row {
-            let key = source
-                .get_cell(row, pivot.row_field_col)
-                .map(|cell| cell_value_text(&cell.value))
-                .unwrap_or_default();
-            if key.is_empty() {
-                continue;
-            }
-            let cell = source
-                .get_cell(row, pivot.value_field_col)
-                .map(|c| &c.value);
-            let entry = groups.entry(key).or_default();
-            if let Some(CellValue::Number(value)) = cell
-                && value.is_finite()
-            {
-                entry.0 += value;
-                entry.1 += 1;
-            }
-            if cell.is_some_and(|v| !matches!(v, CellValue::Empty)) {
-                entry.2 += 1;
-            }
-        }
-        let rows = groups.len() as u32;
-        if pivot
-            .target
-            .row
-            .checked_add(rows)
-            .is_none_or(|row| row > 1_048_576)
-            || pivot
-                .target
-                .col
-                .checked_add(1)
-                .is_none_or(|col| col >= 16_384)
-        {
-            return Err("Pivot output exceeds worksheet bounds".into());
-        }
-        let target = self
-            .sheets
-            .iter_mut()
-            .find(|sheet| sheet.id == pivot.target_sheet_id)
-            .ok_or_else(|| "Pivot target sheet not found".to_string())?;
-        for (offset, (key, (sum, numeric_count, nonempty_count))) in groups.into_iter().enumerate()
-        {
-            let row = pivot.target.row + offset as u32;
-            target.set_cell(row, pivot.target.col, CellValue::Text(key));
-            let value = match pivot.aggregation {
-                PivotAggregation::Sum => sum,
-                PivotAggregation::Count => nonempty_count as f64,
-                PivotAggregation::Average => {
-                    if numeric_count == 0 {
-                        0.0
-                    } else {
-                        sum / numeric_count as f64
-                    }
-                }
-            };
-            target.set_cell(row, pivot.target.col + 1, CellValue::Number(value));
-        }
-        Ok(())
-    }
-}
-
-fn cell_value_text(value: &CellValue) -> String {
-    match value {
-        CellValue::Empty => String::new(),
-        CellValue::Text(value) | CellValue::Date(value) | CellValue::Error(value) => value.clone(),
-        CellValue::Number(value) => value.to_string(),
-        CellValue::Boolean(value) => value.to_string(),
     }
 }
 
@@ -290,19 +199,14 @@ impl Sheet {
         }
     }
 
-    /// Set a cell value at `(row, col)` (both 0-based).
+    /// Replace any existing formula with a literal value at `(row, col)` (both 0-based).
     ///
     /// If the cell already exists its value is replaced; formatting is
     /// preserved.  If the cell does not exist a new one with default
     /// formatting is created.
     pub fn set_cell(&mut self, row: u32, col: u32, value: CellValue) {
-        let cell_ref = CellRef::new(row, col);
-        let cell = self.cells.entry(cell_ref).or_insert_with(|| Cell {
-            value: CellValue::Empty,
-            formula: None,
-            format: CellFormat::default(),
-            comment: None,
-        });
+        let cell = self.cell_mut_or_default(row, col);
+        cell.formula = None;
         cell.value = value;
     }
 
@@ -313,16 +217,27 @@ impl Sheet {
 
     /// Set a formula on the cell at `(row, col)`.
     ///
-    /// Creates the cell with [`CellValue::Empty`] if it does not exist yet.
+    /// Invalidate the previous result until the next calculation pass.
     pub fn set_formula(&mut self, row: u32, col: u32, formula: String) {
-        let cell_ref = CellRef::new(row, col);
-        let cell = self.cells.entry(cell_ref).or_insert_with(|| Cell {
-            value: CellValue::Empty,
-            formula: None,
-            format: CellFormat::default(),
-            comment: None,
-        });
+        let cell = self.cell_mut_or_default(row, col);
         cell.formula = Some(formula);
+        cell.value = CellValue::Empty;
+    }
+
+    /// Import a formula alongside a cached result already read from the file.
+    pub fn import_formula(&mut self, row: u32, col: u32, formula: String) {
+        self.cell_mut_or_default(row, col).formula = Some(formula);
+    }
+
+    fn cell_mut_or_default(&mut self, row: u32, col: u32) -> &mut Cell {
+        self.cells
+            .entry(CellRef::new(row, col))
+            .or_insert_with(|| Cell {
+                value: CellValue::Empty,
+                formula: None,
+                format: CellFormat::default(),
+                comment: None,
+            })
     }
 
     /// Validate a prospective value against every rule covering this cell.
@@ -530,7 +445,7 @@ pub struct Cell {
 }
 
 /// Visual formatting applied to a cell.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CellFormat {
     pub font_family: Option<String>,
@@ -591,7 +506,7 @@ pub enum VAlign {
 // ---------------------------------------------------------------------------
 
 /// The four borders of a cell.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CellBorders {
     pub top: Option<Border>,
     pub right: Option<Border>,
@@ -600,7 +515,7 @@ pub struct CellBorders {
 }
 
 /// A single border edge.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Border {
     pub style: BorderStyle,
     pub color: String,
@@ -1135,6 +1050,10 @@ pub struct PivotTable {
     pub row_field_col: u32,
     pub value_field_col: u32,
     pub aggregation: PivotAggregation,
+    /// Rows in the last materialized two-column result, excluding headings.
+    /// Refresh replaces this region and refuses to expand over other values.
+    #[serde(default)]
+    pub output_rows: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3903,6 +3822,7 @@ mod tests {
             row_field_col: 0,
             value_field_col: 1,
             aggregation: PivotAggregation::Sum,
+            output_rows: 0,
         });
         workbook.refresh_pivot(pivot_id).unwrap();
         assert!(matches!(

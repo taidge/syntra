@@ -97,7 +97,11 @@ pub(super) fn build(
                     key
                 };
                 records.push_str(&format!("<x v=\"{key}\"/>"));
-                if field == row_field as usize && seen_rows.insert(key) {
+                if field == row_field as usize
+                    && !matches!(cell, CellValue::Empty)
+                    && !matches!(cell, CellValue::Text(s) | CellValue::Date(s) | CellValue::Error(s) if s.is_empty())
+                    && seen_rows.insert(key)
+                {
                     row_items.push(key);
                 }
             }
@@ -137,10 +141,10 @@ pub(super) fn build(
         cache.push_str("</cacheFields></pivotCacheDefinition>");
         let header_row = pivot.target.row.saturating_sub(1);
         let first_data = pivot.target.row - header_row;
-        let end_row = pivot
-            .target
-            .row
-            .checked_add(row_items.len().saturating_sub(1) as u32)
+        // The persisted location grants ownership on import. Source cache items can
+        // include new groups since the last refresh. A zero-row result owns only its header.
+        let end_row = header_row
+            .checked_add(pivot.output_rows)
             .ok_or("Pivot target overflow")?;
         let end_col = pivot
             .target
