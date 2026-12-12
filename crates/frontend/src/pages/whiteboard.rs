@@ -88,67 +88,55 @@ fn ui_to_canonical(element: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn merge_whiteboard(
-    base: &serde_json::Value,
-    elements: &[serde_json::Value],
-    background: &str,
-    title: &str,
-) -> serde_json::Value {
-    let mut result = base.clone();
-    if !result.is_object() {
-        result = serde_json::json!({});
+fn editable(layer: &Value) -> bool {
+    layer["visible"] != false && layer["locked"] != true && opacity(layer) > 0.
+}
+
+fn opacity(layer: &Value) -> f64 {
+    layer["opacity"].as_f64().unwrap_or(1.).clamp(0., 1.)
+}
+
+fn append_element(content: &mut Value, element: Value) {
+    let Some(layers) = content["layers"].as_array_mut() else {
+        return;
+    };
+    let destination = layers.iter().position(editable).unwrap_or_else(|| {
+        let name = format!("Layer {}", layers.len() + 1);
+        layers.push(json!(syntra_doc_engine::Layer::new(name)));
+        layers.len() - 1
+    });
+    if let Some(elements) = layers[destination]["elements"].as_array_mut() {
+        elements.push(element);
     }
-    let object = result.as_object_mut().expect("object initialized above");
-    object
-        .entry("id")
-        .or_insert_with(|| serde_json::json!(uuid::Uuid::new_v4()));
-    object.insert("title".into(), serde_json::json!(title));
-    object
-        .entry("canvas_width")
-        .or_insert_with(|| serde_json::json!(VIEW_W));
-    object
-        .entry("canvas_height")
-        .or_insert_with(|| serde_json::json!(VIEW_H));
-    object.insert("background_color".into(), serde_json::json!(background));
-    let mut layers = base["layers"].as_array().cloned().unwrap_or_default();
-    let mut remaining = elements.iter().map(ui_to_canonical).collect::<Vec<_>>();
-    for layer in &mut layers {
-        let mut retained = Vec::new();
-        for original in layer["elements"].as_array().into_iter().flatten() {
-            if let Some(index) = remaining
+}
+
+// Selection is an object identity, not a position in a flattened, changing list.
+fn edit_element(content: &mut Value, selected: &str, edit: impl FnOnce(&mut Vec<Value>, usize)) {
+    for layer in content["layers"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter(|layer| editable(layer))
+    {
+        if let Some(elements) = layer["elements"].as_array_mut()
+            && let Some(index) = elements
                 .iter()
-                .position(|element| element["id"] == original["id"])
-            {
-                let edited = remaining.remove(index);
-                let editable_original = ui_to_canonical(&canonical_to_ui(original));
-                let mut merged = original.clone();
-                if let (Some(target), Some(source)) = (merged.as_object_mut(), edited.as_object()) {
-                    for (key, value) in source {
-                        if editable_original.get(key) != Some(value) {
-                            target.insert(key.clone(), value.clone());
-                        }
-                    }
-                }
-                retained.push(merged);
-            }
-        }
-        layer["elements"] = serde_json::Value::Array(retained);
-    }
-    if layers.is_empty() {
-        layers.push(serde_json::json!({"id":uuid::Uuid::new_v4(),"name":"Layer 1","visible":true,"locked":false,"opacity":1.0,"elements":[]}));
-    }
-    if !remaining.is_empty() {
-        let destination = layers.iter().position(|layer| layer["locked"] != true && layer["visible"] != false).unwrap_or_else(|| {
-            layers.push(serde_json::json!({"id":uuid::Uuid::new_v4(),"name":"Layer 2","visible":true,"locked":false,"opacity":1.0,"elements":[]}));
-            layers.len() - 1
-        });
-        if let Some(first) = layers[destination]["elements"].as_array_mut() {
-            first.extend(remaining);
+                .position(|element| element["id"].as_str() == Some(selected))
+        {
+            edit(elements, index);
+            return;
         }
     }
-    object.insert("layers".into(), serde_json::Value::Array(layers));
-    object.remove("elements");
-    result
+}
+
+fn apply_element_edit(
+    session: &EditorSession,
+    id: &str,
+    edit: impl FnOnce(&mut Vec<Value>, usize),
+) {
+    let mut content = session.content.get();
+    edit_element(&mut content, id, edit);
+    session.edit(content);
 }
 
 #[cfg(test)]
@@ -177,7 +165,7 @@ struct DraftStroke {
     end: (f64, f64),
 }
 
-fn svg_point(client_x: f64, client_y: f64) -> Option<(f64, f64)> {
+fn svg_point(client_x: f64, client_y: f64, (width, height): (f64, f64)) -> Option<(f64, f64)> {
     let doc = web_sys::window()?.document()?;
     let el = doc.query_selector(".whiteboard-canvas").ok().flatten()?;
     let rect = el.get_bounding_client_rect();
@@ -186,8 +174,8 @@ fn svg_point(client_x: f64, client_y: f64) -> Option<(f64, f64)> {
     if rw <= 0.0 || rh <= 0.0 {
         return None;
     }
-    let x = (client_x - rect.left()) * VIEW_W / rw;
-    let y = (client_y - rect.top()) * VIEW_H / rh;
+    let x = (client_x - rect.left()) * width / rw;
+    let y = (client_y - rect.top()) * height / rh;
     Some((x, y))
 }
 
@@ -271,66 +259,32 @@ fn bbox_contains(b: (f64, f64, f64, f64), x: f64, y: f64) -> bool {
     x >= b.0 && x <= b.2 && y >= b.1 && y <= b.3
 }
 
-fn move_element(el: &mut serde_json::Value, dx: f64, dy: f64) {
-    let ty = el
-        .get("type")
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
-    let obj = match el.as_object_mut() {
-        Some(o) => o,
-        None => return,
-    };
-    fn shift(v: &mut serde_json::Value, d: f64) {
-        if let Some(n) = v.as_f64() {
-            *v = serde_json::json!(n + d);
-        }
+fn move_element(element: &mut Value, dx: f64, dy: f64) {
+    if !dx.is_finite() || !dy.is_finite() || (dx == 0. && dy == 0.) {
+        return;
     }
-    match ty.as_str() {
-        "rect" | "text" | "Image" => {
-            if let Some(x) = obj.get_mut("x") {
-                shift(x, dx);
-            }
-            if let Some(y) = obj.get_mut("y") {
-                shift(y, dy);
-            }
-        }
-        "circle" => {
-            if let Some(x) = obj.get_mut("cx") {
-                shift(x, dx);
-            }
-            if let Some(y) = obj.get_mut("cy") {
-                shift(y, dy);
+    let shift = |point: &mut Value| {
+        for (key, delta) in [("x", dx), ("y", dy)] {
+            if let Some(value) = point.get_mut(key)
+                && let Some(n) = value.as_f64()
+                && delta != 0.
+                && (n + delta).is_finite()
+            {
+                *value = json!(n + delta);
             }
         }
-        "line" => {
-            if let Some(x) = obj.get_mut("x1") {
-                shift(x, dx);
-            }
-            if let Some(y) = obj.get_mut("y1") {
-                shift(y, dy);
-            }
-            if let Some(x) = obj.get_mut("x2") {
-                shift(x, dx);
-            }
-            if let Some(y) = obj.get_mut("y2") {
-                shift(y, dy);
+    };
+    match element["type"].as_str() {
+        Some("Path") => {
+            for point in element["points"].as_array_mut().into_iter().flatten() {
+                shift(point);
             }
         }
-        "pen" => {
-            if let Some(points) = obj.get_mut("points").and_then(|p| p.as_array_mut()) {
-                for p in points {
-                    if let Some(arr) = p.as_array_mut() {
-                        if let Some(x) = arr.get_mut(0) {
-                            shift(x, dx);
-                        }
-                        if let Some(y) = arr.get_mut(1) {
-                            shift(y, dy);
-                        }
-                    }
-                }
-            }
+        Some("Line") => {
+            shift(&mut element["start"]);
+            shift(&mut element["end"]);
         }
+        Some("Rectangle" | "Ellipse" | "Text" | "Image") => shift(element),
         _ => {}
     }
 }
@@ -350,14 +304,28 @@ fn xml_escape(input: &str) -> String {
     s
 }
 
-fn build_svg_string(elements: &[serde_json::Value], background_color: &str) -> String {
-    let background_color = xml_escape(background_color);
-    let mut s = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1920 1080\" width=\"1920\" height=\"1080\">",
-    );
-    s.push_str(&format!(
-        r#"<rect width="100%" height="100%" fill="{background_color}"/>"#
-    ));
+fn board_size(content: &Value) -> (f64, f64) {
+    let dimension = |key: &str, fallback: f64| {
+        content[key]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.)
+            .unwrap_or(fallback)
+    };
+    (
+        dimension("canvas_width", VIEW_W),
+        dimension("canvas_height", VIEW_H),
+    )
+}
+
+fn svg_header((width, height): (f64, f64), background: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}"><rect width="100%" height="100%" fill="{}"/>"#,
+        xml_escape(background)
+    )
+}
+
+fn append_svg_elements<'a>(s: &mut String, elements: impl IntoIterator<Item = &'a Value>) {
     for el in elements {
         let ty = el.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let stroke = xml_escape(
@@ -450,8 +418,35 @@ fn build_svg_string(elements: &[serde_json::Value], background_color: &str) -> S
             _ => {}
         }
     }
-    s.push_str("</svg>");
-    s
+}
+
+fn visible_layers(content: &Value) -> impl Iterator<Item = (usize, f64, &[Value])> {
+    content["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, layer)| layer["visible"] != false && opacity(layer) > 0.)
+        .filter_map(|(index, layer)| {
+            Some((
+                index,
+                opacity(layer),
+                layer["elements"].as_array()?.as_slice(),
+            ))
+        })
+}
+
+fn export_svg(content: &Value) -> String {
+    let mut svg = svg_header(board_size(content), &board_background(content));
+    for (_, opacity, elements) in visible_layers(content) {
+        svg.push_str(&format!(r#"<g opacity="{opacity}">"#));
+        for element in elements {
+            append_svg_elements(&mut svg, [&canonical_to_ui(element)]);
+        }
+        svg.push_str("</g>");
+    }
+    svg.push_str("</svg>");
+    svg
 }
 
 fn trigger_download(filename: &str, mime: &str, data: &[u8]) {
@@ -488,7 +483,7 @@ fn trigger_download(filename: &str, mime: &str, data: &[u8]) {
     let _ = web_sys::Url::revoke_object_url(&url);
 }
 
-fn svg_to_png_and_download(svg_str: &str, filename: &str) {
+fn svg_to_png_and_download(svg_str: &str, filename: &str, (width, height): (f64, f64)) {
     use base64::Engine;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::closure::Closure;
@@ -511,8 +506,8 @@ fn svg_to_png_and_download(svg_str: &str, filename: &str) {
     let Ok(canvas) = canvas_el.dyn_into::<HtmlCanvasElement>() else {
         return;
     };
-    canvas.set_width(1920);
-    canvas.set_height(1080);
+    canvas.set_width(width.ceil() as u32);
+    canvas.set_height(height.ceil() as u32);
     let svg_b64 = base64::engine::general_purpose::STANDARD.encode(svg_str.as_bytes());
     let data_url = format!("data:image/svg+xml;base64,{svg_b64}");
     let filename = filename.to_string();
@@ -564,106 +559,73 @@ fn sanitize_filename(title: &str) -> String {
         trimmed.to_string()
     }
 }
-fn board_background_svg(background: &str) -> String {
-    let svg = build_svg_string(&[], background);
-    let base = svg.strip_suffix("</svg>").unwrap_or(&svg);
+fn board_background_svg(content: &Value) -> String {
+    let base = svg_header(board_size(content), &board_background(content));
     format!(
         r##"{base}<defs><pattern id="board-grid" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M 20 0 L 0 0 0 20" fill="none" stroke="#e0e0e0" stroke-width="0.5"/></pattern></defs><rect width="100%" height="100%" fill="url(#board-grid)"/></svg>"##
     )
 }
 
-fn board_elements(content: &Value) -> Vec<Value> {
-    let mut elements = content["layers"]
+fn board_elements(content: &Value) -> impl Iterator<Item = &Value> {
+    content["layers"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|layer| layer["elements"].as_array().into_iter().flatten())
-        .map(canonical_to_ui)
-        .collect::<Vec<_>>();
-    elements.extend(
-        content["elements"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(canonical_to_ui),
-    );
-    elements
 }
-fn board_element_editable(content: &Value, index: usize) -> bool {
-    let mut offset = 0;
-    for layer in content["layers"].as_array().into_iter().flatten() {
-        let count = layer["elements"].as_array().map_or(0, Vec::len);
-        if index < offset + count {
-            return layer["visible"] != false && layer["locked"] != true;
-        }
-        offset += count;
-    }
-    true
-}
-fn board_element_visible(content: &Value, index: usize) -> bool {
-    let mut offset = 0;
-    for layer in content["layers"].as_array().into_iter().flatten() {
-        let count = layer["elements"].as_array().map_or(0, Vec::len);
-        if index < offset + count {
-            return layer["visible"] != false;
-        }
-        offset += count;
-    }
-    true
-}
+
 fn board_object_source(element: &Value) -> String {
     use base64::Engine;
+    let mut svg = svg_header(
+        (
+            element["_canvas_width"].as_f64().unwrap_or(VIEW_W),
+            element["_canvas_height"].as_f64().unwrap_or(VIEW_H),
+        ),
+        "transparent",
+    );
+    append_svg_elements(&mut svg, [element]);
+    svg.push_str("</svg>");
     format!(
         "data:image/svg+xml;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(build_svg_string(
-            std::slice::from_ref(element),
-            "transparent"
-        ))
+        base64::engine::general_purpose::STANDARD.encode(svg)
     )
 }
-fn board_visible_elements(content: &Value) -> Vec<Value> {
-    let mut elements = content["layers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|layer| layer["visible"] != false)
-        .flat_map(|layer| layer["elements"].as_array().into_iter().flatten())
-        .map(canonical_to_ui)
-        .collect::<Vec<_>>();
-    elements.extend(
-        content["elements"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(canonical_to_ui),
-    );
-    elements
-}
-fn board_hit(content: &Value, x: f64, y: f64) -> Option<usize> {
-    board_elements(content)
+
+fn board_hit(content: &Value, x: f64, y: f64) -> Option<String> {
+    content["layers"]
+        .as_array()?
         .iter()
-        .enumerate()
         .rev()
-        .find_map(|(index, element)| {
-            (board_element_editable(content, index)
-                && element_bbox(element).is_some_and(|bounds| bbox_contains(bounds, x, y)))
-            .then_some(index)
+        .filter(|layer| editable(layer))
+        .flat_map(|layer| layer["elements"].as_array().into_iter().flatten().rev())
+        .find_map(|element| {
+            let id = element["id"].as_str()?;
+            element_bbox(&canonical_to_ui(element))
+                .is_some_and(|bounds| bbox_contains(bounds, x, y))
+                .then(|| id.to_string())
         })
 }
+
 fn board_background(content: &Value) -> String {
     content["background_color"]
         .as_str()
         .unwrap_or("#ffffff")
         .into()
 }
-fn save_elements(session: &EditorSession, elements: &[Value]) {
-    session.edit(merge_whiteboard(
-        &session.content.get(),
-        elements,
-        &board_background(&session.content.get()),
-        &session.name.get(),
-    ));
+#[derive(Clone, PartialEq)]
+struct PreviewLayer {
+    index: usize,
+    opacity: f64,
+    objects: Vec<(String, Value)>,
 }
+
+#[derive(Clone, PartialEq)]
+struct Translation {
+    id: String,
+    dx: f64,
+    dy: f64,
+}
+
 fn draft_element(draft: &DraftStroke, text: &str) -> Value {
     let (x, y) = (
         draft.start.0.min(draft.end.0),
@@ -702,10 +664,10 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
         let color = scope.cage("#2563eb".to_string());
         let width = scope.cage("3".to_string());
         let label = scope.cage("Text".to_string());
-        let selected = scope.cage(None::<usize>);
+        let selected = scope.cage(None::<String>);
         let draft = scope.cage(None::<DraftStroke>);
         let drag_origin = scope.cage(None::<(f64, f64)>);
-        let dragging = scope.cage(None::<Vec<Value>>);
+        let dragging = scope.cage(None::<Translation>);
         let zoom = scope.cage(100u32);
         let comments = scope.cage(false);
         let versions = scope.cage(false);
@@ -716,42 +678,61 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
             use base64::Engine;
             format!(
                 "data:image/svg+xml;base64,{}",
-                base64::engine::general_purpose::STANDARD
-                    .encode(board_background_svg(&board_background(value)))
+                base64::engine::general_purpose::STANDARD.encode(board_background_svg(value))
             )
         });
-        let render_objects = scope.bond(move || {
-            let value = content.get();
-            let elements = if let Some(moved) = dragging.get() {
-                moved
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(index, _)| board_element_visible(&value, *index))
-                    .map(|(_, element)| element)
-                    .collect()
-            } else {
-                board_visible_elements(&value)
-            };
-            let mut items = elements
-                .into_iter()
-                .enumerate()
-                .map(|(index, element)| {
-                    (
-                        element["id"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("object-{index}")),
-                        element,
-                    )
-                })
-                .collect::<Vec<_>>();
-            if let Some(stroke) = draft.get() {
-                let element = draft_element(&stroke, &label.get());
-                if !element.is_null() {
-                    items.push(("drawing-draft".into(), element));
+        let render_layers = scope.bond(move || {
+            let translation = dragging.get();
+            content.with(|value| {
+                let (width, height) = board_size(value);
+                let object = |id: String, mut element: Value| {
+                    if element.is_object() {
+                        element["_canvas_width"] = json!(width);
+                        element["_canvas_height"] = json!(height);
+                    }
+                    (id, element)
+                };
+                let mut layers = visible_layers(value)
+                    .map(|(index, opacity, elements)| {
+                        let objects = elements
+                            .iter()
+                            .enumerate()
+                            .map(|(i, element)| {
+                                let id = element["id"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("object-{i}"));
+                                let ui = if let Some(delta) = &translation
+                                    && id == delta.id
+                                {
+                                    let mut moved = element.clone();
+                                    move_element(&mut moved, delta.dx, delta.dy);
+                                    canonical_to_ui(&moved)
+                                } else {
+                                    canonical_to_ui(element)
+                                };
+                                object(id, ui)
+                            })
+                            .collect();
+                        PreviewLayer {
+                            index,
+                            opacity,
+                            objects,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(stroke) = draft.get() {
+                    let element = draft_element(&stroke, &label.get());
+                    if !element.is_null() {
+                        layers.push(PreviewLayer {
+                            index: usize::MAX,
+                            opacity: 1.,
+                            objects: vec![object("drawing-draft".into(), element)],
+                        });
+                    }
                 }
-            }
-            items
+                layers
+            })
         });
         let gesture = session.clone();
         let canvas = view()
@@ -778,25 +759,28 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                 let glory::render::Event::Drag { phase, x, y, .. } = event else {
                     return;
                 };
-                let Some(point) = svg_point(x, y) else { return };
+                let Some(point) = svg_point(x, y, gesture.content.with(board_size)) else {
+                    return;
+                };
                 let mode = tool.get().unwrap_or_else(|| "pen".into());
                 use glory::render::DragPhase;
                 match phase {
                     DragPhase::Start => {
-                        let elements = board_elements(&gesture.content.get());
                         if mode == "select" || mode == "eraser" {
-                            let index = board_hit(&gesture.content.get(), point.0, point.1);
-                            selected.revise(|value| *value = index);
+                            let hit = gesture
+                                .content
+                                .with(|board| board_hit(board, point.0, point.1));
                             if mode == "eraser" {
-                                if let Some(index) = index {
-                                    let mut elements = elements;
-                                    elements.remove(index);
-                                    save_elements(&gesture, &elements);
+                                if let Some(id) = hit {
+                                    apply_element_edit(&gesture, &id, |elements, index| {
+                                        elements.remove(index);
+                                    });
                                 }
+                                selected.revise(|value| *value = None);
                                 return;
                             }
+                            selected.revise(|value| *value = hit);
                             drag_origin.revise(|value| *value = Some(point));
-                            dragging.revise(|value| *value = Some(elements));
                         } else {
                             draft.revise(|value| {
                                 *value = Some(DraftStroke {
@@ -816,13 +800,14 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                     }
                     DragPhase::Move => {
                         if mode == "select" {
-                            if let (Some(index), Some(origin)) = (selected.get(), drag_origin.get())
-                            {
-                                let mut elements = board_elements(&gesture.content.get());
-                                if let Some(element) = elements.get_mut(index) {
-                                    move_element(element, point.0 - origin.0, point.1 - origin.1);
-                                }
-                                dragging.revise(|value| *value = Some(elements));
+                            if let (Some(id), Some(origin)) = (selected.get(), drag_origin.get()) {
+                                dragging.revise(|value| {
+                                    *value = Some(Translation {
+                                        id,
+                                        dx: point.0 - origin.0,
+                                        dy: point.1 - origin.1,
+                                    })
+                                });
                             }
                         } else {
                             draft.revise(|value| {
@@ -835,19 +820,21 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                     }
                     DragPhase::Drop => {
                         if mode == "select" {
-                            if let Some(elements) = dragging.get() {
-                                save_elements(&gesture, &elements);
+                            if let Some(delta) = dragging.get() {
+                                apply_element_edit(&gesture, &delta.id, |elements, index| {
+                                    move_element(&mut elements[index], delta.dx, delta.dy)
+                                });
                             }
                             dragging.revise(|value| *value = None);
                             drag_origin.revise(|value| *value = None);
                         } else if let Some(mut stroke) = draft.get() {
                             stroke.end = point;
                             stroke.points.push(point);
-                            let mut elements = board_elements(&gesture.content.get());
                             let element = draft_element(&stroke, &label.get());
                             if !element.is_null() {
-                                elements.push(element);
-                                save_elements(&gesture, &elements);
+                                let mut board = gesture.content.get();
+                                append_element(&mut board, ui_to_canonical(&element));
+                                gesture.edit(board);
                             }
                             draft.revise(|value| *value = None);
                         }
@@ -864,12 +851,27 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                     .source(preview)
                     .alt("Drawing preview")
                     .style(Style::new().width(Length::Percent(100.))),
-                super::document_editor::diagram_objects(
-                    render_objects,
-                    board_object_source,
-                    VIEW_W,
-                    VIEW_H,
-                ),
+                each(render_layers)
+                    .key(|layer| layer.index)
+                    .children(|row| {
+                        let layer = row.value;
+                        view()
+                            .style(layer.map(|layer| {
+                                Style::new()
+                                    .position(Position::Absolute)
+                                    .left(Length::Percent(0.))
+                                    .top(Length::Percent(0.))
+                                    .width(Length::Percent(100.))
+                                    .height(Length::Percent(100.))
+                                    .opacity(layer.opacity)
+                            }))
+                            .fill(super::document_editor::diagram_objects(
+                                layer.map(|layer| layer.objects.clone()),
+                                board_object_source,
+                                VIEW_W,
+                                VIEW_H,
+                            ))
+                    }),
             ));
         let remove = session.clone();
         let duplicate = session.clone();
@@ -1007,12 +1009,8 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                                             .name("Background color")
                                             .value(background)
                                             .on_commit(move |value| {
-                                                let next = merge_whiteboard(
-                                                    &bg_edit.content.get(),
-                                                    &board_elements(&bg_edit.content.get()),
-                                                    &value,
-                                                    &bg_edit.name.get(),
-                                                );
+                                                let mut next = bg_edit.content.get();
+                                                next["background_color"] = value.into();
                                                 bg_edit.edit(next);
                                             }),
                                     ),
@@ -1023,50 +1021,41 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                                 .theme(crate::components::ui::theme())
                                 .label("Delete selected")
                                 .on_press(move || {
-                                    if let Some(index) = selected.get() {
-                                        if !board_element_editable(&remove.content.get(), index) {
-                                            return;
-                                        }
-                                        let mut elements = board_elements(&remove.content.get());
-                                        if index < elements.len() {
-                                            elements.remove(index);
-                                            save_elements(&remove, &elements);
-                                            selected.revise(|value| *value = None);
-                                        }
+                                    if let Some(id) = selected.get() {
+                                        apply_element_edit(&remove, &id, |elements, i| {
+                                            elements.remove(i);
+                                        });
+                                        selected.revise(|value| *value = None);
                                     }
                                 }),
                             sapid::button()
                                 .theme(crate::components::ui::theme())
                                 .label("Duplicate selected")
                                 .on_press(move || {
-                                    if let Some(index) = selected.get() {
-                                        if !board_element_editable(&duplicate.content.get(), index)
-                                        {
-                                            return;
-                                        }
-                                        let mut elements = board_elements(&duplicate.content.get());
-                                        if let Some(mut value) = elements.get(index).cloned() {
+                                    if let Some(id) = selected.get() {
+                                        apply_element_edit(&duplicate, &id, |elements, i| {
+                                            let mut value = elements[i].clone();
                                             value["id"] = json!(uuid::Uuid::new_v4());
                                             move_element(&mut value, 20., 20.);
                                             elements.push(value);
-                                            save_elements(&duplicate, &elements);
-                                        }
+                                        });
                                     }
                                 }),
                             sapid::button()
                                 .theme(crate::components::ui::theme())
                                 .label("Clear board")
                                 .on_press(move || {
-                                    let content = clear.content.get();
-                                    let retained = board_elements(&content)
+                                    let mut content = clear.content.get();
+                                    for layer in content["layers"]
+                                        .as_array_mut()
                                         .into_iter()
-                                        .enumerate()
-                                        .filter(|(index, _)| {
-                                            !board_element_editable(&content, *index)
-                                        })
-                                        .map(|(_, element)| element)
-                                        .collect::<Vec<_>>();
-                                    save_elements(&clear, &retained);
+                                        .flatten()
+                                        .filter(|layer| editable(layer))
+                                    {
+                                        layer["elements"] = json!([]);
+                                    }
+                                    clear.edit(content);
+                                    selected.revise(|value| *value = None);
                                 }),
                             sapid::button()
                                 .theme(crate::components::ui::theme())
@@ -1076,11 +1065,7 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                                     trigger_download(
                                         &format!("{}.svg", sanitize_filename(&svg.name.get())),
                                         "image/svg+xml",
-                                        build_svg_string(
-                                            &board_elements(&content),
-                                            &board_background(&content),
-                                        )
-                                        .as_bytes(),
+                                        export_svg(&content).as_bytes(),
                                     );
                                 }),
                             sapid::button()
@@ -1088,12 +1073,20 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                                 .label("PNG")
                                 .on_press(move || {
                                     let content = png.content.get();
+                                    let size = board_size(&content);
+                                    if size.0 > 10000.
+                                        || size.1 > 10000.
+                                        || size.0.ceil() * size.1.ceil() > 64_000_000.
+                                    {
+                                        png.status.revise(|status| {
+                                            *status = "Canvas exceeds PNG rendering limits".into()
+                                        });
+                                        return;
+                                    }
                                     svg_to_png_and_download(
-                                        &build_svg_string(
-                                            &board_elements(&content),
-                                            &board_background(&content),
-                                        ),
+                                        &export_svg(&content),
                                         &format!("{}.png", sanitize_filename(&png.name.get())),
+                                        size,
                                     );
                                 }),
                             sapid::button()
@@ -1131,7 +1124,7 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                     ),
                 )),
                 text().class("status-bar whiteboard-status").content(
-                    content.map(|value| format!("{} objects", board_elements(value).len())),
+                    content.map(|value| format!("{} objects", board_elements(value).count())),
                 ),
                 crate::components::version_history::VersionHistory(
                     scope.clone(),
@@ -1145,18 +1138,23 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
             .show_in(scope)
     })
 }
-fn board_properties(session: EditorSession, selected: Cage<Option<usize>>) -> impl Widget {
+fn board_properties(session: EditorSession, selected: Cage<Option<String>>) -> impl Widget {
     widget(move |scope| {
         let content = session.content;
         let items = content.map(|value| {
             board_elements(value)
-                .into_iter()
                 .enumerate()
-                .map(|(index, element)| {
-                    (
-                        index,
-                        element["type"].as_str().unwrap_or("object").to_owned(),
-                    )
+                .filter_map(|(index, element)| {
+                    Some((
+                        element["id"].as_str()?.to_owned(),
+                        format!(
+                            "{}. {}",
+                            index + 1,
+                            canonical_to_ui(element)["type"]
+                                .as_str()
+                                .unwrap_or("object")
+                        ),
+                    ))
                 })
                 .collect::<Vec<_>>()
         });
@@ -1169,13 +1167,15 @@ fn board_properties(session: EditorSession, selected: Cage<Option<usize>>) -> im
                 sapid::title(2)
                     .theme(crate::components::ui::theme())
                     .content("Objects & layers"),
-                each(items).key(|item| item.0).children(move |item_row| {
-                    let item = item_row.value;
-                    sapid::button()
-                        .theme(crate::components::ui::theme())
-                        .label(item.map(|item| format!("{}. {}", item.0 + 1, item.1)))
-                        .on_press(move || selected.revise(|value| *value = Some(item.get().0)))
-                }),
+                each(items)
+                    .key(|item| item.0.clone())
+                    .children(move |item_row| {
+                        let item = item_row.value;
+                        sapid::button()
+                            .theme(crate::components::ui::theme())
+                            .label(item.map(|item| item.1.clone()))
+                            .on_press(move || selected.revise(|value| *value = Some(item.get().0)))
+                    }),
                 row().fill((
                     sapid::text_field()
                         .theme(crate::components::ui::theme())
@@ -1191,19 +1191,14 @@ fn board_properties(session: EditorSession, selected: Cage<Option<usize>>) -> im
                         .theme(crate::components::ui::theme())
                         .label("Move selected")
                         .on_press(move || {
-                            if let Some(index) = selected.get() {
-                                if !board_element_editable(&move_session.content.get(), index) {
-                                    return;
-                                }
-                                let mut elements = board_elements(&move_session.content.get());
-                                if let Some(element) = elements.get_mut(index) {
+                            if let Some(id) = selected.get() {
+                                apply_element_edit(&move_session, &id, |elements, i| {
                                     move_element(
-                                        element,
+                                        &mut elements[i],
                                         dx.get().parse().unwrap_or(0.),
                                         dy.get().parse().unwrap_or(0.),
                                     );
-                                    save_elements(&move_session, &elements);
-                                }
+                                });
                             }
                         }),
                 )),
@@ -1271,9 +1266,56 @@ mod model_tests {
     use super::*;
 
     #[test]
+    fn export_matches_visible_layers_with_canvas_size_and_group_opacity() {
+        let board = json!({
+            "canvas_width":800., "canvas_height":600., "background_color":"#fff",
+            "layers":[
+                {"visible":false,"elements":[{"type":"Text","text":"HIDDEN_LABEL"}]},
+                {"opacity":0.,"elements":[{"type":"Text","text":"invisible"}]},
+                {"visible":true,"locked":true,"opacity":0.5,"elements":[
+                    {"type":"Text","text":"A & B"}, {"type":"Text","text":"C"}]},
+                {"elements":[{"type":"Text","text":"top"}]}
+            ]
+        });
+        let svg = export_svg(&board);
+        assert_eq!(visible_layers(&board).count(), 2);
+        assert!(!svg.contains("HIDDEN_LABEL"));
+        assert!(!svg.contains("invisible"));
+        assert!(svg.contains(r#"viewBox="0 0 800 600" width="800" height="600""#));
+        let (_, group) = svg.split_once(r#"<g opacity="0.5">"#).unwrap();
+        let (group, rest) = group.split_once("</g>").unwrap();
+        assert!(group.contains("A &amp; B") && group.contains(">C</text>"));
+        assert!(rest.contains(">top</text>"));
+    }
+
+    #[test]
+    fn translations_edit_only_native_coordinates_and_confirm_editability() {
+        let mut board = json!({"layers":[
+            {"visible":false, "elements":[{"id":"hidden","type":"Text","x":4,"y":8}]},
+            {"locked":true, "elements":[{"id":"locked","type":"Text","x":4,"y":8}]},
+            {"elements":[{"id":"pen","type":"Path","closed":true,"points":[
+                {"x":1,"y":2,"pressure":0.7,"tilt":35},{"x":3,"y":4,"pressure":0.5}]},
+                {"id":"line","type":"Line","start":{"x":1,"y":2,"pressure":0.4},"end":{"x":5,"y":6,"pressure":0.9}}]}
+        ]});
+        let mut expected = board.clone();
+        for id in ["locked", "hidden", "deleted", "pen", "line"] {
+            edit_element(&mut board, id, |elements, i| {
+                move_element(&mut elements[i], 1., 0.)
+            });
+        }
+        let elements = &mut expected["layers"][2]["elements"];
+        elements[0]["points"][0]["x"] = json!(2.);
+        elements[0]["points"][1]["x"] = json!(4.);
+        elements[1]["start"]["x"] = json!(2.);
+        elements[1]["end"]["x"] = json!(6.);
+        assert_eq!(board, expected);
+    }
+
+    #[test]
     fn ui_shapes_are_saved_as_native_whiteboard_elements() {
         let ui = serde_json::json!({"type":"rect","x":10.0,"y":20.0,"width":100.0,"height":40.0,"stroke":"#123456","stroke_width":2.0});
-        let content = merge_whiteboard(&serde_json::json!({}), &[ui], "#ffffff", "Board");
+        let mut content = json!(syntra_doc_engine::Whiteboard::new("Board".into()));
+        append_element(&mut content, ui_to_canonical(&ui));
         let native = content.pointer("/layers/0/elements/0").unwrap();
         assert_eq!(
             native.get("type").and_then(|v| v.as_str()),
@@ -1298,13 +1340,15 @@ mod model_tests {
     #[test]
     fn saving_preserves_native_layers_and_unedited_shape_properties() {
         let ui = serde_json::json!({"type":"rect","id":uuid::Uuid::new_v4(),"x":10.0,"y":20.0,"width":100.0,"height":40.0,"stroke":"#123456","stroke_width":2.0});
-        let mut base = merge_whiteboard(&serde_json::json!({}), &[ui], "#ffffff", "Board");
+        let mut base = json!(syntra_doc_engine::Whiteboard::new("Board".into()));
+        append_element(&mut base, ui_to_canonical(&ui));
         base["layers"][0]["name"] = serde_json::json!("Diagram");
         base["layers"][0]["elements"][0]["rotation"] = serde_json::json!(35.0);
         base["layers"][0]["elements"][0]["fill_color"] = serde_json::json!("#abcdef");
-        let mut ui = canonical_to_ui(&base["layers"][0]["elements"][0]);
-        ui["x"] = serde_json::json!(25.0);
-        let saved = merge_whiteboard(&base, &[ui], "#ffffff", "Board");
+        let mut saved = base.clone();
+        edit_element(&mut saved, ui["id"].as_str().unwrap(), |elements, i| {
+            move_element(&mut elements[i], 15., 0.)
+        });
         assert_eq!(saved["layers"][0]["name"], "Diagram");
         assert_eq!(saved["layers"][0]["elements"][0]["rotation"], 35.0);
         assert_eq!(saved["layers"][0]["elements"][0]["fill_color"], "#abcdef");
