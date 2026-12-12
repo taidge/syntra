@@ -13,12 +13,14 @@
 pub mod calc;
 pub mod chart_render;
 pub mod slides;
+mod snapshot;
 pub mod whiteboard;
 pub mod writer;
 
 // Re-export the top-level document types for convenience.
 pub use calc::{CellRef, CellValue, Selection, Sheet, Workbook};
 pub use slides::{Presentation, Slide, SlideElement, SlideLayout};
+pub use snapshot::validate_snapshot;
 pub use whiteboard::{DrawElement, Layer, Whiteboard};
 pub use writer::{Block, TextRun, WriterDocument};
 

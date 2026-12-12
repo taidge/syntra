@@ -1,0 +1,262 @@
+use std::collections::HashSet;
+
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::{
+    Block, CellRef, DrawElement, Presentation, SlideElement, Whiteboard, Workbook, WriterDocument,
+};
+
+/// Decode a saved document and check invariants relied on by editors.
+/// Storage limits belong to the caller. Validation never evaluates formulas.
+pub fn validate_snapshot(kind: &str, raw: &str) -> Result<(), String> {
+    fn decode<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
+        serde_json::from_str(raw).map_err(|error| error.to_string())
+    }
+    match kind {
+        "writer" => decode::<WriterDocument>(raw).and_then(|doc| {
+            dimensions(doc.page_settings.width_mm, doc.page_settings.height_mm)?;
+            blocks(&doc.body, &mut HashSet::new())
+        }),
+        "calc" => decode::<Workbook>(raw).and_then(|book| workbook(&book)),
+        "slides" => decode::<Presentation>(raw).and_then(|deck| {
+            dimensions(deck.metadata.slide_width, deck.metadata.slide_height)?;
+            let mut ids = HashSet::new();
+            for slide in &deck.slides {
+                unique(&mut ids, slide.id, "slide")?;
+                // Duplicate slides retain element IDs and their animation targets.
+                elements(&slide.elements, &mut HashSet::new())?;
+            }
+            Ok(())
+        }),
+        "whiteboard" => decode::<Whiteboard>(raw).and_then(|board| {
+            dimensions(board.canvas_width, board.canvas_height)?;
+            let mut layers = HashSet::new();
+            let mut drawings = HashSet::new();
+            for layer in &board.layers {
+                unique(&mut layers, layer.id, "layer")?;
+                for element in &layer.elements {
+                    let id = match element {
+                        DrawElement::Path(v) => v.id,
+                        DrawElement::Rectangle(v) => v.id,
+                        DrawElement::Ellipse(v) => v.id,
+                        DrawElement::Line(v) => v.id,
+                        DrawElement::Text(v) => v.id,
+                        DrawElement::Image(v) => v.id,
+                    };
+                    unique(&mut drawings, id, "drawing")?;
+                }
+            }
+            Ok(())
+        }),
+        _ => return Err("Unknown document kind".into()),
+    }
+    .map_err(|error| format!("Invalid {kind} document: {error}"))
+}
+
+fn dimensions(width: f32, height: f32) -> Result<(), String> {
+    if width.is_finite() && width > 0. && height.is_finite() && height > 0. {
+        Ok(())
+    } else {
+        Err("document dimensions must be positive and finite".into())
+    }
+}
+
+fn unique(ids: &mut HashSet<Uuid>, id: Uuid, kind: &str) -> Result<(), String> {
+    if !ids.insert(id) {
+        return Err(format!("duplicate {kind} id {id}"));
+    }
+    Ok(())
+}
+
+fn blocks(body: &[Block], ids: &mut HashSet<Uuid>) -> Result<(), String> {
+    for block in body {
+        let id = match block {
+            Block::Paragraph(v) => v.id,
+            Block::Heading(v) => v.id,
+            Block::List(v) => v.id,
+            Block::Image(v) => v.id,
+            Block::CodeBlock(v) => v.id,
+            Block::PageBreak | Block::HorizontalRule => continue,
+            Block::Table(table) => {
+                for row in &table.rows {
+                    for cell in &row.cells {
+                        blocks(&cell.blocks, ids)?;
+                    }
+                }
+                table.id
+            }
+            Block::Blockquote(quote) => {
+                blocks(&quote.blocks, ids)?;
+                quote.id
+            }
+        };
+        unique(ids, id, "block")?;
+    }
+    Ok(())
+}
+
+fn elements(items: &[SlideElement], ids: &mut HashSet<Uuid>) -> Result<(), String> {
+    for item in items {
+        let id = match item {
+            SlideElement::TextBox(v) => v.id,
+            SlideElement::Image(v) => v.id,
+            SlideElement::Shape(v) => v.id,
+            SlideElement::Chart(v) => v.id,
+            SlideElement::Table(v) => v.id,
+            SlideElement::Video(v) => v.id,
+            SlideElement::Group(group) => {
+                elements(&group.elements, ids)?;
+                group.id
+            }
+        };
+        unique(ids, id, "slide element")?;
+    }
+    Ok(())
+}
+
+fn coordinate(cell: &CellRef) -> Result<(), String> {
+    if cell.row >= CellRef::WORKSHEET_ROWS || cell.col >= CellRef::WORKSHEET_COLUMNS {
+        return Err(format!("cell {} outside worksheet bounds", cell.to_a1()));
+    }
+    Ok(())
+}
+
+fn workbook(book: &Workbook) -> Result<(), String> {
+    let mut sheets = HashSet::new();
+    for sheet in &book.sheets {
+        unique(&mut sheets, sheet.id, "sheet")?;
+        if sheet.frozen_rows > CellRef::WORKSHEET_ROWS
+            || sheet.frozen_cols > CellRef::WORKSHEET_COLUMNS
+            || sheet
+                .row_heights
+                .keys()
+                .any(|&r| r >= CellRef::WORKSHEET_ROWS)
+            || sheet
+                .column_widths
+                .keys()
+                .any(|&c| c >= CellRef::WORKSHEET_COLUMNS)
+        {
+            return Err("row or column outside worksheet bounds".into());
+        }
+        sheet.cells.keys().try_for_each(coordinate)?;
+        for range in &sheet.merged_cells {
+            coordinate(&range.start)?;
+            coordinate(&range.end)?;
+            if range.start.row > range.end.row || range.start.col > range.end.col {
+                return Err("reversed merged range".into());
+            }
+        }
+        for rule in &sheet.data_validations {
+            coordinate(&rule.range_start)?;
+            coordinate(&rule.range_end)?;
+        }
+        for rule in &sheet.conditional_formats {
+            coordinate(&rule.range_start)?;
+            coordinate(&rule.range_end)?;
+        }
+    }
+    for range in &book.named_ranges {
+        coordinate(&range.start)?;
+        coordinate(&range.end)?;
+    }
+    let mut pivots = HashSet::new();
+    for pivot in &book.pivot_tables {
+        unique(&mut pivots, pivot.id, "pivot table")?;
+        coordinate(&pivot.source_start)?;
+        coordinate(&pivot.source_end)?;
+        coordinate(&pivot.target)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CellValue, slides::ElementGroup, writer::Blockquote};
+
+    fn check(kind: &str, model: &impl serde::Serialize) -> Result<(), String> {
+        validate_snapshot(kind, &serde_json::to_string(model).unwrap())
+    }
+
+    #[test]
+    fn validates_the_requested_model() {
+        let writer = WriterDocument::new(String::new());
+        check("writer", &writer).unwrap();
+        assert!(check("slides", &writer).is_err());
+        assert!(check("unknown", &writer).is_err());
+        assert!(validate_snapshot("calc", "{").is_err());
+    }
+
+    #[test]
+    fn detects_duplicate_nested_blocks_but_allows_anonymous_breaks() {
+        let mut doc = WriterDocument::new(String::new());
+        doc.add_paragraph("body");
+        doc.body.extend([Block::PageBreak, Block::PageBreak]);
+        check("writer", &doc).unwrap();
+        doc.body.push(Block::Blockquote(Blockquote {
+            id: Uuid::new_v4(),
+            blocks: vec![doc.body[0].clone()],
+        }));
+        assert!(
+            check("writer", &doc)
+                .unwrap_err()
+                .contains("duplicate block")
+        );
+    }
+
+    #[test]
+    fn element_ids_are_local_to_a_slide_including_groups() {
+        let mut deck = Presentation::new(String::new());
+        deck.slides[0].add_text_box(-10., 1., 2., 3., "off slide");
+        deck.duplicate_slide(0).unwrap();
+        check("slides", &deck).unwrap();
+        let items = &mut deck.slides[0].elements;
+        items.push(SlideElement::Group(ElementGroup {
+            id: Uuid::new_v4(),
+            elements: vec![items[0].clone()],
+        }));
+        assert!(
+            check("slides", &deck)
+                .unwrap_err()
+                .contains("duplicate slide element")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_canvas_and_duplicate_layers() {
+        let mut board = Whiteboard::new(String::new());
+        check("whiteboard", &board).unwrap();
+        board.layers.push(board.layers[0].clone());
+        assert!(
+            check("whiteboard", &board)
+                .unwrap_err()
+                .contains("duplicate layer")
+        );
+        board.layers.pop();
+        board.canvas_height = 0.;
+        assert!(check("whiteboard", &board).is_err());
+    }
+
+    #[test]
+    fn distinguishes_last_cell_from_out_of_bounds_and_duplicate_coordinates() {
+        let mut book = Workbook::new(String::new());
+        let rows = CellRef::WORKSHEET_ROWS;
+        let cols = CellRef::WORKSHEET_COLUMNS;
+        book.sheets[0].set_cell(rows - 1, cols - 1, CellValue::Number(1.));
+        check("calc", &book).unwrap();
+        let mut json = serde_json::to_value(&book).unwrap();
+        let cells = json["sheets"][0]["cells"].as_array_mut().unwrap();
+        cells.push(cells[0].clone());
+        assert!(check("calc", &json).unwrap_err().contains("duplicate cell"));
+        for (row, col) in [(rows, 0), (0, cols)] {
+            book.sheets[0].cells.clear();
+            book.sheets[0].set_cell(row, col, CellValue::Number(1.));
+            assert!(
+                check("calc", &book)
+                    .unwrap_err()
+                    .contains("outside worksheet")
+            );
+        }
+    }
+}

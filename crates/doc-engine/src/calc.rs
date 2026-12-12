@@ -144,6 +144,7 @@ pub struct Sheet {
 /// matching the editor payload, while accepting legacy empty/A1-keyed maps.
 mod cell_map {
     use super::{Cell, CellRef};
+    use serde::de::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::HashMap;
 
@@ -165,17 +166,27 @@ mod cell_map {
             Pairs(Vec<(CellRef, Cell)>),
             Legacy(HashMap<String, Cell>),
         }
-        match WireCells::deserialize(deserializer)? {
-            WireCells::Pairs(pairs) => Ok(pairs.into_iter().collect()),
+        // Detect aliases before collecting into a map loses the earlier cell.
+        let entries = WireCells::deserialize(deserializer)?;
+        let count = match &entries {
+            WireCells::Pairs(pairs) => pairs.len(),
+            WireCells::Legacy(map) => map.len(),
+        };
+        let cells: HashMap<_, _> = match entries {
+            WireCells::Pairs(pairs) => pairs.into_iter().collect(),
             WireCells::Legacy(cells) => cells
                 .into_iter()
                 .map(|(key, cell)| {
                     CellRef::from_legacy_key(&key)
                         .map(|reference| (reference, cell))
-                        .ok_or_else(|| serde::de::Error::custom("invalid cell reference"))
+                        .ok_or_else(|| D::Error::custom("invalid cell reference"))
                 })
-                .collect(),
+                .collect::<Result<_, _>>()?,
+        };
+        if cells.len() != count {
+            return Err(D::Error::custom("duplicate cell coordinate"));
         }
+        Ok(cells)
     }
 }
 
