@@ -2,16 +2,26 @@ use crate::database::DbConnection;
 use crate::services::StorageBackend;
 use diesel::prelude::*;
 use horme::{OptionalExtension, RunQueryDsl};
-use syntra_core::{error::AppError, models::File, schema::documents::dsl as d};
+use syntra_core::{
+    error::AppError,
+    models::{DocumentType, File},
+    schema::documents::dsl as d,
+};
 use syntra_export::ExportFormat;
 
 pub(super) struct StoredContent {
     pub bytes: Vec<u8>,
     pub native: bool,
-    office: Option<(String, ExportFormat)>,
+    office: Option<(DocumentType, ExportFormat)>,
 }
 
-fn office_format(file: &File, kind: &str) -> Option<ExportFormat> {
+fn office_format(file: &File, kind: DocumentType) -> Option<ExportFormat> {
+    let expected = match kind {
+        DocumentType::Writer => ExportFormat::Docx,
+        DocumentType::Calc => ExportFormat::Xlsx,
+        DocumentType::Slides => ExportFormat::Pptx,
+        DocumentType::Whiteboard => return None,
+    };
     let extension = std::path::Path::new(&file.name)
         .extension()
         .and_then(|value| value.to_str());
@@ -21,14 +31,7 @@ fn office_format(file: &File, kind: &str) -> Option<ExportFormat> {
     ]
     .into_iter()
     .flatten()
-    .find(|format| {
-        matches!(
-            (kind, format),
-            ("writer", ExportFormat::Docx)
-                | ("calc", ExportFormat::Xlsx)
-                | ("slides", ExportFormat::Pptx)
-        )
-    })
+    .find(|format| *format == expected)
 }
 
 /// Preserve the stored representation on copy. Old copies can contain native
@@ -71,8 +74,9 @@ pub(super) async fn stored(
             (model.into_bytes(), Some(kind))
         }
     };
+    let kind = kind.as_deref().map(DocumentType::from_stored).transpose()?;
     let native = kind.is_some();
-    let office = kind.and_then(|kind| office_format(file, &kind).map(|format| (kind, format)));
+    let office = kind.and_then(|kind| office_format(file, kind).map(|format| (kind, format)));
     Ok(StoredContent {
         bytes,
         native,

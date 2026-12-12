@@ -66,24 +66,25 @@ fn render_error(res: &mut Response, error: AppError) {
     res.render(Json(ApiResponse::<()>::err(error.to_response())));
 }
 
-fn template_to_response(row: Template) -> TemplateResponse {
+fn template_to_response(row: Template) -> Result<TemplateResponse, AppError> {
+    let document_type = DocumentType::from_stored(&row.doc_type)?;
     let content: Option<serde_json::Value> = row
         .content
         .as_deref()
         .and_then(|v| serde_json::from_str(v).ok());
 
-    TemplateResponse {
+    Ok(TemplateResponse {
         id: row.id.parse().unwrap_or_default(),
         name: row.name,
         description: row.description,
-        document_type: DocumentType::parse_lossy(&row.doc_type),
+        document_type,
         content,
         thumbnail_url: row.thumbnail_url,
         is_global: row.is_global,
         created_by: row.created_by.parse().unwrap_or_default(),
         created_at: row.created_at.parse().unwrap_or_else(|_| Utc::now()),
         updated_at: row.updated_at.parse().unwrap_or_else(|_| Utc::now()),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -215,29 +216,38 @@ pub async fn list_templates(req: &mut Request, depot: &mut Depot, res: &mut Resp
             .select((tmpl::id, tmpl::name, tmpl::description, tmpl::doc_type))
             .load::<(String, String, Option<String>, String)>(&mut conn)
             .await
-            .map(|rows| {
-                let summaries: Vec<_> = rows
+            .map_err(AppError::from)
+            .and_then(|rows| {
+                let summaries = rows
                     .into_iter()
-                    .map(|(id, name, description, kind)| TemplateSummary {
-                        id: id.parse().unwrap_or_default(),
-                        name,
-                        description,
-                        document_type: DocumentType::parse_lossy(&kind),
+                    .map(|(id, name, description, kind)| {
+                        Ok(TemplateSummary {
+                            id: id.parse().unwrap_or_default(),
+                            name,
+                            description,
+                            document_type: DocumentType::from_stored(&kind)?,
+                        })
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, AppError>>()?;
                 res.render(Json(ApiResponse::ok(summaries)));
+                Ok(())
             })
     } else {
-        visible.load::<Template>(&mut conn).await.map(|rows| {
-            let templates: Vec<_> = rows.into_iter().map(template_to_response).collect();
-            res.render(Json(ApiResponse::ok(templates)));
-        })
+        visible
+            .load::<Template>(&mut conn)
+            .await
+            .map_err(AppError::from)
+            .and_then(|rows| {
+                let templates = rows
+                    .into_iter()
+                    .map(template_to_response)
+                    .collect::<Result<Vec<_>, _>>()?;
+                res.render(Json(ApiResponse::ok(templates)));
+                Ok(())
+            })
     };
     if let Err(error) = result {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Database(error.to_string()).to_response(),
-        )));
+        render_error(res, error);
     }
 }
 
@@ -280,10 +290,13 @@ pub async fn get_template(req: &mut Request, depot: &mut Depot, res: &mut Respon
         .await
         .optional()
     {
-        Ok(Some(row)) => {
-            res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(template_to_response(row))));
-        }
+        Ok(Some(row)) => match template_to_response(row) {
+            Ok(template) => {
+                res.status_code(StatusCode::OK);
+                res.render(Json(ApiResponse::ok(template)));
+            }
+            Err(error) => render_error(res, error),
+        },
         Ok(None) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
@@ -384,14 +397,14 @@ pub async fn update_template(req: &mut Request, depot: &mut Depot, res: &mut Res
                 if count == 0 {
                     return Err(AppError::NotFound("Template not found".into()));
                 }
-                Ok(diesel::RunQueryDsl::first::<Template>(owned, conn)?)
+                template_to_response(diesel::RunQueryDsl::first::<Template>(owned, conn)?)
             })
         })
         .await;
     match result {
         Ok(row) => {
             res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(template_to_response(row))));
+            res.render(Json(ApiResponse::ok(row)));
         }
         Err(error) => render_error(res, error),
     }
@@ -547,6 +560,13 @@ pub async fn create_document_from_template(
 
     drop(conn);
 
+    let document_type = match DocumentType::from_stored(&template.doc_type) {
+        Ok(kind) => kind,
+        Err(error) => {
+            render_error(res, error);
+            return;
+        }
+    };
     let content = match template
         .content
         .as_deref()
@@ -569,7 +589,7 @@ pub async fn create_document_from_template(
             name: body
                 .name
                 .unwrap_or_else(|| format!("{} (copy)", template.name)),
-            document_type: DocumentType::parse_lossy(&template.doc_type),
+            document_type,
             parent_id: body.parent_id,
             room_id: None,
         },

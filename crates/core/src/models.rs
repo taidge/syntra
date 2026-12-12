@@ -151,13 +151,20 @@ impl DocumentType {
         }
     }
 
-    pub fn parse_lossy(s: &str) -> Self {
-        match s {
-            "writer" => DocumentType::Writer,
-            "calc" => DocumentType::Calc,
-            "slides" => DocumentType::Slides,
-            _ => DocumentType::Whiteboard,
-        }
+    /// Invalid persisted types are a database error, not malformed client input.
+    pub fn from_stored(value: &str) -> Result<Self, crate::error::AppError> {
+        value.parse().map_err(|error| {
+            crate::error::AppError::Database(format!("Invalid stored document type: {error}"))
+        })
+    }
+}
+
+impl std::str::FromStr for DocumentType {
+    type Err = serde::de::value::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        // Reuse the wire contract so storage and API identifiers cannot drift.
+        Self::deserialize(serde::de::value::StrDeserializer::new(value))
     }
 }
 
@@ -1430,4 +1437,51 @@ pub struct NewTenant {
     pub settings: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[cfg(test)]
+mod document_type_tests {
+    use super::DocumentType;
+    use crate::dto::CreateDocumentRequest;
+
+    #[test]
+    fn native_types_round_trip_through_storage_and_request_json() {
+        for kind in [
+            DocumentType::Writer,
+            DocumentType::Calc,
+            DocumentType::Slides,
+            DocumentType::Whiteboard,
+        ] {
+            let name = kind.as_str();
+            assert_eq!(DocumentType::from_stored(name).unwrap(), kind);
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+            let request = serde_json::json!({"name":"test","document_type":name});
+            assert_eq!(
+                serde_json::from_value::<CreateDocumentRequest>(request)
+                    .unwrap()
+                    .document_type,
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_types_cannot_turn_into_whiteboards() {
+        for name in [
+            "",
+            "presentation",
+            "pdf",
+            "Whiteboard",
+            "whiteboard ",
+            "future",
+        ] {
+            let request = serde_json::json!({"name":"test","document_type":name});
+            assert!(serde_json::from_value::<CreateDocumentRequest>(request).is_err());
+            assert!(name.parse::<DocumentType>().is_err());
+            let error = DocumentType::from_stored(name).unwrap_err();
+            assert_eq!(error.status_code(), 500);
+            assert!(error.to_string().contains("Invalid stored document type"));
+            assert!(error.to_string().contains(name));
+        }
+    }
 }

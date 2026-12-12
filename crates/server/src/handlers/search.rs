@@ -30,7 +30,21 @@ pub async fn search(req: &mut Request, depot: &mut Depot, res: &mut Response) {
 
     let q: String = req.query("q").unwrap_or_default();
     let q = q.trim();
-    let doc_type_filter: Option<String> = req.query("document_type");
+    let doc_type_filter = match req
+        .query::<String>("document_type")
+        .as_deref()
+        .map(str::parse::<DocumentType>)
+        .transpose()
+    {
+        Ok(kind) => kind.map(|kind| kind.as_str()),
+        Err(_) => {
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(ApiResponse::<()>::err(
+                AppError::Validation("Unknown document_type filter".into()).to_response(),
+            )));
+            return;
+        }
+    };
     let page: u32 = req.query("page").unwrap_or(1);
     let per_page: u32 = req.query::<u32>("per_page").unwrap_or(20).clamp(1, 100);
 
@@ -96,26 +110,14 @@ pub async fn search(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         Ok(rows) => {
             // The count row also exists when the requested page lies past the final hit.
             let total = rows.first().map_or(0, |row| row.total as u64);
-            let results = rows
-                .into_iter()
-                .filter_map(|row| {
-                    let id = row.id?;
-                    let name = row.name?;
-                    Some(SearchResult {
-                        id: id.parse().unwrap_or_default(),
-                        snippet: row.snippet?,
-                        name,
-                        document_type: DocumentType::parse_lossy(
-                            row.doc_type.as_deref().unwrap_or_default(),
-                        ),
-                        score: 1.0,
-                        updated_at: row
-                            .updated_at
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or_else(Utc::now),
-                    })
-                })
-                .collect();
+            let results = match search_results(rows) {
+                Ok(results) => results,
+                Err(error) => {
+                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+                    res.render(Json(ApiResponse::<()>::err(error.to_response())));
+                    return;
+                }
+            };
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(SearchResponse {
                 results,
@@ -151,6 +153,30 @@ struct Hit {
     updated_at: Option<String>,
 }
 
+fn search_results(rows: Vec<Hit>) -> Result<Vec<SearchResult>, AppError> {
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        // LEFT JOIN emits an empty page sentinel carrying only the total.
+        let Some(id) = row.id else { continue };
+        let document_type = DocumentType::from_stored(row.doc_type.as_deref().unwrap_or_default())?;
+        let (Some(name), Some(snippet)) = (row.name, row.snippet) else {
+            continue;
+        };
+        results.push(SearchResult {
+            id: id.parse().unwrap_or_default(),
+            snippet,
+            name,
+            document_type,
+            score: 1.0,
+            updated_at: row
+                .updated_at
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(Utc::now),
+        });
+    }
+    Ok(results)
+}
+
 fn literal_like_pattern(query: &str) -> String {
     let mut pattern = String::with_capacity(query.len() + 2);
     pattern.push('%');
@@ -166,7 +192,27 @@ fn literal_like_pattern(query: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::literal_like_pattern;
+    use super::{Hit, literal_like_pattern, search_results};
+
+    #[test]
+    fn only_the_empty_page_sentinel_can_omit_a_document_type() {
+        let hit = |id, doc_type| Hit {
+            id,
+            doc_type,
+            total: 1,
+            name: Some("name".into()),
+            snippet: Some("snippet".into()),
+            updated_at: None,
+        };
+        assert!(search_results(vec![hit(None, None)]).unwrap().is_empty());
+        for kind in [None, Some("pdf".into()), Some("future".into())] {
+            let invalid = hit(Some("id".into()), kind);
+            assert_eq!(
+                search_results(vec![invalid]).unwrap_err().status_code(),
+                500
+            );
+        }
+    }
 
     #[test]
     fn like_wildcards_are_escaped_as_literal_text() {

@@ -410,7 +410,13 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
             updated_val,
             has_original,
         ))) => {
-            let doc_type = DocumentType::parse_lossy(&doc_type_str);
+            let doc_type = match DocumentType::from_stored(&doc_type_str) {
+                Ok(kind) => kind,
+                Err(error) => {
+                    render_error(res, error);
+                    return;
+                }
+            };
             let content: serde_json::Value = content_opt
                 .as_deref()
                 .and_then(|v| serde_json::from_str(v).ok())
@@ -786,6 +792,13 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         }
     };
 
+    let doc_type = match DocumentType::from_stored(&doc_type_str) {
+        Ok(kind) => kind,
+        Err(error) => {
+            render_error(res, error);
+            return;
+        }
+    };
     let prepared = if export_format == ExportFormat::Pdf {
         crate::services::pdf_resources::prepare_document(
             &state.db,
@@ -793,7 +806,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
             &uid,
             &source_file_id,
             source_version,
-            &doc_type_str,
+            doc_type.as_str(),
             content_opt.unwrap_or_default(),
         )
         .await
@@ -802,7 +815,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
     };
     let exported = match prepared {
         Ok(content) => {
-            super::convert::export_content(content, doc_type_str, export_format, format_str).await
+            super::convert::export_content(content, doc_type, export_format, format_str).await
         }
         Err(error) => Err(error),
     };
