@@ -641,6 +641,18 @@ impl deadpool::managed::Manager for SqliteManager {
 }
 
 impl Database {
+    #[cfg(test)]
+    pub(crate) fn test_pool(path: &std::path::Path, max_connections: u32) -> Self {
+        Self::with_timeouts(
+            path.to_str().unwrap(),
+            max_connections,
+            Duration::from_secs(3),
+            Duration::from_secs(15),
+            Duration::from_secs(3),
+        )
+        .unwrap()
+    }
+
     pub fn connect(config: &DatabaseConfig) -> QueryResult<Self> {
         let path = crate::services::database_backup::sqlite_url_to_path(&config.url)
             .map_err(|error| failure(error.to_string()))?;
@@ -1006,6 +1018,10 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_blocking_sql_keeps_admission_until_the_worker_really_finishes() {
         let (_directory, database) = single_slot(5_000);
+        // Exercise cancellation with an established connection, just as a running server would.
+        database.run_startup_migrations(|_| Ok(())).await.unwrap();
+        settled(&database).await;
+        let initial_checkouts = database.state().checkouts;
         let (started, running) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let (finished, completion) = oneshot::channel();
@@ -1049,7 +1065,7 @@ mod tests {
             .is_err(),
             "the busy slot cannot be borrowed before cleanup"
         );
-        assert_eq!(database.state().checkouts, 1);
+        assert_eq!(database.state().checkouts, initial_checkouts + 1);
         assert_eq!(database.state().admitted_operations, 2);
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(3), completion)
@@ -1705,18 +1721,7 @@ mod query_worker_regressions {
     }
     fn database(capacity: u32) -> (tempfile::TempDir, Database) {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::with_timeouts(
-            directory
-                .path()
-                .join("query-worker.sqlite")
-                .to_str()
-                .unwrap(),
-            capacity,
-            Duration::from_secs(3),
-            Duration::from_secs(15),
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let database = Database::test_pool(&directory.path().join("query-worker.sqlite"), capacity);
         (directory, database)
     }
     async fn migrate(database: &Database) {

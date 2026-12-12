@@ -267,9 +267,12 @@ mod tests {
 
     #[tokio::test]
     async fn making_progress_cannot_extend_the_total_read_deadline() {
-        let stream = futures_util::stream::unfold((), |()| async {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            Some((Ok(Frame::data(Bytes::from_static(b"a"))), ()))
+        // Deliver progress on the first poll even when scheduling the timer is slow.
+        let stream = futures_util::stream::unfold(true, |first| async move {
+            if !first {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Some((Ok(Frame::data(Bytes::from_static(b"a"))), false))
         });
         let mut request = streamed_request(stream);
         let retained = RetainedBody::install_with_timeouts(

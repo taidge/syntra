@@ -675,20 +675,13 @@ mod tests {
     async fn fixture() -> (tempfile::TempDir, DbPool, Arc<StorageBackend>, String) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.db");
-        let db = DbPool::with_timeouts(
-            path.to_str().unwrap(),
-            4,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(3),
-        )
-        .unwrap();
+        let db = DbPool::test_pool(&path, 4);
         let owner = Uuid::new_v4().to_string();
         let user = owner.clone();
-        db.run(move |conn| {
-            crate::migrations::run_directory(conn,&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")).unwrap();
+        db.run_startup_migrations(move |conn| {
+            crate::migrations::run_directory(conn,&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"))?;
             diesel::sql_query("INSERT INTO users(id,username,email,password_hash) VALUES (?,'maintainer','maintenance@test.invalid','test')").bind::<Text,_>(user).execute(conn)?;
-            Ok::<_,AppError>(())
+            Ok(())
         }).await.unwrap();
         let root = temp.path().join("files");
         std::fs::create_dir(&root).unwrap();
@@ -809,14 +802,7 @@ mod tests {
 
         // A fresh pool can drain the durable outbox without an object scan or
         // a live writer handle. Both absent local objects delete idempotently.
-        let second = DbPool::with_timeouts(
-            db_path.to_str().unwrap(),
-            1,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(3),
-        )
-        .unwrap();
+        let second = DbPool::test_pool(&db_path, 1);
         persistence::drain_storage_gc(&second, &storage)
             .await
             .unwrap();
@@ -1331,14 +1317,7 @@ mod tests {
         let (file_id, old, _) = file(&db, &local, &owner).await;
         let path = format!("{owner}/{}/candidate", Uuid::new_v4());
         exec(&db,format!("INSERT INTO blob_inventory(path,state,first_seen) VALUES ('{path}','ready',0); INSERT INTO storage_gc(path,created_at) VALUES ('{path}','2000-01-01T00:00:00Z')")).await;
-        let second = DbPool::with_timeouts(
-            temp.path().join("test.db").to_str().unwrap(),
-            2,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(3),
-        )
-        .unwrap();
+        let second = DbPool::test_pool(&temp.path().join("test.db"), 2);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         async fn read_delete(socket: &mut tokio::net::TcpStream, path: &str) {
@@ -1960,14 +1939,7 @@ mod tests {
         db.run(move |conn| persistence::enqueue_gc(conn, &key))
             .await
             .unwrap();
-        let second = DbPool::with_timeouts(
-            temp.path().join("test.db").to_str().unwrap(),
-            2,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(3),
-        )
-        .unwrap();
+        let second = DbPool::test_pool(&temp.path().join("test.db"), 2);
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let (reaper_barrier, reaper_db, reaper_storage) =
             (barrier.clone(), db.clone(), storage.clone());
@@ -2028,14 +2000,7 @@ mod tests {
     async fn independent_databases_with_the_same_owner_never_adopt_shared_root_objects() {
         let (temp, first, storage_a, owner) = fixture().await;
         let now = chrono::Utc::now().timestamp();
-        let second = DbPool::with_timeouts(
-            temp.path().join("backup.db").to_str().unwrap(),
-            2,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(3),
-        )
-        .unwrap();
+        let second = DbPool::test_pool(&temp.path().join("backup.db"), 2);
         let actor = owner.clone();
         second.run(move|conn|{
             crate::migrations::run_directory(conn,&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")).unwrap();
@@ -2106,14 +2071,7 @@ mod tests {
             format!("UPDATE users SET storage_quota=100 WHERE id='{owner}'"),
         )
         .await;
-        let second = DbPool::with_timeouts(
-            temp.path().join("test.db").to_str().unwrap(),
-            2,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs(3),
-        )
-        .unwrap();
+        let second = DbPool::test_pool(&temp.path().join("test.db"), 2);
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let mut workers = Vec::new();
         for provider in [db.clone(), second] {
