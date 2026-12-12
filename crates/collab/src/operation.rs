@@ -1,4 +1,4 @@
-//! CRDT / Operational Transformation primitives.
+//! Operational Transformation primitives.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -115,9 +115,6 @@ pub enum OpType {
         content: String,
     },
     /// Delete `length` characters starting at `index`.
-    ///
-    /// `removed_content`, when supplied by the client, lets [`OpType::inverse`]
-    /// reconstruct the exact text for a correct undo.
     Delete {
         path: Vec<String>,
         index: usize,
@@ -132,9 +129,6 @@ pub enum OpType {
         new_value: serde_json::Value,
     },
     /// Set (or overwrite) a property on the node at `path`.
-    ///
-    /// `old_value`, when supplied, lets [`OpType::inverse`] restore the
-    /// previous value (instead of deleting the property) on undo.
     SetProperty {
         path: Vec<String>,
         key: String,
@@ -151,9 +145,6 @@ pub enum OpType {
         element: serde_json::Value,
     },
     /// Remove the element at `index` from an array node.
-    ///
-    /// `removed_element`, when supplied, lets [`OpType::inverse`] restore the
-    /// element on undo.
     RemoveElement {
         path: Vec<String>,
         index: usize,
@@ -166,103 +157,6 @@ pub enum OpType {
         from_index: usize,
         to_index: usize,
     },
-}
-
-impl OpType {
-    /// Compute the inverse operation that would undo this one.
-    ///
-    /// For deletions and property overwrites the inverse can only be fully
-    /// reconstructed when the original operation captured the prior value
-    /// (`removed_content` / `old_value` / `removed_element`). When that data is
-    /// absent (older clients) the inverse falls back to a best-effort form.
-    pub fn inverse(&self) -> OpType {
-        match self {
-            OpType::Insert {
-                path,
-                index,
-                content,
-            } => OpType::Delete {
-                path: path.clone(),
-                index: *index,
-                length: content.chars().count(),
-                removed_content: Some(content.clone()),
-            },
-            OpType::Delete {
-                path,
-                index,
-                length: _,
-                removed_content,
-            } => OpType::Insert {
-                path: path.clone(),
-                index: *index,
-                // Restore the exact deleted text when it was captured;
-                // otherwise insert nothing rather than corrupting the doc.
-                content: removed_content.clone().unwrap_or_default(),
-            },
-            OpType::Replace {
-                path,
-                old_value,
-                new_value,
-            } => OpType::Replace {
-                path: path.clone(),
-                old_value: new_value.clone(),
-                new_value: old_value.clone(),
-            },
-            OpType::SetProperty {
-                path,
-                key,
-                value: _,
-                old_value,
-            } => match old_value {
-                // Restore the previous value on undo.
-                Some(prev) => OpType::SetProperty {
-                    path: path.clone(),
-                    key: key.clone(),
-                    value: prev.clone(),
-                    old_value: None,
-                },
-                // No prior value captured: the property did not exist before,
-                // so undo removes it.
-                None => OpType::DeleteProperty {
-                    path: path.clone(),
-                    key: key.clone(),
-                },
-            },
-            OpType::DeleteProperty { path, key } => OpType::SetProperty {
-                path: path.clone(),
-                key: key.clone(),
-                value: serde_json::Value::Null,
-                old_value: None,
-            },
-            OpType::InsertElement {
-                path,
-                index,
-                element,
-            } => OpType::RemoveElement {
-                path: path.clone(),
-                index: *index,
-                removed_element: Some(element.clone()),
-            },
-            OpType::RemoveElement {
-                path,
-                index,
-                removed_element,
-            } => OpType::InsertElement {
-                path: path.clone(),
-                index: *index,
-                element: removed_element.clone().unwrap_or(serde_json::Value::Null),
-            },
-            OpType::MoveElement {
-                path,
-                from_index,
-                to_index,
-            } => OpType::MoveElement {
-                path: path.clone(),
-                from_index: *to_index,
-                to_index: *from_index,
-            },
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,48 +500,6 @@ mod tests {
             OpType::Insert { index, .. } => assert_eq!(index, 5),
             _ => panic!("expected Insert"),
         }
-    }
-
-    #[test]
-    fn delete_inverse_restores_captured_content() {
-        let del = OpType::Delete {
-            path: vec!["body".into()],
-            index: 3,
-            length: 5,
-            removed_content: Some("hello".into()),
-        };
-        match del.inverse() {
-            OpType::Insert { index, content, .. } => {
-                assert_eq!(index, 3);
-                assert_eq!(content, "hello");
-            }
-            _ => panic!("expected Insert"),
-        }
-    }
-
-    #[test]
-    fn set_property_inverse_restores_old_value() {
-        let set = OpType::SetProperty {
-            path: vec!["meta".into()],
-            key: "title".into(),
-            value: serde_json::json!("new"),
-            old_value: Some(serde_json::json!("old")),
-        };
-        match set.inverse() {
-            OpType::SetProperty { value, .. } => assert_eq!(value, serde_json::json!("old")),
-            _ => panic!("expected SetProperty restoring old value"),
-        }
-    }
-
-    #[test]
-    fn set_property_inverse_without_old_value_deletes() {
-        let set = OpType::SetProperty {
-            path: vec!["meta".into()],
-            key: "title".into(),
-            value: serde_json::json!("new"),
-            old_value: None,
-        };
-        assert!(matches!(set.inverse(), OpType::DeleteProperty { .. }));
     }
 
     #[test]

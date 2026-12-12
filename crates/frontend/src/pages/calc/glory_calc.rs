@@ -463,64 +463,6 @@ impl Book {
         }
         content
     }
-    #[cfg(any(test, target_arch = "wasm32"))]
-    fn apply_remote(&mut self, payload: &serde_json::Value) {
-        if let Some((_user, patch)) = cell_patch_from_operation(payload) {
-            let mut merged = self.serialize_raw();
-            if self.dirty {
-                let base = workbook_cells(&self.content);
-                let local = workbook_cells(&merged);
-                let key = (patch.sheet, patch.row, patch.col);
-                if snapshot_merge::semantic(base.get(&key))
-                    != snapshot_merge::semantic(local.get(&key))
-                {
-                    let mut server = self.content.clone();
-                    apply_cell_patch(&mut server, &patch);
-                    self.conflict = Some(server);
-                    return;
-                }
-                if !apply_cell_patch(&mut merged, &patch) {
-                    return;
-                }
-                let rebase = |history: Vec<(CalcSnapshot, serde_json::Value)>| {
-                    history
-                        .into_iter()
-                        .map(|(snapshot, content)| {
-                            let mut checkpoint = Book {
-                                snapshot,
-                                content,
-                                ..Default::default()
-                            };
-                            let mut merged = checkpoint.serialize_raw();
-                            apply_cell_patch(&mut merged, &patch);
-                            checkpoint.hydrate(merged);
-                            (checkpoint.snapshot, checkpoint.content)
-                        })
-                        .collect()
-                };
-                let undo = rebase(std::mem::take(&mut self.undo));
-                let redo = rebase(std::mem::take(&mut self.redo));
-                let mut baseline = self.content.clone();
-                apply_cell_patch(&mut baseline, &patch);
-                self.hydrate(merged);
-                self.baseline = baseline.clone();
-                self.content = baseline;
-                self.undo = undo;
-                self.redo = redo;
-                self.dirty = true;
-            } else {
-                if apply_cell_patch(&mut merged, &patch) {
-                    self.hydrate(merged);
-                }
-            }
-        } else if let Some((_user, replacement)) = workbook_replace_from_operation(payload) {
-            if self.dirty {
-                self.conflict = Some(replacement);
-            } else {
-                self.hydrate(replacement);
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1270,13 +1212,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
     #[cfg(target_arch = "wasm32")]
     let calculation =
         calculation_worker::Controller::install(&scope, ed, loaded, auth, token.clone());
-    #[cfg(target_arch = "wasm32")]
-    let self_id = auth.with(|a| {
-        a.user
-            .as_ref()
-            .map(|u| u.id.to_string())
-            .unwrap_or_default()
-    });
     let request_id = id.clone();
     let load_token = token.clone();
     let _ = scope.spawn(async move {
@@ -1317,7 +1252,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
     #[cfg(target_arch = "wasm32")]
     {
         let weak = scope.downgrade();
-        let author = self_id.clone();
         let submitted = submitted.clone();
         let handle = connect_with_reconnect(
             id.clone(),
@@ -1327,16 +1261,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     return;
                 }
                 match message {
-                    CollabMessage::Operation(payload) => {
-                        if payload["user_id"].as_str() == Some(author.as_str()) {
-                            return;
-                        }
-                        ed.book.revise(|book| book.apply_remote(&payload));
-                        if ed.book.with(|book| book.conflict.is_some()) {
-                            ed.status.revise(|value| *value = "Conflict: local edits preserved. Reload to accept the server version or save a copy.".into());
-                        }
-                        ed.layout.revise(|v| *v += 1);
-                    }
                     CollabMessage::DocumentState {
                         content,
                         version: server_version,
@@ -1371,18 +1295,17 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             ed.layout.revise(|value| *value += 1);
                         }
                     }
-                    CollabMessage::UserJoined {
-                        user_id, username, ..
-                    } => collaborators.revise(|v| {
-                        if !v
-                            .iter()
-                            .any(|entry| entry.starts_with(&format!("{user_id}:")))
-                        {
-                            v.push(format!("{user_id}:{username}"));
+                    CollabMessage::Participants { users } => collaborators.revise(|peers| {
+                        *peers = users.into_iter().map(|peer| peer.user_id).collect()
+                    }),
+                    CollabMessage::UserJoined { user_id, .. } => collaborators.revise(|peers| {
+                        if !peers.contains(&user_id) {
+                            peers.push(user_id);
                         }
                     }),
-                    CollabMessage::UserLeft { user_id } => collaborators
-                        .revise(|v| v.retain(|s| !s.starts_with(&format!("{user_id}:")))),
+                    CollabMessage::UserLeft { user_id } => {
+                        collaborators.revise(|peers| peers.retain(|id| *id != user_id))
+                    }
                     CollabMessage::Error { message } => ed.status.revise(|v| *v = message),
                     _ => {}
                 }
@@ -1391,6 +1314,9 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 let weak = scope.downgrade();
                 move |state| {
                     if weak.upgrade().is_some() {
+                        if state != ConnectionState::Connected {
+                            collaborators.revise(Vec::clear);
+                        }
                         connected.revise(|v| *v = state)
                     }
                 }
@@ -4163,32 +4089,6 @@ mod review_regressions {
         book.checkpoint();
         book.snapshot.cells.insert((0, 1, 0), "9".into());
         assert_eq!(book.display(0, 1, 1), "10");
-    }
-    #[test]
-    fn remote_other_cell_preserves_local_dirty_and_undo() {
-        let mut book = book();
-        let baseline = book.content.clone();
-        book.checkpoint();
-        book.snapshot.cells.insert((0, 1, 0), "local".into());
-        let patch = serde_json::json!({"user_id":"other","op_type":{"type":"SetProperty","path":["workbook","sheets","0","cells"],"key":"2:0","value":{"formula":null,"value":{"type":"Text","value":"remote"}},"old_value":null}});
-        book.apply_remote(&patch);
-        assert!(book.dirty);
-        assert_eq!(book.undo.len(), 1);
-        assert_eq!(book.snapshot.cells[&(0, 1, 0)], "local");
-        assert_eq!(book.snapshot.cells[&(0, 2, 0)], "remote");
-        assert_ne!(book.content, baseline);
-    }
-    #[test]
-    fn remote_replace_and_same_cell_do_not_destroy_pending_edits() {
-        let mut book = book();
-        book.checkpoint();
-        book.snapshot.cells.insert((0, 0, 0), "local".into());
-        let before = book.serialize();
-        let remote = serde_json::json!({"user_id":"other","op_type":{"type":"Replace","path":["workbook"],"new_value":book.content}});
-        book.apply_remote(&remote);
-        assert!(book.conflict.is_some());
-        assert!(book.dirty);
-        assert_eq!(book.serialize(), before);
     }
 }
 

@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "Real-time collaboration engine using CRDT for syntra"
+description = "Operational transforms, protocol and live collaboration sessions for syntra"
 
 [dependencies]
 serde = { workspace = true }

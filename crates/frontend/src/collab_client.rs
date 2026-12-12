@@ -3,7 +3,6 @@ use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{CloseEvent, MessageEvent, WebSocket};
@@ -11,8 +10,10 @@ use web_sys::{CloseEvent, MessageEvent, WebSocket};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum CollabMessage {
-    Operation(serde_json::Value),
-    CursorUpdate(serde_json::Value),
+    Participants {
+        users: Vec<RemoteCursor>,
+    },
+    CursorUpdate(RemoteCursor),
     UserJoined {
         user_id: String,
         username: String,
@@ -25,20 +26,8 @@ pub enum CollabMessage {
         content: serde_json::Value,
         version: u64,
     },
-    Ack {
-        op_id: serde_json::Value,
-    },
-    SyncRequest {
-        from_version: u64,
-    },
     Error {
         message: String,
-    },
-    Undo {
-        user_id: String,
-    },
-    Redo {
-        user_id: String,
     },
 }
 
@@ -68,12 +57,17 @@ pub fn connect_collab(document_id: &str, token: &str) -> Result<WebSocket, Strin
     Ok(ws)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemotePosition {
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteCursor {
     pub user_id: String,
     pub username: String,
     pub color: String,
-    pub position: Option<u32>,
+    pub position: Option<RemotePosition>,
 }
 
 #[derive(Clone)]
@@ -83,9 +77,6 @@ pub struct CollabHandle {
 
 struct HandleInner {
     ws: Option<WebSocket>,
-    client_id: Uuid,
-    counter: u64,
-    version: u64,
     closed: bool,
     callbacks: Option<SocketCallbacks>,
     reconnect: Option<Timeout>,
@@ -111,10 +102,6 @@ impl Drop for HandleInner {
 }
 
 impl CollabHandle {
-    pub fn current_ws(&self) -> Option<WebSocket> {
-        self.inner.borrow().ws.clone()
-    }
-
     /// Close explicitly without scheduling another connection after unmount.
     pub fn close(&self) {
         let mut inner = self.inner.borrow_mut();
@@ -129,34 +116,6 @@ impl CollabHandle {
         }
         inner.callbacks.take();
     }
-
-    /// Send a typed collaborative operation using this client's monotonic
-    /// counter and the latest server version observed on the socket.
-    pub fn send_operation(&self, user_id: &str, op_type: serde_json::Value) -> Result<(), String> {
-        let mut inner = self.inner.borrow_mut();
-        if inner.closed {
-            return Err("collaboration session is closed".into());
-        }
-        let ws = inner.ws.clone().ok_or("collaboration socket unavailable")?;
-        if ws.ready_state() != WebSocket::OPEN {
-            return Err("collaboration socket is not open".into());
-        }
-        inner.counter = inner.counter.saturating_add(1);
-        let message = serde_json::json!({
-            "type": "Operation",
-            "id": {
-                "counter": inner.counter,
-                "client_id": inner.client_id,
-            },
-            "timestamp": chrono::Utc::now().to_rfc3339(),
-            "user_id": user_id,
-            "base_version": inner.version,
-            "op_type": op_type,
-        });
-        let text = serde_json::to_string(&message).map_err(|e| e.to_string())?;
-        ws.send_with_str(&text)
-            .map_err(|e| format!("websocket send failed: {e:?}"))
-    }
 }
 
 const BACKOFF_STEPS_MS: &[u32] = &[1000, 2000, 5000, 15000, 30000];
@@ -170,9 +129,6 @@ pub fn connect_with_reconnect(
 ) -> CollabHandle {
     let inner = Rc::new(RefCell::new(HandleInner {
         ws: None,
-        client_id: Uuid::new_v4(),
-        counter: 0,
-        version: 0,
         closed: false,
         callbacks: None,
         reconnect: None,
@@ -223,24 +179,12 @@ fn open_connection(
         let on_message = on_message.clone();
         let inner_for_message = Rc::downgrade(&inner);
         let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |evt: MessageEvent| {
-            let Some(inner_for_message) = inner_for_message.upgrade() else {
+            if inner_for_message.upgrade().is_none() {
                 return;
             };
             if let Some(text) = evt.data().as_string()
                 && let Ok(msg) = serde_json::from_str::<CollabMessage>(&text)
             {
-                {
-                    let mut state = inner_for_message.borrow_mut();
-                    match &msg {
-                        CollabMessage::DocumentState { version, .. } => {
-                            state.version = *version;
-                        }
-                        CollabMessage::Operation(_) => {
-                            state.version = state.version.saturating_add(1);
-                        }
-                        _ => {}
-                    }
-                }
                 (on_message.borrow_mut())(msg);
             }
         });
@@ -367,24 +311,18 @@ mod tests {
     }
 
     #[test]
-    fn closed_session_rejects_operations() {
-        let handle = CollabHandle {
-            inner: Rc::new(RefCell::new(HandleInner {
-                ws: None,
-                client_id: Uuid::new_v4(),
-                counter: 0,
-                version: 0,
-                closed: false,
-                callbacks: None,
-                reconnect: None,
-            })),
+    fn participants_accept_the_server_cursor_shape_and_empty_replacements() {
+        let msg = serde_json::json!({"type":"Participants","users":[{
+            "user_id":"peer","username":"Alice","color":"blue",
+            "position":{"path":["body"],"offset":12},"selection":null,"last_active":"2026-01-01T00:00:00Z"
+        }]});
+        let CollabMessage::Participants { users } = serde_json::from_value(msg).unwrap() else {
+            panic!("expected roster")
         };
-        handle.close();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].position.as_ref().unwrap().offset, 12);
         assert!(
-            handle
-                .send_operation("user", serde_json::json!({}))
-                .unwrap_err()
-                .contains("closed")
+            matches!(serde_json::from_str::<CollabMessage>(r#"{"type":"Participants","users":[]}"#), Ok(CollabMessage::Participants{users}) if users.is_empty())
         );
     }
 }
