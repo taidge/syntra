@@ -1,5 +1,6 @@
 //! Atomic database commits for immutable blobs and durable deferred cleanup.
 use super::StorageBackend;
+use super::room_access::{AccessLevel, GrantSource};
 use crate::database::telemetry::{
     GcObservation, GcPhase, TransactionStage,
     immediate_transaction as observed_immediate_transaction,
@@ -77,13 +78,10 @@ impl DirectGrant {
         if self.level == 0 {
             return Err(denied);
         }
-        let required = match role {
-            "viewer" => 1,
-            "editor" => 2,
-            "admin" => 3,
-            _ => return Err(denied),
+        let Some(required) = AccessLevel::required(role) else {
+            return Err(denied);
         };
-        if self.level >= required {
+        if required.allowed_by(GrantSource::Direct(self.level)) {
             Ok(())
         } else {
             Err(AppError::Forbidden("Insufficient share permission".into()))
@@ -160,14 +158,7 @@ pub fn authorize_room(
         .select(rm::role)
         .first::<String>(conn)
         .optional()?;
-    if !actual.is_some_and(|actual| match role {
-        "viewer" => true,
-        "editor" => matches!(actual.as_str(), "owner" | "admin" | "editor"),
-        _ => matches!(actual.as_str(), "owner" | "admin"),
-    }) {
-        return Err(AppError::Forbidden("Insufficient room permissions".into()));
-    }
-    Ok(())
+    super::room_access::require_membership(actual.as_deref(), role)
 }
 
 pub fn check_file_lock(
@@ -1773,5 +1764,25 @@ mod tests {
             .get_result::<Committed>(&mut reader)
             .unwrap();
         assert_eq!(row.version, 2);
+    }
+
+    #[test]
+    fn directed_grants_cannot_authorize_unknown_requirements() {
+        for level in 0..=3 {
+            let grant = DirectGrant { level };
+            for (role, threshold) in [
+                ("viewer", 1),
+                ("editor", 2),
+                ("admin", 3),
+                ("owner", 4),
+                ("unknown", 4),
+            ] {
+                let result = grant.require(role, AppError::NotFound("File not found".into()));
+                assert_eq!(result.is_ok(), level >= threshold, "{role} / {level}");
+                if level == 0 || threshold == 4 {
+                    assert!(matches!(result, Err(AppError::NotFound(_))));
+                }
+            }
+        }
     }
 }
