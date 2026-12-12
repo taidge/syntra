@@ -101,26 +101,29 @@ test.describe('Folders API @api', () => {
     });
     expect(response.status()).toBe(200);
 
-    // Verify folder is not found (trashed)
+    // The owner can still inspect a trashed folder by ID.
     const getResp = await request.get(`/api/v1/folders/${folderId}`, {
       headers: authHeaders(token),
     });
-    // Trashed folders should not appear in get (the query filters by is_trashed through the handler logic)
-    // The get_folder handler does not filter by is_trashed, so it may still return it
-    // but the folder should have is_trashed = true
-    const body = await getResp.json();
-    if (getResp.status() === 200) {
-      expect(body.data.is_trashed).toBe(true);
-    } else {
-      expect(getResp.status()).toBe(404);
-    }
+    expect(getResp.status()).toBe(200);
+    expect((await getResp.json()).data).toMatchObject({ id: folderId, is_trashed: true });
   });
 
   test('should trash children when trashing parent folder', async ({ request }) => {
     const { body: parent } = await createFolder(request, token, 'Parent To Trash');
     const parentId = parent.data.id;
 
-    await createFolder(request, token, 'Child To Trash', parentId);
+    const { body: child } = await createFolder(request, token, 'Child To Trash', parentId);
+    const childId = child.data.id;
+    const checkChild = async (trashed: boolean) => {
+      const found = await request.get(`/api/v1/folders/${childId}`, {
+        headers: authHeaders(token),
+      });
+      expect(found.status()).toBe(200);
+      expect((await found.json()).data).toMatchObject({
+        id: childId, parent_id: parentId, is_trashed: trashed,
+      });
+    };
 
     // Delete parent
     const response = await request.delete(`/api/v1/folders/${parentId}`, {
@@ -132,9 +135,15 @@ test.describe('Folders API @api', () => {
     const childResp = await request.get(`/api/v1/folders/${parentId}/children`, {
       headers: authHeaders(token),
     });
-    const childBody = await childResp.json();
-    // list_folder_children filters out trashed items
-    expect(childBody.data.length).toBe(0);
+    expect(childResp.status()).toBe(200);
+    expect((await childResp.json()).data).toHaveLength(0);
+    await checkChild(true);
+
+    const restore = await request.post(`/api/v1/trash/${parentId}/restore`, {
+      headers: authHeaders(token),
+    });
+    expect(restore.status()).toBe(200);
+    await checkChild(false);
   });
 
   test('should reject unauthenticated folder creation', async ({ request }) => {
