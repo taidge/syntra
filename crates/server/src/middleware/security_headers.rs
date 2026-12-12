@@ -2,12 +2,8 @@ use salvo::prelude::*;
 
 pub struct SecurityHeaders;
 
-/// Exact inline script bodies from the shipped shell, after HTML newline
-/// normalization. Keep these stable for service-worker-cached copies of it.
-const SHELL_SCRIPT_HASHES: [&str; 2] = [
-    "GgCxvz/iHAN/FagJv/QLYLE1qit5uadocOPLhnVRX7Y=",
-    "Sf1Ebf5y5Deqg5+Zj02cFWKMRu4UO3NKHeat9xtMpdE=",
-];
+/// The theme initializer is the only inline script in the shipped shell.
+const SHELL_SCRIPT_HASHES: [&str; 1] = ["GgCxvz/iHAN/FagJv/QLYLE1qit5uadocOPLhnVRX7Y="];
 
 pub fn content_security_policy(nonce: Option<&str>) -> String {
     let inline_sources = if let Some(nonce) = nonce {
