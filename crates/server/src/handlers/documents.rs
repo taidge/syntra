@@ -786,6 +786,24 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         }
     };
 
+    // Compare against the version selected together with the bytes. A separate
+    // preflight read could let a concurrent commit change the exported content.
+    if let Some(raw) = req.queries().get("expected_version") {
+        let Some(expected) = raw.parse::<i32>().ok().filter(|v| *v > 0) else {
+            render_error(res, AppError::Validation("Invalid export version".into()));
+            return;
+        };
+        if expected != source_version {
+            render_error(
+                res,
+                AppError::Conflict(
+                    "The document changed before export. Review the latest version and retry."
+                        .into(),
+                ),
+            );
+            return;
+        }
+    }
     let prepared = if export_format == ExportFormat::Pdf {
         crate::services::pdf_resources::prepare_document(
             &state.db,

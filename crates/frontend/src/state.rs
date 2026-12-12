@@ -434,9 +434,14 @@ pub fn download_text_file(file_name: &str, contents: &str) -> Result<(), String>
 
 /// Export a document via the authenticated POST endpoint and trigger a
 /// browser download of the returned bytes.
-pub async fn export_document(doc_id: &str, format: &str, token: &str) -> Result<(), String> {
+pub async fn export_document(
+    doc_id: &str,
+    format: &str,
+    version: i32,
+    token: &str,
+) -> Result<(), String> {
     authenticated_download(
-        &format!("{API_BASE}/documents/{doc_id}/export/{format}"),
+        &format!("{API_BASE}/documents/{doc_id}/export/{format}?expected_version={version}"),
         "POST",
         &format!("export.{format}"),
         token,

@@ -693,6 +693,59 @@ async fn test_export_document_markdown() {
 }
 
 #[tokio::test]
+async fn export_checks_the_revision_of_the_selected_content() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("owner", "owner@test.com", "password123")
+        .await;
+    let (id, _, _) = server
+        .create_document(&token, "Versioned", "writer", None)
+        .await;
+    let url = server.url(&format!("/api/v1/documents/{id}"));
+    let mut content = server
+        .client
+        .get(&url)
+        .headers(server.auth_header(&token))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["data"]["content"]
+        .clone();
+    content["title"] = serde_json::json!("Updated");
+    let put = server
+        .client
+        .put(&url)
+        .headers(server.auth_header(&token))
+        .json(&serde_json::json!({"expected_version":1,"content":content}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200);
+    for (version, expected) in [
+        ("0", 400),
+        ("bad", 400),
+        ("1", 409),
+        ("3", 409),
+        ("2", 200),
+        ("2", 200),
+    ] {
+        let response = server
+            .client
+            .post(format!("{url}/export/json?expected_version={version}"))
+            .headers(server.auth_header(&token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == 200 {
+            assert_eq!(response.json::<serde_json::Value>().await.unwrap(), content);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_export_document_json() {
     let server = TestServer::new().await;
     let (token, _) = server
