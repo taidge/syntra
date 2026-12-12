@@ -77,9 +77,6 @@ pub fn managed_blob(path: &str) -> bool {
     }
 }
 fn symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -87,7 +84,7 @@ fn symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    metadata.file_type().is_symlink()
 }
 
 /// Configured storage backend for durable file blobs.
