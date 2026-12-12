@@ -1018,6 +1018,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_blocking_sql_keeps_admission_until_the_worker_really_finishes() {
         let (_directory, database) = single_slot(5_000);
+        // Exercise cancellation with an established connection, just as a running server would.
+        database.run_startup_migrations(|_| Ok(())).await.unwrap();
+        settled(&database).await;
         let (started, running) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let (finished, completion) = oneshot::channel();
@@ -1717,18 +1720,7 @@ mod query_worker_regressions {
     }
     fn database(capacity: u32) -> (tempfile::TempDir, Database) {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::with_timeouts(
-            directory
-                .path()
-                .join("query-worker.sqlite")
-                .to_str()
-                .unwrap(),
-            capacity,
-            Duration::from_secs(3),
-            Duration::from_secs(15),
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        let database = Database::test_pool(&directory.path().join("query-worker.sqlite"), capacity);
         (directory, database)
     }
     async fn migrate(database: &Database) {
