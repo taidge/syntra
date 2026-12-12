@@ -25,6 +25,18 @@ use syntra_core::schema::{
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use uuid::Uuid;
 
+/// The stored snapshot has the same byte limit regardless of the incoming frame size.
+pub(crate) fn serialize_document(content: &serde_json::Value) -> Result<String, AppError> {
+    let content =
+        serde_json::to_string(content).map_err(|error| AppError::Validation(error.to_string()))?;
+    if content.len() > syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES {
+        return Err(AppError::QuotaExceeded(
+            "Document content exceeds 20 MiB".into(),
+        ));
+    }
+    Ok(content)
+}
+
 pub fn authorize(
     conn: &mut SqliteConnection,
     file: &File,

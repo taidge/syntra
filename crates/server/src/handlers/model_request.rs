@@ -6,17 +6,6 @@ use std::sync::{Arc, LazyLock};
 use syntra_core::error::AppError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(super) fn serialize(content: &serde_json::Value) -> Result<String, AppError> {
-    let content =
-        serde_json::to_string(content).map_err(|error| AppError::Validation(error.to_string()))?;
-    if content.len() > syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES {
-        return Err(AppError::QuotaExceeded(
-            "Document content exceeds 20 MiB".into(),
-        ));
-    }
-    Ok(content)
-}
-
 pub(super) const ENVELOPE_BYTES: usize = 64 * 1024;
 
 pub(super) fn parse<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, AppError> {
