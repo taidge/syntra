@@ -212,6 +212,9 @@ impl EditorSession {
                         return;
                     }
                     match message {
+                        CollabMessage::Participants { users } => {
+                            incoming.peers.revise(|peers| *peers = users)
+                        }
                         CollabMessage::UserJoined {
                             user_id,
                             username,
@@ -229,58 +232,13 @@ impl EditorSession {
                         CollabMessage::UserLeft { user_id } => incoming
                             .peers
                             .revise(|peers| peers.retain(|peer| peer.user_id != user_id)),
-                        CollabMessage::CursorUpdate(payload) => {
-                            let user = payload["user_id"].as_str().unwrap_or_default();
-                            incoming.peers.revise(|peers| {
-                                if let Some(peer) =
-                                    peers.iter_mut().find(|peer| peer.user_id == user)
-                                {
-                                    peer.position = payload
-                                        .pointer("/position/offset")
-                                        .and_then(Value::as_u64)
-                                        .map(|n| n as u32);
-                                }
-                            });
-                        }
-                        CollabMessage::Operation(payload) => {
-                            let user = incoming
-                                .auth
-                                .get()
-                                .user
-                                .map(|user| user.id.to_string())
-                                .unwrap_or_default();
-                            if payload["user_id"].as_str() == Some(user.as_str()) {
-                                return;
-                            }
-                            let operation = &payload["op_type"];
-                            let path = operation["path"].as_array();
-                            if operation["type"] != "Replace"
-                                || path.is_none_or(|path| path.len() != 1)
+                        CollabMessage::CursorUpdate(cursor) => incoming.peers.revise(|peers| {
+                            if let Some(peer) =
+                                peers.iter_mut().find(|peer| peer.user_id == cursor.user_id)
                             {
-                                return;
+                                *peer = cursor;
                             }
-                            let path = path.unwrap()[0].as_str().unwrap_or_default();
-                            let legacy_writer = incoming.kind == "writer" && path == "body_text";
-                            if path != incoming.kind && !legacy_writer {
-                                return;
-                            }
-                            let next = if legacy_writer {
-                                super::writer::writer_content_with_text(
-                                    &incoming.content.get(),
-                                    operation["new_value"].as_str().unwrap_or_default(),
-                                )
-                            } else {
-                                operation["new_value"].clone()
-                            };
-                            if incoming.dirty.get() {
-                                incoming.remote.revise(|value| *value = Some(next));
-                            } else {
-                                incoming.adopt_remote_content(next);
-                                incoming
-                                    .status
-                                    .revise(|value| *value = crate::i18n::t("common.saved"));
-                            }
-                        }
+                        }),
                         CollabMessage::DocumentState { content, version } => {
                             incoming.receive_snapshot(
                                 content,
@@ -290,12 +248,14 @@ impl EditorSession {
                         CollabMessage::Error { message } => {
                             incoming.status.revise(|value| *value = message)
                         }
-                        _ => {}
                     }
                 },
                 move |connection| {
                     if state.scope.upgrade().is_none() {
                         return;
+                    }
+                    if connection != ConnectionState::Connected {
+                        state.peers.revise(Vec::clear);
                     }
                     state.connection.revise(|value| {
                         *value = match connection {

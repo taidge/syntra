@@ -137,33 +137,7 @@ fn merged_column_overlaps(
     merged_range_overlaps(merged, sheet, (0, column), (NUM_ROWS - 1, column))
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
-fn workbook_replace_from_operation(
-    payload: &serde_json::Value,
-) -> Option<(String, serde_json::Value)> {
-    let user_id = payload.get("user_id")?.as_str()?.to_string();
-    let op_type = payload.get("op_type")?;
-    if op_type.get("type")?.as_str()? != "Replace" {
-        return None;
-    }
-    let path = op_type.get("path")?.as_array()?;
-    if path.len() != 1 || path[0].as_str()? != "workbook" {
-        return None;
-    }
-    Some((user_id, op_type.get("new_value")?.clone()))
-}
-
-#[cfg(any(test, target_arch = "wasm32"))]
-#[derive(Debug, Clone, PartialEq)]
-struct CellPatch {
-    sheet: usize,
-    row: u32,
-    col: u32,
-    old_value: serde_json::Value,
-    new_value: serde_json::Value,
-}
-
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(test)]
 fn workbook_cells(value: &serde_json::Value) -> HashMap<(usize, u32, u32), serde_json::Value> {
     workbook_cell_entries(value)
         .map(|(key, cell)| (key, cell.clone()))
@@ -191,121 +165,6 @@ fn workbook_cell_entries(
                     Some(((sheet_index, row, col), &pair[1]))
                 })
         })
-}
-
-#[cfg(test)]
-fn workbook_without_cells(value: &serde_json::Value) -> serde_json::Value {
-    let mut stripped = value.clone();
-    if let Some(sheets) = stripped
-        .get_mut("sheets")
-        .and_then(|value| value.as_array_mut())
-    {
-        for sheet in sheets {
-            if let Some(object) = sheet.as_object_mut() {
-                object.insert("cells".into(), serde_json::Value::Array(Vec::new()));
-            }
-        }
-    }
-    stripped
-}
-
-#[cfg(test)]
-fn single_cell_patch(old: &serde_json::Value, new: &serde_json::Value) -> Option<CellPatch> {
-    if workbook_without_cells(old) != workbook_without_cells(new) {
-        return None;
-    }
-    let old_cells = workbook_cells(old);
-    let new_cells = workbook_cells(new);
-    let mut keys: std::collections::HashSet<(usize, u32, u32)> =
-        old_cells.keys().chain(new_cells.keys()).copied().collect();
-    let mut changed = keys
-        .drain()
-        .filter(|key| old_cells.get(key) != new_cells.get(key));
-    let (sheet, row, col) = changed.next()?;
-    if changed.next().is_some() {
-        return None;
-    }
-    Some(CellPatch {
-        sheet,
-        row,
-        col,
-        old_value: old_cells
-            .get(&(sheet, row, col))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        new_value: new_cells
-            .get(&(sheet, row, col))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-    })
-}
-
-#[cfg(any(test, target_arch = "wasm32"))]
-fn apply_cell_patch(content: &mut serde_json::Value, patch: &CellPatch) -> bool {
-    let Some(cells) = content
-        .get_mut("sheets")
-        .and_then(|value| value.as_array_mut())
-        .and_then(|sheets| sheets.get_mut(patch.sheet))
-        .and_then(|sheet| sheet.get_mut("cells"))
-        .and_then(|cells| cells.as_array_mut())
-    else {
-        return false;
-    };
-    let existing = cells.iter().position(|pair| {
-        pair.as_array().is_some_and(|pair| {
-            pair.len() == 2
-                && pair[0].get("row").and_then(|value| value.as_u64()) == Some(patch.row as u64)
-                && pair[0].get("col").and_then(|value| value.as_u64()) == Some(patch.col as u64)
-        })
-    });
-    if patch.new_value.is_null() {
-        if let Some(index) = existing {
-            cells.remove(index);
-        }
-    } else {
-        let pair = serde_json::json!([
-            { "row": patch.row, "col": patch.col },
-            patch.new_value.clone()
-        ]);
-        if let Some(index) = existing {
-            cells[index] = pair;
-        } else {
-            cells.push(pair);
-        }
-    }
-    true
-}
-
-#[cfg(any(test, target_arch = "wasm32"))]
-fn cell_patch_from_operation(payload: &serde_json::Value) -> Option<(String, CellPatch)> {
-    let user_id = payload.get("user_id")?.as_str()?.to_string();
-    let op_type = payload.get("op_type")?;
-    if op_type.get("type")?.as_str()? != "SetProperty" {
-        return None;
-    }
-    let path = op_type.get("path")?.as_array()?;
-    if path.len() != 4
-        || path[0].as_str()? != "workbook"
-        || path[1].as_str()? != "sheets"
-        || path[3].as_str()? != "cells"
-    {
-        return None;
-    }
-    let sheet = path[2].as_str()?.parse().ok()?;
-    let (row, col) = op_type.get("key")?.as_str()?.split_once(':')?;
-    Some((
-        user_id,
-        CellPatch {
-            sheet,
-            row: row.parse().ok()?,
-            col: col.parse().ok()?,
-            old_value: op_type
-                .get("old_value")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-            new_value: op_type.get("value")?.clone(),
-        },
-    ))
 }
 
 fn append_array_entry(object: &mut serde_json::Value, key: &str, entry: serde_json::Value) -> bool {
@@ -973,10 +832,7 @@ pub use glory_calc::Calc;
 #[cfg(test)]
 mod eval_tests {
     use super::eval::{EvalError, evaluate};
-    use super::{
-        MergedRange, apply_cell_patch, hydrate_workbook, merged_column_overlaps,
-        sanitize_merged_ranges, single_cell_patch, workbook_replace_from_operation,
-    };
+    use super::{MergedRange, hydrate_workbook, merged_column_overlaps, sanitize_merged_ranges};
     use std::collections::HashMap;
 
     fn make(items: &[((usize, u32, u32), &str)]) -> HashMap<(usize, u32, u32), String> {
@@ -1103,33 +959,6 @@ mod eval_tests {
             },
         ]);
         assert_eq!(sanitized, vec![valid]);
-    }
-
-    #[test]
-    fn extracts_workbook_collaboration_replacement() {
-        let operation = serde_json::json!({
-            "user_id": "user-1",
-            "op_type": {
-                "type": "Replace",
-                "path": ["workbook"],
-                "old_value": null,
-                "new_value": {"sheets": []}
-            }
-        });
-        let (user_id, workbook) = workbook_replace_from_operation(&operation).unwrap();
-        assert_eq!(user_id, "user-1");
-        assert_eq!(workbook, serde_json::json!({"sheets": []}));
-    }
-
-    #[test]
-    fn collaboration_uses_and_applies_a_single_cell_patch() {
-        let old = serde_json::json!({"sheets":[{"name":"Sheet1","cells":[]}]});
-        let new = serde_json::json!({"sheets":[{"name":"Sheet1","cells":[[{"row":2,"col":3},{"value":{"type":"Text","value":"hello"},"formula":null}]]}]});
-        let patch = single_cell_patch(&old, &new).expect("one cell changed");
-        assert_eq!((patch.sheet, patch.row, patch.col), (0, 2, 3));
-        let mut applied = old;
-        assert!(apply_cell_patch(&mut applied, &patch));
-        assert_eq!(applied, new);
     }
 
     #[test]

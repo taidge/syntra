@@ -59,7 +59,8 @@ async fn snapshot(socket: &mut Socket) -> (Value, u64) {
     loop {
         match next(socket).await {
             CollabMessage::DocumentState { content, version } => return (content, version),
-            CollabMessage::UserJoined { .. }
+            CollabMessage::Participants { .. }
+            | CollabMessage::UserJoined { .. }
             | CollabMessage::UserLeft { .. }
             | CollabMessage::CursorUpdate(_) => {}
             other => panic!("expected snapshot, got {other:?}"),
@@ -68,7 +69,7 @@ async fn snapshot(socket: &mut Socket) -> (Value, u64) {
 }
 
 #[tokio::test]
-async fn idle_socket_observes_a_commit_without_a_local_broadcast() {
+async fn idle_sockets_share_updates_committed_by_another_process() {
     let server = TestServer::new().await;
     let (token, _) = server
         .register("observer", "observer@example.org", "Password123!")
@@ -78,6 +79,8 @@ async fn idle_socket_observes_a_commit_without_a_local_broadcast() {
         .await;
     let mut socket = connect(&server, &document, &token).await;
     let (_, version) = snapshot(&mut socket).await;
+    let mut second = connect(&server, &document, &token).await;
+    assert_eq!(snapshot(&mut second).await.1, version);
     let body = json!({"text":"another server committed this revision"});
     let encoded = body.to_string();
     // An independent writer shares SQLite but cannot publish into this server's session.
@@ -90,7 +93,8 @@ async fn idle_socket_observes_a_commit_without_a_local_broadcast() {
         })
         .await
         .unwrap();
-    assert_eq!(snapshot(&mut socket).await, (body, version + 1));
+    assert_eq!(snapshot(&mut socket).await, (body.clone(), version + 1));
+    assert_eq!(snapshot(&mut second).await, (body, version + 1));
 }
 
 fn replacement(content: &Value, version: u64, text: &str) -> Operation {
@@ -928,8 +932,60 @@ async fn websocket_ack_follows_durable_commit_and_retries_snapshots_and_rest_sta
     );
 }
 
+async fn roster(socket: &mut Socket) -> Vec<String> {
+    match next(socket).await {
+        CollabMessage::Participants { users } => {
+            users.into_iter().map(|peer| peer.username).collect()
+        }
+        other => panic!("expected roster, received {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn reconnect_receives_current_peers_and_tabs_do_not_duplicate_participants() {
+    let server = TestServer::new().await;
+    let (owner, _) = server
+        .register("author", "author@test.com", "password123")
+        .await;
+    let (member, registration) = server
+        .register("reader", "reader@test.com", "password123")
+        .await;
+    let recipient = registration["data"]["user"]["id"].as_str().unwrap();
+    let (doc, file, _) = server
+        .create_document(&owner, "shared", "writer", None)
+        .await;
+    create(
+        &server,
+        &owner,
+        "/api/v1/shares",
+        json!({
+            "file_id":file, "shared_with_user_id":recipient, "permission":"write"
+        }),
+    )
+    .await;
+    let mut a = connect(&server, &doc, &owner).await;
+    assert!(roster(&mut a).await.is_empty());
+    snapshot(&mut a).await;
+    let mut b = connect(&server, &doc, &member).await;
+    assert_eq!(roster(&mut b).await, ["author"]);
+    snapshot(&mut b).await;
+    assert!(
+        matches!(next(&mut a).await, CollabMessage::UserJoined { username, .. } if username == "reader")
+    );
+    let mut tab = connect(&server, &doc, &member).await;
+    assert_eq!(roster(&mut tab).await, ["author"]);
+    snapshot(&mut tab).await;
+    b.close(None).await.unwrap();
+    tab.close(None).await.unwrap();
+    assert!(
+        matches!(next(&mut a).await, CollabMessage::UserLeft { user_id } if user_id.to_string() == recipient)
+    );
+    let mut again = connect(&server, &doc, &member).await;
+    assert_eq!(roster(&mut again).await, ["author"]);
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn lagged_websocket_recovers_from_the_durable_snapshot_and_keeps_receiving_commits() {
+async fn lagged_presence_recovers_roster_without_losing_the_next_document_commit() {
     let server = TestServer::new().await;
     let (jwt, _) = server
         .register("lagged_writer", "lagged-writer@test.com", "password123")
@@ -940,34 +996,32 @@ async fn lagged_websocket_recovers_from_the_durable_snapshot_and_keeps_receiving
     let id = document.parse().unwrap();
     let mut socket = connect(&server, &document, &jwt).await;
     let (initial, version) = snapshot(&mut socket).await;
-    let mut witness = server.state.collab.get_or_create_session(id).await;
-    let buffered = json!({"title": "in-memory-only"});
-
-    // Keep the socket's receiver parked on this current-thread runtime while
-    // the real production channel overwrites its oldest buffered messages.
+    let peer = Uuid::new_v4();
+    // Do not yield this current-thread runtime while the presence channel
+    // overwrites its oldest frames. The formerly connected peer must be absent.
     tokio::task::unconstrained(async {
-        for _ in 0..1100 {
+        for _ in 0..150 {
             server
                 .state
                 .collab
-                .publish_snapshot(id, buffered.clone(), version)
+                .join_session(id, peer, "Peer".to_owned())
                 .await;
+            server.state.collab.leave_session(id, peer).await;
         }
+        server
+            .state
+            .collab
+            .join_session(id, peer, "Rejoined".to_owned())
+            .await;
     })
     .await;
-    assert!(matches!(
-        witness.try_recv(),
-        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(dropped)) if dropped > 0
-    ));
-    // Periodic refresh only sends newer versions. A repeat of this version
-    // with persisted content requires the socket's lag recovery path.
-    assert_eq!(snapshot(&mut socket).await, (initial.clone(), version));
-
+    assert_eq!(roster(&mut socket).await, ["Rejoined"]);
     let changed =
         syntra_doc_engine::writer::writer_content_with_text(&initial, "Saved after overflow");
     let next_version = rest_save(&server, &jwt, &document, &changed, version).await;
     assert_eq!(next_version, version + 1);
     assert_eq!(snapshot(&mut socket).await, (changed, next_version));
+    server.state.collab.leave_session(id, peer).await;
 }
 
 #[tokio::test]

@@ -1,10 +1,9 @@
 //! Per-document collaboration channels and gates. The registry lock is never
 //! held while applying an operation or waiting for a document's mutex.
-use super::operation::Operation;
-use super::session::{CollabMessage, CollabSession, UserCursor};
+use super::session::{CollabSession, Subscription, UserCursor};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 type Session = Arc<Mutex<CollabSession>>;
@@ -31,7 +30,7 @@ impl CollabManager {
             .write()
             .await
             .entry(document_id)
-            .or_insert_with(|| Arc::new(Mutex::new(CollabSession::new(document_id))))
+            .or_insert_with(|| Arc::new(Mutex::new(CollabSession::new())))
             .clone()
     }
 
@@ -50,70 +49,30 @@ impl CollabManager {
         gate
     }
 
-    pub async fn get_or_create_session(
-        &self,
-        document_id: Uuid,
-    ) -> broadcast::Receiver<CollabMessage> {
-        self.session(document_id)
-            .await
-            .lock()
-            .await
-            .broadcast
-            .subscribe()
-    }
     pub async fn join_session(
         &self,
         document_id: Uuid,
         user_id: Uuid,
         username: String,
-    ) -> Result<broadcast::Receiver<CollabMessage>, String> {
-        Ok(self
-            .session(document_id)
+    ) -> Subscription {
+        self.session(document_id)
             .await
             .lock()
             .await
-            .join(user_id, username))
+            .join(user_id, username)
     }
+
+    pub async fn resubscribe(&self, document_id: Uuid, user_id: Uuid) -> Option<Subscription> {
+        let session = self.sessions.read().await.get(&document_id).cloned()?;
+        Some(session.lock().await.subscribe(user_id))
+    }
+
     pub async fn leave_session(&self, document_id: Uuid, user_id: Uuid) {
         let session = self.sessions.read().await.get(&document_id).cloned();
         if let Some(session) = session {
             session.lock().await.leave(user_id);
         }
         self.cleanup_empty_sessions().await;
-    }
-    pub async fn apply_operation(
-        &self,
-        document_id: Uuid,
-        op: Operation,
-    ) -> Result<(u64, Operation), String> {
-        let session = self
-            .sessions
-            .read()
-            .await
-            .get(&document_id)
-            .cloned()
-            .ok_or_else(|| format!("no active session for document {document_id}"))?;
-        session.lock().await.apply_operation(op)
-    }
-    pub async fn undo(&self, document_id: Uuid, user_id: Uuid) -> Result<u64, String> {
-        let session = self
-            .sessions
-            .read()
-            .await
-            .get(&document_id)
-            .cloned()
-            .ok_or_else(|| format!("no active session for document {document_id}"))?;
-        session.lock().await.undo(user_id)
-    }
-    pub async fn redo(&self, document_id: Uuid, user_id: Uuid) -> Result<u64, String> {
-        let session = self
-            .sessions
-            .read()
-            .await
-            .get(&document_id)
-            .cloned()
-            .ok_or_else(|| format!("no active session for document {document_id}"))?;
-        session.lock().await.redo(user_id)
     }
     pub async fn update_cursor(&self, document_id: Uuid, cursor: UserCursor) {
         let session = self.sessions.read().await.get(&document_id).cloned();
@@ -131,16 +90,28 @@ impl CollabManager {
     ) {
         let session = self.sessions.read().await.get(&document_id).cloned();
         if let Some(session) = session {
-            let mut session = session.lock().await;
-            if version < session.version {
-                return;
-            }
-            session.reset_history(version);
-            let _ = session
-                .broadcast
-                .send(CollabMessage::DocumentState { content, version });
+            session.lock().await.publish(content, version);
         }
     }
+
+    /// Each connection checks its own authorization. Only one per document needs
+    /// to check for external commits during an interval. Returning the shared
+    /// published version (not the poller's observed version) prevents missed updates.
+    pub async fn claim_refresh(
+        &self,
+        document_id: Uuid,
+        period: std::time::Duration,
+    ) -> Option<u64> {
+        let session = self.sessions.read().await.get(&document_id).cloned()?;
+        let mut session = session.lock().await;
+        let now = tokio::time::Instant::now();
+        if now < session.next_refresh {
+            return None;
+        }
+        session.next_refresh = now + period;
+        Some(session.version())
+    }
+
     /// Explicitly spawned by the server, independent of SQL/storage cleanup.
     /// The first retry is after 60 seconds; delayed ticks do not cause a burst.
     pub async fn run_session_reaper(self) {
@@ -185,14 +156,14 @@ impl CollabManager {
     }
     pub async fn session_version(&self, document_id: Uuid) -> Option<u64> {
         let session = self.sessions.read().await.get(&document_id).cloned()?;
-        Some(session.lock().await.version)
+        Some(session.lock().await.version())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OpType;
+    use crate::CollabMessage;
 
     async fn poll_once<F: std::future::Future>(
         mut future: std::pin::Pin<&mut F>,
@@ -208,36 +179,20 @@ mod tests {
         let manager = CollabManager::new();
         let document = Uuid::new_v4();
         let user = Uuid::new_v4();
-        let _receiver = manager
-            .join_session(document, user, "before".into())
-            .await
-            .unwrap();
+        let _receiver = manager.join_session(document, user, "before".into()).await;
         manager
-            .apply_operation(
-                document,
-                Operation::new(
-                    user,
-                    Uuid::new_v4(),
-                    1,
-                    OpType::Insert {
-                        path: vec!["body".into()],
-                        index: 0,
-                        content: "x".repeat(8192),
-                    },
-                ),
-            )
-            .await
-            .unwrap();
+            .publish_snapshot(document, serde_json::json!({"x":1}), 1)
+            .await;
         let held = manager.session(document).await;
         let weak = Arc::downgrade(&held);
         manager.leave_session(document, user).await;
         assert_eq!(manager.active_session_count().await, 1);
-        assert_eq!(held.lock().await.operations.len(), 1);
+        assert_eq!(held.lock().await.version(), 1);
 
         // This empty entry has no extra session owner, so it detects an
         // accidentally immediate first tick independently of the held entry.
         let empty_document = Uuid::new_v4();
-        let _empty_receiver = manager.get_or_create_session(empty_document).await;
+        drop(manager.session(empty_document).await);
         let empty_weak = {
             let sessions = manager.sessions.read().await;
             Arc::downgrade(sessions.get(&empty_document).unwrap())
@@ -280,8 +235,7 @@ mod tests {
         let after = Uuid::new_v4();
         let _old_receiver = manager
             .join_session(document, before, "before".into())
-            .await
-            .unwrap();
+            .await;
         let held = manager.session(document).await;
         let weak = Arc::downgrade(&held);
         manager.leave_session(document, before).await;
@@ -293,10 +247,7 @@ mod tests {
         ))
         .await;
         assert!(poll_once(reaper.as_mut()).await.is_pending());
-        let _new_receiver = manager
-            .join_session(document, after, "after".into())
-            .await
-            .unwrap();
+        let _new_receiver = manager.join_session(document, after, "after".into()).await;
         {
             let registered = manager.session(document).await;
             assert!(Arc::ptr_eq(&held, &registered));
@@ -310,7 +261,7 @@ mod tests {
             assert!(poll_once(reaper.as_mut()).await.is_pending());
             assert_eq!(manager.active_session_count().await, 1);
             let live = weak.upgrade().expect("the rejoined session remains owned");
-            assert!(live.lock().await.participants.contains_key(&after));
+            assert_eq!(live.lock().await.subscribe(before).roster[0].user_id, after);
         }
         manager.leave_session(document, after).await;
         assert_eq!(manager.active_session_count().await, 0);
@@ -322,10 +273,7 @@ mod tests {
         let manager = CollabManager::new();
         let document = Uuid::new_v4();
         let user = Uuid::new_v4();
-        let _old_receiver = manager
-            .join_session(document, user, "before".into())
-            .await
-            .unwrap();
+        let _old_receiver = manager.join_session(document, user, "before".into()).await;
         let held = manager.session(document).await;
         let weak = Arc::downgrade(&held);
         manager.leave_session(document, user).await;
@@ -347,7 +295,7 @@ mod tests {
         // decision. The old implementation lets this join finish, drops its
         // temporary Arc, then removes the now-active session at strong_count2.
         let joined = match poll_once(joining.as_mut()).await {
-            std::task::Poll::Ready(result) => Some(result.unwrap()),
+            std::task::Poll::Ready(result) => Some(result),
             std::task::Poll::Pending => None,
         };
         drop(held);
@@ -355,7 +303,7 @@ mod tests {
         cleanup.await;
         let _new_receiver = match joined {
             Some(receiver) => receiver,
-            None => joining.await.unwrap(),
+            None => joining.await,
         };
         assert_eq!(
             manager.active_session_count().await,
@@ -367,7 +315,10 @@ mod tests {
             .expect("the rejoined session's original owner must survive");
         let registered = manager.session(document).await;
         assert!(Arc::ptr_eq(&live, &registered));
-        assert!(live.lock().await.participants.contains_key(&user));
+        assert_eq!(
+            live.lock().await.subscribe(Uuid::nil()).roster[0].user_id,
+            user
+        );
     }
 
     #[tokio::test]
@@ -378,65 +329,33 @@ mod tests {
         let gate = manager.document_gate(a).await;
         let _held = gate.lock().await;
         let user = Uuid::new_v4();
-        let _rx = manager.join_session(b, user, "B".into()).await.unwrap();
-        let op = Operation::new(
-            user,
-            Uuid::new_v4(),
-            1,
-            OpType::Insert {
-                path: vec!["body".into()],
-                index: 0,
-                content: "x".into(),
-            },
-        );
+        let _rx = manager.join_session(b, user, "B".into()).await;
         tokio::time::timeout(
             std::time::Duration::from_millis(200),
-            manager.apply_operation(b, op),
+            manager.document_gate(b),
         )
         .await
-        .unwrap()
         .unwrap();
         manager.leave_session(b, user).await;
         assert_eq!(manager.active_session_count().await, 0);
     }
 
     #[tokio::test]
-    async fn last_connection_releases_session_history_and_undo_ownership() {
+    async fn last_connection_releases_the_session() {
         let manager = CollabManager::new();
         let document = Uuid::new_v4();
         let user = Uuid::new_v4();
-        let client = Uuid::new_v4();
         // Keep both receivers alive through retirement: neither may retain the
         // CollabSession itself after its last connection leaves.
-        let receiver_a = manager
-            .join_session(document, user, "A".into())
-            .await
-            .unwrap();
-        let receiver_b = manager
-            .join_session(document, user, "A again".into())
-            .await
-            .unwrap();
+        let receiver_a = manager.join_session(document, user, "A".into()).await;
+        let receiver_b = manager.join_session(document, user, "A again".into()).await;
         let weak = {
             let sessions = manager.sessions.read().await;
             Arc::downgrade(sessions.get(&document).unwrap())
         };
-        for index in 0..2 {
-            let operation = Operation::new(
-                user,
-                client,
-                10 + index,
-                OpType::Insert {
-                    path: vec!["body".into()],
-                    index: index as usize * 8192,
-                    content: if index == 0 { "a" } else { "b" }.repeat(8192),
-                },
-            )
-            .with_base_version(index);
-            manager.apply_operation(document, operation).await.unwrap();
-        }
-        // undo derives its id counter from version2; author counters10/11 keep
-        // that real inverse operation distinct from both accepted operations.
-        assert_eq!(manager.undo(document, user).await.unwrap(), 3);
+        manager
+            .publish_snapshot(document, serde_json::json!({"committed":true}), 3)
+            .await;
         manager.leave_session(document, user).await;
         assert_eq!(manager.active_session_count().await, 1);
         {
@@ -444,23 +363,14 @@ mod tests {
                 .upgrade()
                 .expect("the second connection still owns the session");
             let session = live.lock().await;
-            assert!(session.participants.contains_key(&user));
-            assert_eq!(session.version, 3);
-            assert_eq!(session.operations.len(), 3);
-            assert_eq!(session.undo_stacks[&user].len(), 1);
-            assert_eq!(session.redo_stacks[&user].len(), 1);
-            assert!(matches!(&session.undo_stacks[&user][0].op_type,
-                OpType::Insert { content, .. } if content == &"a".repeat(8192)));
-            assert!(matches!(&session.redo_stacks[&user][0].op_type,
-                OpType::Insert { content, .. } if content == &"b".repeat(8192)));
+            assert_eq!(session.subscribe(Uuid::nil()).roster[0].user_id, user);
+            assert_eq!(session.version(), 3);
         }
-        // No upgraded Arc survives this call. Registry removal must release
-        // the session and its history/undo/redo owners, not just hide its id.
         manager.leave_session(document, user).await;
         assert_eq!(manager.active_session_count().await, 0);
         assert_eq!(manager.session_version(document).await, None);
         assert!(weak.upgrade().is_none());
-        // Receivers can temporarily retain broadcast payload clones; dropping
+        // Receivers can temporarily retain the shared snapshot; dropping
         // those is separate from the session ownership assertion above.
         drop((receiver_a, receiver_b));
     }
@@ -485,17 +395,45 @@ mod tests {
     async fn delayed_old_commit_cannot_publish_over_newer_state() {
         let manager = CollabManager::new();
         let doc = Uuid::new_v4();
-        let mut rx = manager.get_or_create_session(doc).await;
-        manager
-            .publish_snapshot(doc, serde_json::json!({"new":true}), 3)
+        let mut subscription = manager
+            .join_session(doc, Uuid::new_v4(), "Observer".into())
             .await;
+        for revision in 1..=1100 {
+            manager
+                .publish_snapshot(doc, serde_json::json!({"revision":revision}), revision)
+                .await;
+        }
         manager
             .publish_snapshot(doc, serde_json::json!({"old":true}), 2)
             .await;
+        manager
+            .publish_snapshot(doc, serde_json::json!({"duplicate":true}), 1100)
+            .await;
+        subscription.snapshots.changed().await.unwrap();
         assert!(matches!(
-            rx.recv().await.unwrap(),
-            CollabMessage::DocumentState { version: 3, .. }
+            subscription.snapshots.borrow_and_update().as_deref(),
+            Some(CollabMessage::DocumentState { version: 1100, content }) if content["revision"] == 1100
         ));
-        assert!(rx.try_recv().is_err());
+        assert!(!subscription.snapshots.has_changed().unwrap());
+        assert!(subscription.presence.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_one_socket_checks_for_external_commits_per_document_and_period() {
+        let manager = CollabManager::new();
+        let doc = Uuid::new_v4();
+        let period = std::time::Duration::from_secs(2);
+        manager
+            .join_session(doc, Uuid::new_v4(), "Observer".into())
+            .await;
+        manager
+            .publish_snapshot(doc, serde_json::Value::Null, 7)
+            .await;
+        assert_eq!(manager.claim_refresh(doc, period).await, Some(7));
+        for _ in 0..100 {
+            assert_eq!(manager.claim_refresh(doc, period).await, None);
+        }
+        tokio::time::advance(period).await;
+        assert_eq!(manager.claim_refresh(doc, period).await, Some(7));
     }
 }

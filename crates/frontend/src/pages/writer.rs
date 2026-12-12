@@ -5,21 +5,6 @@ use glory::prelude::*;
 use serde_json::{Value, json};
 use std::rc::Rc;
 #[cfg(test)]
-fn writer_replace_from_operation(payload: &serde_json::Value) -> Option<(String, String)> {
-    let user_id = payload.get("user_id")?.as_str()?.to_string();
-    let op_type = payload.get("op_type")?;
-    if op_type.get("type")?.as_str()? != "Replace" {
-        return None;
-    }
-    let path = op_type.get("path")?.as_array()?;
-    if path.len() != 1 || path[0].as_str()? != "body_text" {
-        return None;
-    }
-    let text = op_type.get("new_value")?.as_str()?.to_string();
-    Some((user_id, text))
-}
-
-#[cfg(test)]
 use syntra_doc_engine::writer::extract_run_text;
 pub(super) use syntra_doc_engine::writer::{
     plain_writer_run, replace_writer_runs, writer_content_to_plain, writer_content_with_text,
@@ -547,9 +532,8 @@ fn writer_insert_controls(session: EditorSession) -> impl Widget {
 }
 
 #[cfg(test)]
-mod collaboration_tests {
+mod writer_model_tests {
     use super::*;
-    use crate::collab_client::CollabMessage;
 
     #[test]
     fn text_save_preserves_rich_blocks_and_unaffected_run_formatting() {
@@ -588,37 +572,5 @@ mod collaboration_tests {
         let runs = replace_writer_runs(&[first, second], "Hello 新世界");
         assert_eq!(extract_run_text(&runs), "Hello 新世界");
         assert_eq!(runs.last().unwrap()["italic"], true);
-    }
-
-    #[test]
-    fn server_operation_message_restores_writer_text() {
-        let message: CollabMessage = serde_json::from_value(serde_json::json!({
-            "type": "Operation",
-            "id": {
-                "counter": 7,
-                "client_id": "4fd6e510-cf0c-4693-a623-f7a11bb62eef"
-            },
-            "timestamp": "2026-07-29T10:00:00Z",
-            "user_id": "70b7564f-a186-4cec-bdb2-adcb94cb95cb",
-            "base_version": 3,
-            "op_type": {
-                "type": "Replace",
-                "path": ["body_text"],
-                "old_value": "before",
-                "new_value": "after"
-            }
-        }))
-        .unwrap();
-
-        let CollabMessage::Operation(payload) = message else {
-            panic!("expected operation message");
-        };
-        assert_eq!(
-            writer_replace_from_operation(&payload),
-            Some((
-                "70b7564f-a186-4cec-bdb2-adcb94cb95cb".to_string(),
-                "after".to_string()
-            ))
-        );
     }
 }

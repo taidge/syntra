@@ -483,6 +483,8 @@ try {
     # connection still open: an in-memory ACK cannot pass the second startup.
     $collaborative = Invoke-SyntraSmokeJson 'POST' '/api/v1/documents' 201 @{ name = 'Packaged collaboration'; document_type = 'writer' } $token
     $sender = Open-SyntraSmokeSocket ([string]$collaborative.id) $token
+    $roster = Wait-SyntraSmokeSocket $sender 'Participants' -RejectSnapshots
+    Assert-SyntraSmoke ($roster.users -is [array] -and $roster.users.Count -eq 0) 'The only connected client should receive an empty peer roster.'
     $initial = Wait-SyntraSmokeSocket $sender 'DocumentState'
     Assert-SyntraSmoke ($initial.version -eq $collaborative.version -and $initial.content.title -eq $collaborative.content.title) 'Initial WebSocket snapshot differs from the durable document.'
     $wsMarker = "ACK survives process restart $taskNonce 世界"
@@ -509,6 +511,8 @@ try {
     Assert-SyntraSmoke ($download.Status -eq 200 -and ([Text.Encoding]::UTF8.GetString($download.Bytes) | ConvertFrom-Json -Depth 100).title -eq $marker) 'Backing file did not survive restart.'
 
     $reconnected = Open-SyntraSmokeSocket ([string]$collaborative.id) ([string]$again.token)
+    $roster = Wait-SyntraSmokeSocket $reconnected 'Participants' -RejectSnapshots
+    Assert-SyntraSmoke ($roster.users -is [array] -and $roster.users.Count -eq 0) 'The only connected client should receive an empty peer roster.'
     $recovered = Wait-SyntraSmokeSocket $reconnected 'DocumentState'
     $wsVersion = [long]$initial.version + 1
     Assert-SyntraSmoke ($recovered.version -eq $wsVersion -and $recovered.content.title -eq $wsMarker) 'WebSocket ACK content/version did not survive the process restart.'

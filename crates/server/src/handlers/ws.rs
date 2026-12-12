@@ -211,9 +211,14 @@ async fn send_snapshot(
                 return None;
             }
             let version = u64::try_from(version).ok()?;
-            send(ws, &CollabMessage::DocumentState { content, version })
-                .await
-                .then_some(version)
+            let snapshot = CollabMessage::DocumentState { content, version };
+            if !send(ws, &snapshot).await {
+                return None;
+            }
+            if let CollabMessage::DocumentState { content, .. } = snapshot {
+                state.collab.publish_snapshot(id, content, version).await;
+            }
+            Some(version)
         }
         Err(error) => {
             tracing::warn!(%id,%error,"Collaboration snapshot unavailable");
@@ -232,9 +237,7 @@ async fn handle_ws(
 ) {
     // Subscribe before loading the snapshot. Queued state messages are filtered
     // by the snapshot's durable version, eliminating the subscribe/read race.
-    let Ok(mut receiver) = state.collab.join_session(id, user, username).await else {
-        return;
-    };
+    let mut subscription = state.collab.join_session(id, user, username).await;
     // The handshake and upgrade have async gaps. A credential revoked while
     // upgrading must not receive even its first document body.
     if let Err(error) = authorized(&state, &credential, id).await {
@@ -242,47 +245,70 @@ async fn handle_ws(
         state.collab.leave_session(id, user).await;
         return;
     }
+    let roster = CollabMessage::Participants {
+        users: std::mem::take(&mut subscription.roster),
+    };
+    if !send(&mut ws, &roster).await {
+        state.collab.leave_session(id, user).await;
+        return;
+    }
     let Some(mut observed) = send_snapshot(&mut ws, &state, &credential, id).await else {
         state.collab.leave_session(id, user).await;
         return;
     };
-    let mut revalidate = tokio::time::interval(std::time::Duration::from_secs(2));
+    let period = std::time::Duration::from_secs(2);
+    let mut revalidate = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut close_error = None;
     loop {
         tokio::select! {
             _=revalidate.tick()=>{
                 if let Err(error)=authorized(&state,&credential,id).await {close_error=Some(error);break;}
-                // Also detect commits made by another server process. A durable
-                // snapshot removes dependence on in-memory broadcast delivery.
-                match database_backpressure(id,||collaboration::snapshot_after(&state.db,id,Some(observed))).await {
-                    Ok(Some(current))=>{
-                        if let Err(error)=authorized(&state,&credential,id).await {close_error=Some(error);break;}
-                        observed=current.version as u64;
-                        if !send(&mut ws,&CollabMessage::DocumentState{content:current.content,version:observed}).await{break;}
+                // Share revision probes, never credential/ACL results. Every socket
+                // revalidates before delivering a committed snapshot below.
+                if let Some(version) = state.collab.claim_refresh(id, period).await {
+                    match database_backpressure(id, || collaboration::snapshot_after(&state.db, id, Some(version))).await {
+                        Ok(Some(current)) => {
+                            state.collab.publish_snapshot(id, current.content, current.version as u64).await;
+                        }
+                        Err(error) => { close_error = Some(error); break; }
+                        Ok(None) => {}
                     }
-                    Err(error)=>{close_error=Some(error);break;},
-                    _=>{}
                 }
             }
-            received=receiver.recv()=>{
-                if let Err(error)=authorized(&state,&credential,id).await {close_error=Some(error);break;}
-                match received{
-                    Ok(CollabMessage::DocumentState{content,version})=>{
-                        if version<=observed{continue;}
-                        observed=version;
-                        if !send(&mut ws,&CollabMessage::DocumentState{content,version}).await{break;}
-                    }
-                    Ok(message)=>{
-                        if !send(&mut ws,&message).await{break;}
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_))=>{
-                        // Discard all buffered state covered by the new snapshot.
-                        receiver=receiver.resubscribe();
-                        let Some(version)=send_snapshot(&mut ws,&state,&credential,id).await else{break;};
-                        observed=version;
-                    }
-                    Err(broadcast::error::RecvError::Closed)=>break,
+            changed = subscription.snapshots.changed() => {
+                if changed.is_err() { break; }
+                // Release the watch guard before any await. Slow sockets hold at
+                // most one in-flight Arc and coalesce all newer snapshots.
+                let Some(snapshot) = subscription.snapshots.borrow_and_update().clone() else { continue; };
+                let CollabMessage::DocumentState { version, .. } = snapshot.as_ref() else {
+                    continue;
+                };
+                if *version <= observed { continue; }
+                if let Err(error) = authorized(&state, &credential, id).await {
+                    close_error = Some(error);
+                    break;
                 }
+                if !send(&mut ws, &snapshot).await { break; }
+                observed = *version;
+            }
+            received = subscription.presence.recv() => {
+                let message = match received {
+                    Ok(message) => message,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Rebuild only the roster. Keep the independent document
+                        // receiver, including any commit waiting to be sent.
+                        let Some(fresh) = state.collab.resubscribe(id, user).await else { break; };
+                        subscription.presence = fresh.presence;
+                        CollabMessage::Participants { users: fresh.roster }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if let Err(error) = authorized(&state, &credential, id).await {
+                    close_error = Some(error);
+                    break;
+                }
+                if !send(&mut ws, &message).await { break; }
             }
             received=ws.recv()=>{
                 let Some(Ok(message))=received else{break;};
@@ -333,6 +359,10 @@ async fn handle_ws(
                             Err(error)=>Some(CollabMessage::Error{message:error.to_string()}),
                         }
                     }
+                    // Cursor frames are retained in the roster and a bounded
+                    // delta stream. They never need a document-sized payload.
+                    Ok(CollabMessage::CursorUpdate(_)) if text.len() > 4096 =>
+                        Some(CollabMessage::Error{message:"Cursor update is too large".into()}),
                     Ok(CollabMessage::CursorUpdate(mut cursor))=>{
                         cursor.user_id=user;
                         state.collab.update_cursor(id,cursor).await;None
