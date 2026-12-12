@@ -4,13 +4,25 @@
 
 use syntra_doc_engine::calc::{Cell, CellValue, Sheet};
 
+const MAX_DENSE_CELLS: u64 = 5_000_000;
+
 /// Export a [`Sheet`] to a CSV string.
 ///
 /// The output always uses CRLF line endings and quotes any field that
 /// contains a comma, double-quote, or newline character.
-pub fn sheet_to_csv(sheet: &Sheet) -> String {
-    // Determine the bounding rectangle of the sheet.
-    let (max_row, max_col) = bounding_rect(sheet);
+/// Returns an error before expanding sparse data beyond the dense cell budget.
+pub fn sheet_to_csv(sheet: &Sheet) -> Result<String, String> {
+    let (max_row, max_col) = sheet.cells.keys().fold((0, 0), |(row, col), cell| {
+        (row.max(cell.row), col.max(cell.col))
+    });
+    let rows = u64::from(max_row) + 1;
+    let cols = u64::from(max_col) + 1;
+    if rows
+        .checked_mul(cols)
+        .is_none_or(|cells| cells > MAX_DENSE_CELLS)
+    {
+        return Err("CSV output exceeds dense cell budget; use XLSX for sparse workbooks".into());
+    }
 
     let mut csv = String::with_capacity(1024);
 
@@ -28,44 +40,80 @@ pub fn sheet_to_csv(sheet: &Sheet) -> String {
         csv.push_str("\r\n");
     }
 
-    csv
+    Ok(csv)
 }
 
-/// Import a CSV string into a new [`Sheet`].
-///
-/// Each line in `csv_data` becomes a row. Fields are split on commas,
-/// respecting double-quoted values. The resulting sheet uses the supplied
-/// `sheet_name`.
+/// Import fields as text, including empty strings and surrounding whitespace.
 pub fn csv_to_sheet(csv_data: &str, sheet_name: &str) -> Sheet {
-    let mut sheet = Sheet::new(sheet_name.to_owned());
+    csv_to_sheet_with_mode(csv_data, sheet_name, CsvImportMode::Text)
+}
 
-    for (row_idx, line) in csv_lines(csv_data).iter().enumerate() {
-        for (col_idx, field) in line.iter().enumerate() {
-            let value = parse_cell_value(field);
-            // Skip empty values to keep the HashMap sparse.
-            if matches!(value, CellValue::Empty) {
-                continue;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CsvImportMode {
+    #[default]
+    Text,
+    /// Parse trimmed numbers and booleans and skip blank cells.
+    /// This also applies to quoted fields and can discard leading zeros.
+    InferTypes,
+}
+
+/// Decode CSV records directly into a sheet without buffering a second copy of all fields.
+pub fn csv_to_sheet_with_mode(data: &str, sheet_name: &str, mode: CsvImportMode) -> Sheet {
+    let mut sheet = Sheet::new(sheet_name.to_owned());
+    let mut insert = |row, col, field| {
+        let value = match mode {
+            CsvImportMode::Text => CellValue::Text(field),
+            CsvImportMode::InferTypes => infer_value(field),
+        };
+        if !matches!(value, CellValue::Empty) {
+            sheet.set_cell(row, col, value);
+        }
+    };
+    let (mut row, mut col) = (0, 0);
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = data.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes && chars.next_if_eq(&'"').is_some() => field.push('"'),
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                insert(row, col, std::mem::take(&mut field));
+                col += 1;
             }
-            sheet.set_cell(row_idx as u32, col_idx as u32, value);
+            '\r' | '\n' if !in_quotes => {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                insert(row, col, std::mem::take(&mut field));
+                row += 1;
+                col = 0;
+            }
+            _ => field.push(ch),
         }
     }
-
+    // A trailing comma or a quoted empty string still defines a field.
+    if !data.is_empty() && !data.ends_with(['\r', '\n']) {
+        insert(row, col, field);
+    }
     sheet
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Return `(max_row, max_col)` based on the keys in `sheet.cells`.
-/// Returns `(0, 0)` for an empty sheet so we produce at least one empty row.
-fn bounding_rect(sheet: &Sheet) -> (u32, u32) {
-    if sheet.cells.is_empty() {
-        return (0, 0);
+fn infer_value(field: String) -> CellValue {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        CellValue::Empty
+    } else if trimmed.eq_ignore_ascii_case("TRUE") {
+        CellValue::Boolean(true)
+    } else if trimmed.eq_ignore_ascii_case("FALSE") {
+        CellValue::Boolean(false)
+    } else if let Ok(n) = trimmed.parse::<f64>()
+        && n.is_finite()
+    {
+        CellValue::Number(n)
+    } else {
+        CellValue::Text(field)
     }
-    let max_row = sheet.cells.keys().map(|r| r.row).max().unwrap_or(0);
-    let max_col = sheet.cells.keys().map(|r| r.col).max().unwrap_or(0);
-    (max_row, max_col)
 }
 
 /// Render a cell's display value as a plain string.
@@ -105,102 +153,14 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
-/// Parse CSV text into a `Vec<Vec<String>>` (rows of fields).
-///
-/// Handles double-quoted fields (including embedded commas, newlines, and
-/// escaped double-quotes).
-fn csv_lines(data: &str) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = data.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                // Check for escaped quote ("").
-                if chars.peek() == Some(&'"') {
-                    chars.next(); // consume the second quote
-                    field.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(ch);
-            }
-        } else {
-            match ch {
-                '"' => {
-                    in_quotes = true;
-                }
-                ',' => {
-                    current_row.push(std::mem::take(&mut field));
-                }
-                '\r' => {
-                    // Treat \r\n and bare \r as row terminators.
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                }
-                '\n' => {
-                    current_row.push(std::mem::take(&mut field));
-                    rows.push(std::mem::take(&mut current_row));
-                }
-                _ => {
-                    field.push(ch);
-                }
-            }
-        }
-    }
-
-    // Flush the last field/row if the input does not end with a newline.
-    if !field.is_empty() || !current_row.is_empty() {
-        current_row.push(field);
-        rows.push(current_row);
-    }
-
-    rows
-}
-
-/// Attempt to parse a CSV field into a strongly typed [`CellValue`].
-fn parse_cell_value(field: &str) -> CellValue {
-    let trimmed = field.trim();
-
-    if trimmed.is_empty() {
-        return CellValue::Empty;
-    }
-
-    // Boolean.
-    match trimmed.to_ascii_uppercase().as_str() {
-        "TRUE" => return CellValue::Boolean(true),
-        "FALSE" => return CellValue::Boolean(false),
-        _ => {}
-    }
-
-    // Number.
-    if let Ok(n) = trimmed.parse::<f64>() {
-        return CellValue::Number(n);
-    }
-
-    // Fallback: text.
-    CellValue::Text(field.to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn round_trip_simple() {
+    fn explicit_type_inference_round_trip() {
         let csv_input = "Name,Age,Active\r\nAlice,30,TRUE\r\nBob,25,FALSE\r\n";
-        let sheet = csv_to_sheet(csv_input, "People");
+        let sheet = csv_to_sheet_with_mode(csv_input, "People", CsvImportMode::InferTypes);
         assert_eq!(sheet.name, "People");
 
         // Verify some cells.
@@ -214,7 +174,7 @@ mod tests {
         assert!(matches!(&active.value, CellValue::Boolean(true)));
 
         // Export back to CSV.
-        let csv_output = sheet_to_csv(&sheet);
+        let csv_output = sheet_to_csv(&sheet).unwrap();
         assert!(csv_output.contains("Alice"));
         assert!(csv_output.contains("30"));
         assert!(csv_output.contains("TRUE"));
@@ -227,28 +187,93 @@ mod tests {
         assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
     }
 
+    fn text_at(sheet: &Sheet, row: u32, col: u32) -> &str {
+        let CellValue::Text(text) = &sheet.get_cell(row, col).unwrap().value else {
+            panic!("expected a text cell at ({row}, {col})");
+        };
+        text
+    }
+
     #[test]
-    fn parse_cell_values() {
-        assert!(matches!(parse_cell_value(""), CellValue::Empty));
-        assert!(
-            matches!(parse_cell_value("42"), CellValue::Number(n) if (n - 42.0).abs() < f64::EPSILON)
+    fn preserves_text_and_field_boundaries_by_default() {
+        let input =
+            "00123,\"0001\",TRUE,1e3,  ,,\"\",9007199254740993,\r\n\"a,\"\"b\"\"\r\nc\",=1+2";
+        let sheet = csv_to_sheet(input, "Text");
+        for (i, expected) in [
+            "00123",
+            "0001",
+            "TRUE",
+            "1e3",
+            "  ",
+            "",
+            "",
+            "9007199254740993",
+            "",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(text_at(&sheet, 0, i as u32), *expected);
+        }
+        assert_eq!(text_at(&sheet, 1, 0), "a,\"b\"\r\nc");
+        let literal = sheet.get_cell(1, 1).unwrap();
+        assert!(literal.formula.is_none());
+        assert_eq!(text_at(&sheet, 1, 1), "=1+2");
+        assert_eq!(
+            sheet_to_csv(&sheet).unwrap(),
+            "00123,0001,TRUE,1e3,  ,,,9007199254740993,\r\n\"a,\"\"b\"\"\r\nc\",=1+2,,,,,,,\r\n"
         );
-        assert!(matches!(parse_cell_value("true"), CellValue::Boolean(true)));
-        assert!(matches!(parse_cell_value("hello"), CellValue::Text(_)));
+    }
+
+    #[test]
+    fn inference_trims_typed_fields_only() {
+        let sheet = csv_to_sheet_with_mode(
+            "\"001\", TrUe , , x ,NaN,1e999",
+            "Typed",
+            CsvImportMode::InferTypes,
+        );
+        assert!(matches!(
+            sheet.get_cell(0, 0).unwrap().value,
+            CellValue::Number(1.0)
+        ));
+        assert!(matches!(
+            sheet.get_cell(0, 1).unwrap().value,
+            CellValue::Boolean(true)
+        ));
+        assert!(sheet.get_cell(0, 2).is_none());
+        for (i, expected) in [" x ", "NaN", "1e999"].iter().enumerate() {
+            assert_eq!(text_at(&sheet, 0, i as u32 + 3), *expected);
+        }
+    }
+
+    #[test]
+    fn export_rejects_sparse_and_overflowing_rectangles_before_expansion() {
+        let mut sheet = Sheet::new("Sparse".into());
+        sheet.set_cell(999_999, 0, CellValue::Number(1.0));
+        sheet.set_cell(0, 5, CellValue::Number(1.0));
+        assert!(
+            sheet_to_csv(&sheet)
+                .unwrap_err()
+                .contains("dense cell budget")
+        );
+        sheet.set_cell(u32::MAX, u32::MAX, CellValue::Number(2.0));
+        assert!(sheet_to_csv(&sheet).is_err());
     }
 
     #[test]
     fn empty_sheet_produces_single_empty_row() {
         let sheet = Sheet::new("Empty".to_owned());
-        let csv = sheet_to_csv(&sheet);
+        let csv = sheet_to_csv(&sheet).unwrap();
         assert_eq!(csv, "\r\n");
     }
 
     #[test]
-    fn quoted_fields_with_newlines() {
-        let input = "a,\"b\nc\",d\n";
-        let rows = csv_lines(input);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0], vec!["a", "b\nc", "d"]);
+    fn empty_records_and_final_fields_survive_without_an_extra_row() {
+        assert!(csv_to_sheet("", "Empty").cells.is_empty());
+        let sheet = csv_to_sheet("\r\n,\n\"\"", "Text");
+        assert_eq!(sheet.cells.len(), 4);
+        assert_eq!(text_at(&sheet, 2, 0), "");
+        assert_eq!(csv_to_sheet("a,", "Text").cells.len(), 2);
+        assert_eq!(csv_to_sheet("a\r\n", "Text").cells.len(), 1);
     }
 }
