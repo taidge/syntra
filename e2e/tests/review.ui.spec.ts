@@ -33,12 +33,16 @@ test.describe('Review browser regressions @ui', () => {
     const editor = page.getByRole('textbox', { name: 'Document body' });
     await expect(editor).toContainText('Beta');
     await page.getByRole('button', { name: 'Track changes', exact: true }).click();
-    await editor.fill('Al中pha\nBet');
-    await expect.poll(async () => {
-      const saved = (await (await request.get(endpoint, { headers })).json()).data.content;
-      return saved.professional.revisions.map((r: { block_index: number; offset: number; kind: string; text: string }) =>
-        [r.block_index, r.offset, r.kind, r.text]);
-    }).toEqual([[0, 2, 'Insert', '中'], [1, 3, 'Delete', 'a']]);
+    const [receipt] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === endpoint &&
+        response.request().method() === 'PUT' &&
+        response.request().postDataJSON().content.professional?.revisions?.length > 0),
+      editor.fill('Al中pha\nBet'),
+    ]);
+    expect(receipt.status()).toBe(200);
+    const saved = (await (await request.get(endpoint, { headers })).json()).data.content;
+    expect(saved.professional.revisions.map((r: { block_index: number; offset: number; kind: string; text: string }) =>
+      [r.block_index, r.offset, r.kind, r.text])).toEqual([[0, 2, 'Insert', '中'], [1, 3, 'Delete', 'a']]);
   });
 
   test('Writer undo cannot overwrite a newer collaborator paragraph', async ({ page, request }) => {

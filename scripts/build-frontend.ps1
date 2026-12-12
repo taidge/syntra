@@ -43,6 +43,8 @@ try {
     }
     & $npmExecutable ci --prefix crates/frontend --ignore-scripts --no-audit --no-fund
     if ($LASTEXITCODE -ne 0) { throw 'PDF browser dependency installation failed' }
+    & node crates/frontend/bundle-wasm-glue.mjs $assets
+    if ($LASTEXITCODE -ne 0) { throw 'WASM glue bundling failed' }
     & node crates/frontend/build-pdf-assets.mjs $assets
     if ($LASTEXITCODE -ne 0) { throw 'PDF browser asset packaging failed' }
     Write-Host "Browser assets: $OutputDirectory"

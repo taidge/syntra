@@ -59,56 +59,8 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   build:
-    name: Build and test release ZIP
     needs: frontend
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/workspace-metadata
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
-        with:
-          name: frontend-web
-          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/syntra-web
-      - run: cargo build --locked --release -p syntra-server --target ${{ matrix.target }}
-      - name: Assemble release ZIP
-        shell: pwsh
-        run: ./scripts/package.ps1 -Target '${{ matrix.target }}' -SkipBuild
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm ci
-        working-directory: e2e
-      - run: npx playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium
-        working-directory: e2e
-      - name: Test the extracted release ZIP
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:SYNTRA_TARGET_DIRECTORY 'dist/syntra-${{ matrix.target }}.zip'
-          ./scripts/test-package.ps1 -ArchivePath $archive -BrowserTests
-      - uses: actions/upload-artifact@v4
-        with:
-          name: syntra-${{ matrix.target }}
-          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/dist/syntra-${{ matrix.target }}.zip
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: package-smoke-${{ matrix.target }}
-          path: |
-            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/result.json
-            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/logs/*.log
-          retention-days: 7
+    uses: ./.github/workflows/package.yml
 
   frontend:
     name: Build Glory browser app
@@ -174,7 +126,7 @@ jobs:
   e2e:
     name: E2E Tests
     needs: frontend
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/workspace-metadata
@@ -199,11 +151,14 @@ jobs:
         run: ./scripts/test-e2e.ps1 -SkipBuild -Project api-tests
       - name: Run browser tests
         shell: pwsh
-        run: ./scripts/test-e2e.ps1 -SkipBuild -Project ui-tests
+        # Use the installed Chrome package for sandboxed server-side printing.
+        # The Chromium snap launcher cannot reliably share the server's temp files.
+        run: ./scripts/test-e2e.ps1 -SkipBuild -Project ui-tests -PdfBrowser google-chrome
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: playwright-report
           path: |
             ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/playwright/
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/server.*.log
           retention-days: 7

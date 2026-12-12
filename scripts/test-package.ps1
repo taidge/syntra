@@ -268,7 +268,8 @@ function Start-SyntraSmokeServer {
     }
     $port = Get-SyntraSmokePort
     # Write an isolated overlay in the copied package, using stable paths and
-    # secret across both starts. The caller's config files are never modified.
+    # secret across both starts. Keep the default asset request limit, as in
+    # the production container. The caller's config files are never modified.
     $database = (Join-Path $taskRuntime 'office.sqlite').Replace('\', '/') | ConvertTo-Json -Compress
     $storage = (Join-Path $taskRuntime 'files').Replace('\', '/') | ConvertTo-Json -Compress
     @"
@@ -290,8 +291,6 @@ default_quota_mb = 100
 enabled = false
 [trash]
 auto_delete_enabled = false
-[rate_limit]
-enabled = false
 "@ | Set-Content -LiteralPath (Join-Path $taskPackage 'config/package-smoke.toml') -Encoding utf8NoBOM
     $record = Start-SyntraSmokeProcess -Executable $taskExecutable -Directory $taskPackage -Arguments @() -Environment @{ SYNTRA_ENV = 'package-smoke' } -Label "server-$Round"
     $script:taskBaseUrl = "http://127.0.0.1:$port"
@@ -487,13 +486,13 @@ try {
     $initial = Wait-SyntraSmokeSocket $sender 'DocumentState'
     Assert-SyntraSmoke ($initial.version -eq $collaborative.version -and $initial.content.title -eq $collaborative.content.title) 'Initial WebSocket snapshot differs from the durable document.'
     $wsMarker = "ACK survives process restart $taskNonce 世界"
-    $replacement = $initial.content | ConvertTo-Json -Depth 100 -Compress | ConvertFrom-Json -Depth 100
-    $replacement.title = $wsMarker
+    # Compare only the edited field. JSON round trips through PowerShell can
+    # normalize timestamps and numeric literals in unrelated snapshot fields.
     $opId = @{ counter = 1; client_id = [guid]::NewGuid().ToString() }
     $operation = @{
         type = 'Operation'; id = $opId; timestamp = [DateTimeOffset]::UtcNow.ToString('o')
         user_id = [string]$registered.user.id; base_version = [long]$initial.version
-        op_type = @{ type = 'Replace'; path = @(); old_value = $initial.content; new_value = $replacement }
+        op_type = @{ type = 'Replace'; path = @('title'); old_value = $initial.content.title; new_value = $wsMarker }
     } | ConvertTo-Json -Depth 100 -Compress
     [IO.File]::WriteAllText((Join-Path $taskRoot 'websocket-operation.json'), $operation)
     Send-SyntraSmokeSocket $sender $operation

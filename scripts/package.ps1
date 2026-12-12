@@ -7,26 +7,35 @@ try {
     $targetInfo = (& rustc -vV | Select-String '^host: ').ToString().Substring(6).Trim()
     if (-not $Target) { $Target = $targetInfo; $binaryDirectory = Join-Path $metadata.target_directory 'release' }
     else { $binaryDirectory = Join-Path $metadata.target_directory "$Target/release" }
-    if (-not $SkipBuild) {
+    $distribution = Join-Path $metadata.target_directory 'dist'
+    $staging = Join-Path $distribution ("staging-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $staging | Out-Null
+    $web = Join-Path $staging 'static'
+    if ($SkipBuild) {
+        # CI provides one complete frontend artifact from the same run.
+        Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'syntra-web') -Destination $web -Recurse
+    } else {
         $build = @('build', '--locked', '--release', '-p', 'syntra-server')
         if ($Target -ne $targetInfo -or $binaryDirectory -ne (Join-Path $metadata.target_directory 'release')) { $build += @('--target', $Target) }
         & cargo @build
         if ($LASTEXITCODE -ne 0) { throw 'server compilation failed' }
-        & "$PSScriptRoot/build-frontend.ps1" -Release
+        & "$PSScriptRoot/build-frontend.ps1" -Release -OutputDirectory $web
     }
-    $web = Join-Path $metadata.target_directory 'syntra-web'
-    foreach ($asset in @('assets/syntra_frontend.js', 'assets/syntra_frontend_bg.wasm', 'assets/calc-worker.js', 'assets/main.css', 'assets/sapid.css')) {
+    foreach ($asset in @(
+        'index.html', 'bootstrap.js', 'assets/syntra_frontend.js', 'assets/syntra_frontend_bg.wasm',
+        'assets/calc-worker.js', 'assets/main.css', 'assets/sapid.css',
+        'assets/pdf-editor.js', 'assets/pdf-ocr.js', 'assets/pdf-vendor/pdf.worker.mjs',
+        'assets/pdf-vendor/syntra-cjk.ttf', 'assets/pdf-vendor/tesseract/worker.min.js',
+        'assets/pdf-vendor/tesseract/langs/eng.traineddata.gz',
+        'assets/pdf-vendor/tesseract/langs/chi_sim.traineddata.gz'
+    )) {
         if (-not (Test-Path -LiteralPath (Join-Path $web $asset))) { throw "Missing frontend asset: $asset" }
     }
     $extension = if ($Target -like '*windows*') { '.exe' } else { '' }
     $binary = Join-Path $binaryDirectory "syntra-server$extension"
     if (-not (Test-Path -LiteralPath $binary)) { throw "Missing server binary: $binary" }
-    $distribution = Join-Path $metadata.target_directory 'dist'
-    $staging = Join-Path $distribution ("staging-" + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $staging | Out-Null
     Copy-Item -LiteralPath $binary -Destination $staging
     Copy-Item -LiteralPath config,migrations -Destination $staging -Recurse
-    Copy-Item -LiteralPath $web -Destination (Join-Path $staging 'static') -Recurse
     Copy-Item -LiteralPath README.md,README_ZH.md,LICENSE-APACHE,LICENSE-MIT -Destination $staging
     @'
 Run from this directory so config/, migrations/ and static/ are available.

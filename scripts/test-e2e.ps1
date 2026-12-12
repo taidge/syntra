@@ -1,4 +1,4 @@
-param([string]$Project = '', [string]$Grep = '', [switch]$SkipBuild)
+param([string]$Project = '', [string]$Grep = '', [switch]$SkipBuild, [string]$PdfBrowser = '')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/workspace.ps1"
 Push-Location (Split-Path -Parent $PSScriptRoot)
@@ -61,6 +61,9 @@ base_path = "data/files"
     # configuration so a caller's production DB/provider cannot enter tests.
     foreach ($item in Get-ChildItem Env: | Where-Object { $_.Name -like 'SYNTRA_*' -or $_.Name -like ('CON' + 'TRIX_*') }) {
         if (-not $options.Environment.ContainsKey($item.Name)) { $options.Environment[$item.Name] = $null }
+    }
+    if ($PdfBrowser) {
+        $options.Environment.SYNTRA_PDF_BROWSER = (Get-Command $PdfBrowser -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     }
     $options.Environment.SYNTRA_DATABASE_URL = 'sqlite://data/syntra.db'
     if ($IsWindows) { $options.WindowStyle = 'Hidden' }
