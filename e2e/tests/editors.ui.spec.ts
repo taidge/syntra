@@ -104,6 +104,49 @@ test.describe('Glory document editors @ui', () => {
     await expect(page.getByRole('textbox', { name: 'Slide title', exact: true })).toHaveValue('Next quarter');
   });
 
+  test('Whiteboard downloads only the visible composite at native size', async ({ page, request }) => {
+    const fixture = await createDocument(request, 'whiteboard');
+    const content = await documentContent(request, fixture);
+    const rectangle = (fill_color: string, id: string) => ({
+      type: 'Rectangle', id, fill_color, x: 0, y: 0, width: 800, height: 600,
+      rotation: 0, stroke_color: fill_color, stroke_width: 1, corner_radius: 0,
+    });
+    content.canvas_width = 800;
+    content.canvas_height = 600;
+    content.background_color = '#ffffff';
+    content.layers[0].opacity = 0.5;
+    content.layers[0].elements = [
+      rectangle('#ff0000', 'aa7bf6b4-2615-4fb3-a877-537ac5b250a9'),
+      rectangle('#ff0000', '6d8959ad-49bf-47ad-8c22-fb83d0de36d8'),
+    ];
+    content.layers.push({ id: 'a9b45dca-a00e-44ac-885b-a3cf8794c974', name: 'Hidden', visible: false,
+      locked: false, opacity: 1, elements: [rectangle('#0000ff', '63148fae-eeca-487e-b4bf-93661268b89d')] });
+    const seeded = await request.put(`${API_BASE}/documents/${fixture.id}`, {
+      headers: { Authorization: `Bearer ${fixture.token}` }, data: { content, expected_version: 1 },
+    });
+    expect(seeded.ok()).toBeTruthy();
+    await openEditor(page, fixture, 'whiteboard');
+    const download = async (name: string) => {
+      const file = page.waitForEvent('download');
+      await page.getByRole('button', { name, exact: true }).click();
+      return (await file).path();
+    };
+    const { readFile } = await import('node:fs/promises');
+    const svg = await readFile(await download('SVG'), 'utf8');
+    expect(svg).toContain('viewBox="0 0 800 600"');
+    expect(svg).not.toContain('#0000ff');
+    const { loadImage, createCanvas } = await import('@napi-rs/canvas');
+    const png = await loadImage(await download('PNG'));
+    expect([png.width, png.height]).toEqual([800, 600]);
+    const ctx = createCanvas(800, 600).getContext('2d');
+    ctx.drawImage(png, 0, 0);
+    const [red, green, blue, alpha] = ctx.getImageData(400, 300, 1, 1).data;
+    expect([red, alpha]).toEqual([255, 255]);
+    expect(green).toBeGreaterThanOrEqual(127);
+    expect(green).toBeLessThanOrEqual(128);
+    expect(blue).toBe(green);
+  });
+
   test('Whiteboard drawing saves, undoes, redoes and reloads through the semantic drag host', async ({ page, request }) => {
     const fixture = await createDocument(request, 'whiteboard');
     await openEditor(page, fixture, 'whiteboard');

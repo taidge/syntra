@@ -96,14 +96,16 @@ impl Whiteboard {
                         (img.y + img.height) as f64,
                     ),
                     DrawElement::Path(p) => {
-                        let xs: Vec<f64> = p.points.iter().map(|pt| pt.x as f64).collect();
-                        let ys: Vec<f64> = p.points.iter().map(|pt| pt.y as f64).collect();
-                        (
-                            xs.iter().cloned().fold(f64::MAX, f64::min),
-                            ys.iter().cloned().fold(f64::MAX, f64::min),
-                            xs.iter().cloned().fold(f64::MIN, f64::max),
-                            ys.iter().cloned().fold(f64::MIN, f64::max),
-                        )
+                        let mut points = p
+                            .points
+                            .iter()
+                            .filter(|pt| pt.x.is_finite() && pt.y.is_finite());
+                        let Some(first) = points.next() else { continue };
+                        let (x, y) = (f64::from(first.x), f64::from(first.y));
+                        points.fold((x, y, x, y), |(left, top, right, bottom), point| {
+                            let (x, y) = (f64::from(point.x), f64::from(point.y));
+                            (left.min(x), top.min(y), right.max(x), bottom.max(y))
+                        })
                     }
                 };
                 if x1 < min_x {
@@ -393,6 +395,31 @@ mod tests {
         assert!(min_y <= 20.0);
         assert!(max_x >= 110.0);
         assert!(max_y >= 70.0);
+    }
+
+    #[test]
+    fn empty_paths_do_not_contribute_to_bounds() {
+        let mut board = Whiteboard::new("Paths".into());
+        let path = |points| {
+            DrawElement::Path(DrawPath {
+                id: Uuid::new_v4(),
+                points,
+                stroke_color: "#000000".into(),
+                stroke_width: 1.,
+                fill_color: None,
+                closed: false,
+            })
+        };
+        board.layers[0].elements.push(path(vec![]));
+        assert_eq!(board.bounding_box(), (0., 0., 1920., 1080.));
+        board.layers[0]
+            .elements
+            .push(path(vec![Point::new(-4., -7.)]));
+        assert_eq!(board.bounding_box(), (-4., -7., -4., -7.));
+        board.layers[0]
+            .elements
+            .push(path(vec![Point::new(7., 1.), Point::new(-9., 15.)]));
+        assert_eq!(board.bounding_box(), (-9., -7., 7., 15.));
     }
 
     #[test]
