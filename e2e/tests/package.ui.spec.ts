@@ -94,8 +94,20 @@ test('package smoke: real login saves and reloads Writer and Calc Worker results
   expect((await calcStored.json()).data.content.sheets[0].cells).toEqual(expect.arrayContaining([
     [expect.objectContaining({ row: 0, col: 0 }), expect.objectContaining({ formula, value: { type: 'Number', value: 7 } })],
   ]));
-  await page.reload();
-  await expect(cell('A1')).toHaveText('7');
+  // Reload may initialize the WASM editor and a calculation worker on a cold runner.
+  const reloaded = page.waitForResponse(response =>
+    new URL(response.url()).pathname === `/api/v1/documents/${calcId}` &&
+    response.request().method() === 'GET', { timeout: 15_000 });
+  try {
+    const [response] = await Promise.all([reloaded, page.reload()]);
+    expect(response.status()).toBe(200);
+    await expect(page.locator('.save-status')).toHaveText('Saved', { timeout: 15_000 });
+    await expect(cell('A1')).toHaveText('7', { timeout: 15_000 });
+  } catch (error) {
+    console.error('Calc reload failed', { path: new URL(page.url()).pathname, errors });
+    await page.screenshot({ path: test.info().outputPath('package-calc-reload-failed.png') }).catch(() => {});
+    throw error;
+  }
   await expect(cell('B1')).toHaveText('7');
   await cell('A1').click();
   await expect(input).toHaveValue(formula);
