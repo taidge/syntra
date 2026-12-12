@@ -40,10 +40,7 @@ pub async fn get_smtp(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -73,10 +70,7 @@ pub async fn get_smtp(depot: &mut Depot, res: &mut Response) {
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -117,10 +111,7 @@ pub async fn update_smtp(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -164,10 +155,7 @@ pub async fn update_smtp(req: &mut Request, depot: &mut Depot, res: &mut Respons
             res.render(Json(ApiResponse::ok(resp)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -187,10 +175,7 @@ pub async fn test_smtp(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -213,10 +198,7 @@ pub async fn test_smtp(depot: &mut Depot, res: &mut Response) {
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };

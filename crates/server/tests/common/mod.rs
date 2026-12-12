@@ -94,13 +94,9 @@ impl TestServer {
 
         // Use production's startup lease while opening the first connection,
         // along with the same SQLite parser, atomic runner and catalog.
-        db.run_startup_migrations(move |conn| {
-            let directory =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
-            syntra_server::migrations::run_directory(conn, &directory)
-        })
-        .await
-        .unwrap();
+        db.run_startup_migrations(syntra_server::migrations::run)
+            .await
+            .unwrap();
 
         let mut config = AppConfig {
             server: ServerConfig {
@@ -477,4 +473,15 @@ impl OccupiedPool {
         .await
         .expect("every owned queued query and lease cleanup retires after release");
     }
+}
+
+#[allow(dead_code)]
+pub fn writer_snapshot(fields: serde_json::Value) -> serde_json::Value {
+    let mut model =
+        serde_json::to_value(syntra_doc_engine::WriterDocument::new("Fixture".into())).unwrap();
+    model
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    model
 }

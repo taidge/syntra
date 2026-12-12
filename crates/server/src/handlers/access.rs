@@ -34,7 +34,7 @@ pub async fn check_room_access(
         .first::<String>(conn)
         .await
         .optional()
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(AppError::database)?;
 
     crate::services::room_access::require_membership(member.as_deref(), required_role)
 }
@@ -104,7 +104,7 @@ pub async fn load_accessible_file(
         .first::<File>(conn)
         .await
         .optional()
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(AppError::database)?;
 
     match row {
         Some(row) => {
@@ -151,7 +151,7 @@ pub async fn load_accessible_document(
         .first::<File>(conn)
         .await
         .optional()
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(AppError::database)?;
 
     match row {
         Some(row) => {

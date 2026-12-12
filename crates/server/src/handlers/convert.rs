@@ -355,7 +355,7 @@ async fn perform_conversion(
             require_source_access(conn, source_file_id, &author).await,
             author,
         ),
-        Err(error) => (Err(AppError::Database(error.to_string())), String::new()),
+        Err(error) => (Err(AppError::database(error)), String::new()),
     };
     if let Err(error) = permitted {
         let _ = diesel::update(cj::conversion_jobs.filter(cj::id.eq(job_id)))
@@ -392,8 +392,8 @@ async fn perform_conversion(
         async move {
             d::documents
                 .filter(d::file_id.eq(source_file_id))
-                .select((d::doc_type, d::content, d::version))
-                .first::<(String, Option<String>, i32)>(&mut conn)
+                .select((d::doc_type, d::content))
+                .first::<(String, Option<String>)>(&mut conn)
                 .await
         }
     })
@@ -401,27 +401,23 @@ async fn perform_conversion(
     .optional()
     .map_err(AppError::from)
     .and_then(|row| {
-        row.map(|(kind, content, version)| {
-            DocumentType::from_stored(&kind).map(|kind| (kind, content, version))
-        })
-        .transpose()
+        row.map(|(kind, content)| DocumentType::from_stored(&kind).map(|kind| (kind, content)))
+            .transpose()
     });
 
     let exported = match doc_row {
-        Ok(Some((kind, content, version))) => {
+        Ok(Some((_, None))) => Err("Missing document snapshot".to_owned()),
+        Ok(Some((kind, Some(content)))) => {
             let prepared = if export_format == ExportFormat::Pdf {
                 crate::services::pdf_resources::prepare_document(
                     conn,
                     storage,
                     &source_user,
-                    source_file_id,
-                    version,
-                    kind.as_str(),
-                    content.unwrap_or_default(),
+                    content,
                 )
                 .await
             } else {
-                Ok(content.unwrap_or_default())
+                Ok(content)
             };
             match prepared {
                 Ok(content) => {
@@ -612,10 +608,7 @@ pub async fn create_conversion(req: &mut Request, depot: &mut Depot, res: &mut R
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -645,10 +638,7 @@ pub async fn create_conversion(req: &mut Request, depot: &mut Depot, res: &mut R
         .execute(&mut conn)
         .await
     {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Database(e.to_string()).to_response(),
-        )));
+        super::render_error(res, AppError::database(e));
         return;
     }
 
@@ -693,10 +683,7 @@ pub async fn retry_conversion(req: &mut Request, depot: &mut Depot, res: &mut Re
     let mut conn = match state.db.get() {
         Ok(conn) => conn,
         Err(error) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(error.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(error));
             return;
         }
     };
@@ -748,10 +735,7 @@ pub async fn retry_conversion(req: &mut Request, depot: &mut Depot, res: &mut Re
             return;
         }
         Err(error) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(error.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(error));
             return;
         }
     }
@@ -792,10 +776,7 @@ pub async fn get_conversion(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -833,10 +814,7 @@ pub async fn get_conversion(req: &mut Request, depot: &mut Depot, res: &mut Resp
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -864,10 +842,7 @@ pub async fn download_conversion(req: &mut Request, depot: &mut Depot, res: &mut
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -888,10 +863,7 @@ pub async fn download_conversion(req: &mut Request, depot: &mut Depot, res: &mut
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -971,10 +943,7 @@ pub async fn list_conversions(req: &mut Request, depot: &mut Depot, res: &mut Re
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -1019,10 +988,7 @@ pub async fn list_conversions(req: &mut Request, depot: &mut Depot, res: &mut Re
             res.render(Json(ApiResponse::ok(jobs)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }

@@ -1,3 +1,4 @@
+use super::render_error;
 use chrono::Utc;
 use diesel::prelude::*;
 use horme::OptionalExtension;
@@ -14,13 +15,6 @@ use crate::handlers::access::{
     authorize_file_access, check_room_access, load_accessible_folder, load_accessible_target_folder,
 };
 use crate::middleware::auth::get_user_id;
-
-fn render_error(res: &mut Response, error: AppError) {
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
-}
 
 fn descendant_ids(conn: &mut SqliteConnection, file_id: &str) -> Result<Vec<String>, AppError> {
     #[derive(diesel::QueryableByName)]
@@ -278,10 +272,7 @@ pub async fn create_folder(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -439,10 +430,7 @@ pub async fn get_folder(req: &mut Request, depot: &mut Depot, res: &mut Response
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -496,10 +484,7 @@ pub async fn list_folder_children(req: &mut Request, depot: &mut Depot, res: &mu
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -582,10 +567,7 @@ pub async fn update_folder(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -692,10 +674,7 @@ pub async fn delete_folder(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -759,10 +738,7 @@ pub async fn get_folder_path(req: &mut Request, depot: &mut Depot, res: &mut Res
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };

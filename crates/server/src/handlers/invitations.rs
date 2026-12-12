@@ -149,10 +149,7 @@ pub async fn create_invitation(req: &mut Request, depot: &mut Depot, res: &mut R
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -181,10 +178,7 @@ pub async fn create_invitation(req: &mut Request, depot: &mut Depot, res: &mut R
         .execute(&mut conn)
         .await
     {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Database(e.to_string()).to_response(),
-        )));
+        super::render_error(res, AppError::database(e));
         return;
     }
 
@@ -253,10 +247,7 @@ pub async fn list_invitations(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -285,10 +276,7 @@ pub async fn list_invitations(depot: &mut Depot, res: &mut Response) {
             res.render(Json(ApiResponse::ok(invitation_list)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -316,10 +304,7 @@ pub async fn get_invitation(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -343,10 +328,7 @@ pub async fn get_invitation(req: &mut Request, depot: &mut Depot, res: &mut Resp
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -374,10 +356,7 @@ pub async fn cancel_invitation(req: &mut Request, depot: &mut Depot, res: &mut R
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -413,10 +392,7 @@ pub async fn cancel_invitation(req: &mut Request, depot: &mut Depot, res: &mut R
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -456,10 +432,7 @@ pub async fn accept_invitation_with_depot(
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -481,10 +454,7 @@ pub async fn accept_invitation_with_depot(
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -555,10 +525,7 @@ pub async fn accept_invitation_with_depot(
     {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -613,10 +580,7 @@ pub async fn accept_invitation_with_depot(
     {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };

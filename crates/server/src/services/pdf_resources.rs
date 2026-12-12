@@ -3,30 +3,14 @@ use crate::{database::Database, handlers::access::load_accessible_file, services
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
-/// Use the same recovered layout as the editor for untouched Office imports.
 pub async fn prepare_document(
     db: &Database,
     storage: &StorageBackend,
     user: &str,
-    file_id: &str,
-    version: i32,
-    kind: &str,
     serialized: String,
 ) -> Result<String, String> {
     let mut content: Value = serde_json::from_str(&serialized)
         .map_err(|error| format!("Invalid document content: {error}"))?;
-    content = match kind {
-        "writer" => {
-            super::legacy_writer_layout::for_response(db, storage, file_id, version, content).await
-        }
-        "slides" => {
-            super::legacy_slides_layout::for_response(db, storage, file_id, version, content).await
-        }
-        "calc" => {
-            super::legacy_calc_layout::for_response(db, storage, file_id, version, content).await
-        }
-        _ => content,
-    };
     inline_images(db, storage, user, &mut content).await?;
     serde_json::to_string(&content).map_err(|error| error.to_string())
 }

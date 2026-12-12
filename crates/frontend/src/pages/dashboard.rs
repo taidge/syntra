@@ -1,12 +1,15 @@
 use crate::{
     components::{navbar::Navbar, ui::*},
-    state::{AuthState, FileResponse, UserProfile},
+    state::{AuthState, RecentFileResponse, UserProfile},
 };
 use glory::prelude::*;
 mod templates;
-fn opened_at(file: &FileResponse) -> String {
+fn opened_at(file: &RecentFileResponse) -> String {
     file.accessed_at.as_ref().map_or_else(String::new, |when| {
-        crate::i18n::t("dashboard.opened_at").replace("{when}", when)
+        crate::i18n::t("dashboard.opened_at").replace(
+            "{when}",
+            &when.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
     })
 }
 #[allow(non_snake_case)]
@@ -16,7 +19,7 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
     let templates_open = scope.cage(false);
     let recent = scope.cage(None);
     let profile = scope.cage(None);
-    load::<Vec<FileResponse>>(&scope, "/recent".into(), auth, recent);
+    load::<Vec<RecentFileResponse>>(&scope, "/recent".into(), auth, recent);
     load::<UserProfile>(&scope, "/auth/me".into(), auth, profile);
     let docs = scope.bond(move || {
         recent
@@ -51,17 +54,18 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                 )),
         ),
     ));
-    let cards = each(docs).key(|doc| doc.id).children(move |item_row| {
+    let cards = each(docs).key(|doc| doc.file.id).children(move |item_row| {
         let item = item_row.value;
         widget(move |scope| {
             let doc = item.get();
-            let kind = super::file_manager::file_kind(&doc);
-            let destination = super::file_manager::editor_target(&doc)
-                .unwrap_or_else(|| super::search::url("/files", &doc.name, 1, doc.parent_id));
+            let kind = super::file_manager::file_kind(&doc.file);
+            let destination = super::file_manager::editor_target(&doc.file).unwrap_or_else(|| {
+                super::search::url("/files", &doc.file.name, 1, doc.file.parent_id)
+            });
             link()
                 .class("doc-card")
                 .target(destination)
-                .name(item.map(|doc| doc.name.clone()))
+                .name(item.map(|doc| doc.file.name.clone()))
                 .fill((
                     view()
                         .class(format!("doc-card-preview {kind}-preview"))
@@ -69,7 +73,7 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                     view().class("doc-card-info").fill((
                         text()
                             .kind(TextKind::Heading(4))
-                            .content(item.map(|doc| doc.name.clone())),
+                            .content(item.map(|doc| doc.file.name.clone())),
                         text()
                             .kind(TextKind::Paragraph)
                             .class("doc-meta")
@@ -151,13 +155,14 @@ pub fn Dashboard(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
         ),
         view().class("activity-list").fill(
             each(scope.bond(move || docs.get().into_iter().take(5).collect::<Vec<_>>()))
-                .key(|doc| doc.id)
+                .key(|doc| doc.file.id)
                 .children(move |item_row| {
                     let item = item_row.value;
                     view().class("activity-item").fill((
                         view().class("activity-dot"),
                         text().content(item.map(|doc| {
-                            crate::i18n::t("dashboard.activity_opened").replace("{name}", &doc.name)
+                            crate::i18n::t("dashboard.activity_opened")
+                                .replace("{name}", &doc.file.name)
                         })),
                         text().class("activity-time").content(item.map(opened_at)),
                     ))

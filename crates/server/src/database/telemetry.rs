@@ -732,19 +732,17 @@ impl Drop for GcWorkerObservation {
 }
 
 pub(crate) fn database_cause(error: &AppError) -> &'static str {
-    let AppError::Database(message) = error else {
+    use syntra_core::error::DatabaseCause::*;
+    let AppError::Database(failure) = error else {
         return "internal_failure";
     };
-    let message = message
-        .strip_prefix("connection acquisition failed: ")
-        .unwrap_or(message);
-    match message {
-        "database admission capacity exceeded" => "admission_exhausted",
-        "database checkout timed out" => "checkout_timeout",
-        "database operation timed out; cleanup remains admitted" => "operation_timeout",
-        "collaboration database backpressure deadline exceeded" => "ws_backpressure_deadline",
-        _ if error.is_transient_database() => "sqlite_lock_contention",
-        _ => "database_failure",
+    match failure.cause {
+        Capacity => "admission_exhausted",
+        CheckoutTimeout => "checkout_timeout",
+        OperationTimeout => "operation_timeout",
+        Backpressure => "ws_backpressure_deadline",
+        Busy => "sqlite_lock_contention",
+        Unexpected => "database_failure",
     }
 }
 
@@ -1286,10 +1284,7 @@ mod tests {
         .unwrap();
         database
             .run_startup_migrations(|connection| {
-                crate::migrations::run_directory(
-                    connection,
-                    &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
-                )?;
+                crate::migrations::run(connection)?;
                 Ok(())
             })
             .await

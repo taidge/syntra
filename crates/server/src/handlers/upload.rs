@@ -64,7 +64,7 @@ async fn verify_upload_destination(
             .first::<File>(conn)
             .await
             .optional()
-            .map_err(|e| AppError::Database(e.to_string()))?
+            .map_err(AppError::database)?
             .ok_or_else(|| AppError::NotFound("Parent folder not found".into()))?;
 
         if let Some(parent_room_id) = parent.room_id.as_deref() {
@@ -163,7 +163,7 @@ pub async fn create_upload_session(req: &mut Request, depot: &mut Depot, res: &m
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_app_error(res, AppError::Database(e.to_string()));
+            render_app_error(res, AppError::database(e));
             return;
         }
     };

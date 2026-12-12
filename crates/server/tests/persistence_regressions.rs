@@ -496,7 +496,7 @@ async fn a_rejected_template_body_update_preserves_the_entire_template() {
         .bearer_auth(&token)
         .json(
             &json!({"name":"Original", "description":"Before", "document_type":"writer",
-                     "content":{"text":"Keep this text"}}),
+                     "content":common::writer_snapshot(json!({"text":"Keep this text"}))}),
         )
         .send()
         .await
@@ -518,7 +518,7 @@ async fn a_rejected_template_body_update_preserves_the_entire_template() {
     )
     .await;
 
-    let changes = json!({"name":"New title", "description":"After", "content":{"text":"New text"}});
+    let changes = json!({"name":"New title", "description":"After", "content":common::writer_snapshot(json!({"text":"New text"}))});
     let update = || {
         server
             .client
@@ -632,7 +632,12 @@ async fn concurrent_document_saves_cannot_lose_updates_or_split_download_content
             .json(&json!({"content":content,"expected_version":1}))
             .send()
     };
-    let saves = async { tokio::join!(save(json!({"text":"one"})), save(json!({"text":"two"}))) };
+    let saves = async {
+        tokio::join!(
+            save(common::writer_snapshot(json!({"text":"one"}))),
+            save(common::writer_snapshot(json!({"text":"two"})))
+        )
+    };
     tokio::pin!(saves);
     let candidates = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::select! {
@@ -655,9 +660,9 @@ async fn concurrent_document_saves_cannot_lose_updates_or_split_download_content
     let (a, b) = saves.await;
     let (a, b) = (a.unwrap(), b.unwrap());
     let loser_content = if a.status() == 409 {
-        json!({"text":"one"})
+        common::writer_snapshot(json!({"text":"one"}))
     } else {
-        json!({"text":"two"})
+        common::writer_snapshot(json!({"text":"two"}))
     };
     let mut statuses = [a.status().as_u16(), b.status().as_u16()];
     statuses.sort();
@@ -753,7 +758,9 @@ async fn assert_failed_restore_rolls_back(table: &str) {
         .client
         .put(server.url(&format!("/api/v1/documents/{id}")))
         .bearer_auth(&token)
-        .json(&json!({"expected_version":1,"content":{"text":"new"}}))
+        .json(
+            &json!({"expected_version":1,"content":common::writer_snapshot(json!({"text":"new"}))}),
+        )
         .send()
         .await
         .unwrap();
@@ -1068,7 +1075,7 @@ async fn exclusive_locks_and_revoked_creator_acl_apply_to_document_writes() {
         .client
         .put(server.url(&format!("/api/v1/documents/{id}")))
         .bearer_auth(&peer_token)
-        .json(&json!({"expected_version":1,"content":{"text":"allowed"}}))
+        .json(&json!({"expected_version":1,"content":common::writer_snapshot(json!({"text":"allowed"}))}))
         .send()
         .await
         .unwrap();
@@ -1312,7 +1319,7 @@ async fn shared_purge_releases_quota_removes_versions_and_does_not_delete_restor
             .client
             .put(server.url(&format!("/api/v1/documents/{id}")))
             .bearer_auth(&token)
-            .json(&json!({"expected_version":1,"content":{"text":"v2"}}))
+            .json(&json!({"expected_version":1,"content":common::writer_snapshot(json!({"text":"v2"}))}))
             .send()
             .await
             .unwrap()
@@ -1468,7 +1475,8 @@ async fn operation_commit_is_idempotent_but_rejects_id_collisions_across_authors
             &id,
             &owner,
             1,
-            "{\"text\":\"operation\"}".into(),
+            serde_json::to_string(&syntra_doc_engine::WriterDocument::new("operation".into()))
+                .unwrap(),
             &operation
         )
         .await
@@ -1482,7 +1490,8 @@ async fn operation_commit_is_idempotent_but_rejects_id_collisions_across_authors
             &id,
             &owner,
             1,
-            "{\"text\":\"operation\"}".into(),
+            serde_json::to_string(&syntra_doc_engine::WriterDocument::new("operation".into()))
+                .unwrap(),
             &operation
         )
         .await
@@ -1547,7 +1556,8 @@ async fn operation_commit_is_idempotent_but_rejects_id_collisions_across_authors
             &id,
             &owner,
             2,
-            "{\"text\":\"oxperation\"}".into(),
+            serde_json::to_string(&syntra_doc_engine::WriterDocument::new("oxperation".into()))
+                .unwrap(),
             &transformed,
             &original_hash
         )
@@ -1603,7 +1613,7 @@ async fn operation_commit_is_idempotent_but_rejects_id_collisions_across_authors
     );
     let current = document(&server, &token, &id).await;
     assert_eq!(current["version"], 3);
-    assert_eq!(current["content"]["text"], "oxperation");
+    assert_eq!(current["content"]["title"], "oxperation");
 }
 
 #[tokio::test]
@@ -1757,7 +1767,7 @@ async fn duplicate_file_snapshots_charge_one_retained_object_and_release_only_it
             201
         );
     }
-    let content = json!({"text":"small"});
+    let content = common::writer_snapshot(json!({"text":"small"}));
     assert_eq!(
         server
             .client

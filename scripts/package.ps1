@@ -35,10 +35,10 @@ try {
     $binary = Join-Path $binaryDirectory "syntra-server$extension"
     if (-not (Test-Path -LiteralPath $binary)) { throw "Missing server binary: $binary" }
     Copy-Item -LiteralPath $binary -Destination $staging
-    Copy-Item -LiteralPath config,migrations -Destination $staging -Recurse
+    Copy-Item -LiteralPath config -Destination $staging -Recurse
     Copy-Item -LiteralPath README.md,README_ZH.md,LICENSE-APACHE,LICENSE-MIT -Destination $staging
     @'
-Run from this directory so config/, migrations/ and static/ are available.
+Run from this directory so config/ and static/ are available.
 For production set SYNTRA_ENV=production and JWT_SECRET to a random secret
 of at least 32 bytes; configure writable database and storage paths in config/.
 Start ./syntra-server (syntra-server.exe on Windows), then open its bind address.

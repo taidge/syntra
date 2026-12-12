@@ -46,11 +46,7 @@ pub async fn snapshot_after(
     else {
         return Ok(None);
     };
-    let content = content
-        .map(|s| serde_json::from_str(&s))
-        .transpose()
-        .map_err(|e| AppError::Internal(format!("Invalid stored document: {e}")))?
-        .unwrap_or(Value::Null);
+    let content = super::persistence::stored_snapshot(content.as_deref())?;
     Ok(Some(Snapshot {
         content,
         version,
@@ -180,7 +176,6 @@ async fn commit_operation_inner(
         apply(&mut current.content, &current.kind, effect)?;
     }
     op.op_type = effects[0].clone();
-    validate_content(&current.kind, &current.content)?;
     op.base_version = version;
     let content = super::persistence::serialize_document(&current.content)?;
     let committed_version =
@@ -606,23 +601,6 @@ fn validate_operation_budget(op: &OpType) -> Result<(), AppError> {
     Ok(())
 }
 
-fn validate_content(kind: &str, value: &Value) -> Result<(), AppError> {
-    let result = match kind {
-        "writer" => {
-            serde_json::from_value::<syntra_doc_engine::WriterDocument>(value.clone()).map(|_| ())
-        }
-        "calc" => serde_json::from_value::<syntra_doc_engine::Workbook>(value.clone()).map(|_| ()),
-        "slides" => {
-            serde_json::from_value::<syntra_doc_engine::Presentation>(value.clone()).map(|_| ())
-        }
-        "whiteboard" => {
-            serde_json::from_value::<syntra_doc_engine::Whiteboard>(value.clone()).map(|_| ())
-        }
-        _ => return Err(AppError::Validation("Unknown document kind".into())),
-    };
-    result.map_err(|e| AppError::Validation(format!("Invalid document operation: {e}")))
-}
-
 fn conflict() -> AppError {
     AppError::Conflict(
         "Operation no longer matches current content; synchronize before retrying".into(),
@@ -1013,7 +991,7 @@ mod tests {
         };
         validate_operation_budget(&edit).unwrap();
         apply(&mut content, "writer", &edit).unwrap();
-        validate_content("writer", &content).unwrap();
+        super::super::persistence::validate_snapshot("writer", &content.to_string()).unwrap();
         let encoded = crate::services::persistence::serialize_document(&content).unwrap();
         assert!(encoded.len() > MAX_MESSAGE_BYTES);
         assert_eq!(content["title"], "Draft!");

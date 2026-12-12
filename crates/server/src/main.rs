@@ -190,23 +190,9 @@ async fn main() -> anyhow::Result<()> {
     // -----------------------------------------------------------------------
     // 5. Run the shared migration catalog in order
     // -----------------------------------------------------------------------
-    let mut migrations = Vec::new();
-    for filename in syntra_server::migrations::MIGRATION_FILES {
-        let migration_path = format!("migrations/{filename}");
-        let sql = tokio::fs::read_to_string(&migration_path)
-            .await
-            .with_context(|| format!("Could not read required migration file {migration_path}"))?;
-        migrations.push((migration_path, sql));
-    }
     let migration_started_at = std::time::Instant::now();
-    db.run_startup_migrations(move |conn| {
-        for (migration_path, sql) in migrations {
-            syntra_server::migrations::run_migration_file(conn, &migration_path, &sql)?;
-            tracing::info!("Migration applied: {migration_path}");
-        }
-        Ok(())
-    })
-    .await?;
+    db.run_startup_migrations(syntra_server::migrations::run)
+        .await?;
     tracing::info!(
         elapsed_ms = migration_started_at.elapsed().as_millis() as u64,
         "Startup database connection and migrations completed"

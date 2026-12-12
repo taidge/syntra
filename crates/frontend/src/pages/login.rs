@@ -1,6 +1,6 @@
 use crate::{
     components::ui::*,
-    state::{self, AuthResponseData, AuthState, LoginRequest, UserInfo},
+    state::{self, AuthResponse, AuthState, LoginRequest},
 };
 use glory::prelude::*;
 
@@ -31,18 +31,9 @@ fn submit(
         totp_code: (!code.get().trim().is_empty()).then(|| code.get().trim().to_string()),
     };
     let _ = scope.spawn(async move {
-        match state::api_post::<AuthResponseData, _>("/auth/login", &body, "").await {
+        match state::api_post::<AuthResponse, _>("/auth/login", &body, "").await {
             Ok(response) => {
-                let next = AuthState {
-                    token: Some(response.token),
-                    user: Some(UserInfo {
-                        id: response.user.id,
-                        username: response.user.username,
-                        email: response.user.email,
-                        display_name: response.user.display_name,
-                        role: response.user.role,
-                    }),
-                };
+                let next = AuthState::from(response);
                 state::persist_auth_state(&next);
                 set(auth, next);
                 go("/dashboard");

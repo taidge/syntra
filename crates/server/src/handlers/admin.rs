@@ -55,10 +55,7 @@ pub async fn get_stats(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -127,10 +124,7 @@ pub async fn list_users(req: &mut Request, depot: &mut Depot, res: &mut Response
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -186,10 +180,7 @@ pub async fn list_users(req: &mut Request, depot: &mut Depot, res: &mut Response
             res.render(Json(ApiResponse::ok(user_list)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -213,10 +204,7 @@ pub async fn get_activity(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -270,10 +258,7 @@ pub async fn get_activity(req: &mut Request, depot: &mut Depot, res: &mut Respon
             res.render(Json(ApiResponse::ok(logs)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -333,10 +318,7 @@ pub async fn update_user(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -429,10 +411,7 @@ pub async fn update_user(req: &mut Request, depot: &mut Depot, res: &mut Respons
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -453,10 +432,7 @@ pub async fn force_logout_user(req: &mut Request, depot: &mut Depot, res: &mut R
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -472,10 +448,7 @@ pub async fn force_logout_user(req: &mut Request, depot: &mut Depot, res: &mut R
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -498,10 +471,7 @@ pub async fn disable_user(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -544,10 +514,7 @@ pub async fn disable_user(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -568,10 +535,7 @@ pub async fn activate_user(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -596,10 +560,7 @@ pub async fn activate_user(req: &mut Request, depot: &mut Depot, res: &mut Respo
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -619,10 +580,7 @@ pub async fn list_disabled_users(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -677,10 +635,7 @@ pub async fn list_disabled_users(depot: &mut Depot, res: &mut Response) {
             res.render(Json(ApiResponse::ok(user_list)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -700,10 +655,7 @@ pub async fn user_status_stats(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -776,10 +728,7 @@ pub async fn import_users(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };

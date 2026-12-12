@@ -73,3 +73,13 @@ pub mod webhooks;
 pub mod wopi;
 pub mod ws;
 pub mod ws_notifications;
+
+/// Keep the transport status and the JSON error code in sync.
+fn render_error(res: &mut salvo::prelude::Response, error: syntra_core::AppError) {
+    use salvo::prelude::{Json, StatusCode};
+    let response = error.to_response();
+    res.status_code(
+        StatusCode::from_u16(response.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    res.render(Json(syntra_core::dto::ApiResponse::<()>::err(response)));
+}

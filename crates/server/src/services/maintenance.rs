@@ -679,7 +679,7 @@ mod tests {
         let owner = Uuid::new_v4().to_string();
         let user = owner.clone();
         db.run_startup_migrations(move |conn| {
-            crate::migrations::run_directory(conn,&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"))?;
+            crate::migrations::run(conn)?;
             diesel::sql_query("INSERT INTO users(id,username,email,password_hash) VALUES (?,'maintainer','maintenance@test.invalid','test')").bind::<Text,_>(user).execute(conn)?;
             Ok(())
         }).await.unwrap();
@@ -1980,14 +1980,7 @@ mod tests {
             .unwrap();
         persistence::drain_storage_gc(&db, &storage).await.unwrap();
         for _ in 0..2 {
-            db.run(|conn| {
-                crate::migrations::run_directory(
-                    conn,
-                    &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
-                )
-            })
-            .await
-            .unwrap();
+            db.run(crate::migrations::run).await.unwrap();
         }
         assert_eq!(
             storage.read_file(&current).await.unwrap(),
@@ -2003,7 +1996,7 @@ mod tests {
         let second = DbPool::test_pool(&temp.path().join("backup.db"), 2);
         let actor = owner.clone();
         second.run(move|conn|{
-            crate::migrations::run_directory(conn,&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")).unwrap();
+            crate::migrations::run(conn).unwrap();
             diesel::sql_query("INSERT INTO users(id,username,email,password_hash) VALUES (?,'backup','backup@test.invalid','test')").bind::<Text,_>(actor).execute(conn)?;Ok::<_,AppError>(())
         }).await.unwrap();
         let root = temp.path().join("files");

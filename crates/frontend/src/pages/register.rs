@@ -1,6 +1,6 @@
 use crate::{
     components::ui::*,
-    state::{self, AuthResponseData, AuthState, RegisterRequest, UserInfo},
+    state::{self, AuthResponse, AuthState, RegisterRequest},
 };
 use glory::prelude::*;
 
@@ -55,18 +55,9 @@ fn submit(weak: &glory::ui::WeakScope, form: Registration) {
         password: password.get(),
     };
     let _ = scope.spawn(async move {
-        match state::api_post::<AuthResponseData, _>("/auth/register", &body, "").await {
+        match state::api_post::<AuthResponse, _>("/auth/register", &body, "").await {
             Ok(response) => {
-                let next = AuthState {
-                    token: Some(response.token),
-                    user: Some(UserInfo {
-                        id: response.user.id,
-                        username: response.user.username,
-                        email: response.user.email,
-                        display_name: response.user.display_name,
-                        role: response.user.role,
-                    }),
-                };
+                let next = AuthState::from(response);
                 state::persist_auth_state(&next);
                 set(auth, next);
                 go("/dashboard");

@@ -149,7 +149,6 @@ syntra/
 │   ├── doc-engine/             # 文档模型（Writer、Calc、Slides、Whiteboard）
 │   ├── collab/                 # 实时协作引擎（CRDT/OT）
 │   └── export/                 # 导出/导入（HTML、Markdown、CSV 等）
-├── migrations/                 # SQL 数据库迁移
 ├── config/                     # 配置文件（default.toml、production.toml）
 ├── static/                     # 静态资源
 ├── docker/                     # Dockerfile + docker-compose.yml
@@ -195,7 +194,7 @@ Office 导入导出使用标准格式解析；原生自定义部件的无损往�
 保存与版本恢复必须携带 expected_version；冲突返回 409。分块上传必须携带从 1 开始的 chunk_index。
 这套协作机制不提供离线 CRDT 合并。
 
-使用 pwsh ./scripts/package.ps1 生成包含服务器、配置示例、迁移与浏览器资源的完整 ZIP 分发包，路径位于 metadata 返回的 target_directory/dist。
+使用 pwsh ./scripts/package.ps1 生成包含服务器、配置示例与浏览器资源的完整 ZIP 分发包，路径位于 metadata 返回的 target_directory/dist。
 使用 pwsh ./scripts/test-package.ps1 -BrowserTests 从无源码目录验证 ZIP，包括登录、保存及进程重启后的恢复。
 安装 e2e 依赖与 Playwright Chromium 后，使用 pwsh ./scripts/test-e2e.ps1 运行完整 HTTP 和浏览器套件。每次运行在 workspace 的 target 目录下使用独立数据库、存储与回环端口。
 
@@ -401,9 +400,7 @@ cargo clippy --locked --workspace --all-targets --no-deps --features syntra-fron
 
 ### 数据库迁移
 
-迁移在服务器启动时自动运行。迁移文件位于 `migrations/` 目录：
-
-- `001_init.sql` — 初始表结构（users、files、documents、versions、shares、comments、notifications、activity_logs）
+服务器内嵌[基线结构](crates/server/src/baseline.sql)，启动时在同一事务内执行并登记尚未应用的[迁移批次](crates/server/src/migrations.rs)。新增批次时保留已发布 SQL 原文。升级前请备份未登记版本的数据库。只有结构完全匹配时才会自动登记，较旧的数据库需要将数据导入新库。
 
 ## 架构设计
 

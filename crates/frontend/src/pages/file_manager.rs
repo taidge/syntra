@@ -394,6 +394,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                         let body = CreateFolderRequest {
                             name: folder_name.get(),
                             parent_id: parent.get(),
+                            room_id: None,
                         };
                         let weak = scope.downgrade();
                         let _ = scope.spawn(async move {
@@ -810,13 +811,7 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                                     open,
                                     text().class("file-size").content(metadata),
                                     text().class("file-modified").content(row_scope.bond(
-                                        move || {
-                                            item.get()
-                                                .updated_at
-                                                .get(..10)
-                                                .unwrap_or(&item.get().updated_at)
-                                                .to_owned()
-                                        },
+                                        move || item.get().updated_at.date_naive().to_string(),
                                     )),
                                     row().class("file-actions").fill((
                                         icon_button(

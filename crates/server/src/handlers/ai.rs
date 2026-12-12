@@ -78,7 +78,7 @@ pub async fn assist(req: &mut Request, depot: &mut Depot, res: &mut Response) {
                 render_error(
                     res,
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    AppError::Database(error.to_string()),
+                    AppError::database(error),
                 );
                 return;
             }
@@ -109,7 +109,7 @@ pub async fn assist(req: &mut Request, depot: &mut Depot, res: &mut Response) {
                 render_error(
                     res,
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    AppError::Database(error.to_string()),
+                    AppError::database(error),
                 );
                 return;
             }

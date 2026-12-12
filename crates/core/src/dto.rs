@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ErrorResponse;
-use crate::models::{DocumentType, NotificationType, RoomType, SharePermission, UserRole};
+use crate::types::{DocumentType, NotificationType, RoomType, SharePermission, UserRole};
 
 // ---------------------------------------------------------------------------
 // Auth
@@ -53,7 +53,7 @@ pub struct AuthResponse {
 // ---------------------------------------------------------------------------
 
 /// Public-facing user profile (no sensitive fields like `password_hash`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserProfile {
     pub id: Uuid,
     pub username: String,
@@ -91,7 +91,7 @@ pub struct MoveFileRequest {
 }
 
 /// Enriched file metadata returned by the API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileResponse {
     pub id: Uuid,
     pub name: String,
@@ -107,6 +107,14 @@ pub struct FileResponse {
     /// Number of active shares for this file
     pub shared_with_count: u32,
     pub document_id: Option<Uuid>,
+}
+
+/// Recent files extend the regular file metadata with this user's last open time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentFileResponse {
+    #[serde(flatten)]
+    pub file: FileResponse,
+    pub accessed_at: Option<DateTime<Utc>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -840,7 +848,7 @@ pub struct PaginationParams {
 
 /// Uniform JSON envelope used for all API responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiResponse<T: Serialize> {
+pub struct ApiResponse<T> {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<T>,
@@ -848,7 +856,7 @@ pub struct ApiResponse<T: Serialize> {
     pub error: Option<ErrorResponse>,
 }
 
-impl<T: Serialize> ApiResponse<T> {
+impl<T> ApiResponse<T> {
     /// Create a successful response wrapping `data`.
     pub fn ok(data: T) -> Self {
         Self {

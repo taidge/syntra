@@ -26,15 +26,36 @@ use syntra_core::schema::{
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use uuid::Uuid;
 
-/// The stored snapshot has the same byte limit regardless of the incoming frame size.
-pub(crate) fn serialize_document(content: &serde_json::Value) -> Result<String, AppError> {
-    let content =
-        serde_json::to_string(content).map_err(|error| AppError::Validation(error.to_string()))?;
-    if content.len() > syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES {
+/// Never turn a missing or corrupt stored snapshot into an empty editor.
+pub(crate) fn stored_snapshot(raw: Option<&str>) -> Result<serde_json::Value, AppError> {
+    let value: serde_json::Value = serde_json::from_str(
+        raw.ok_or_else(|| AppError::Internal("Missing document snapshot".into()))?,
+    )
+    .map_err(|e| AppError::Internal(format!("Invalid stored document: {e}")))?;
+    if !value.is_object() {
+        return Err(AppError::Internal("Invalid document snapshot".into()));
+    }
+    Ok(value)
+}
+
+fn check_size(raw: &str) -> Result<(), AppError> {
+    if raw.len() > syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES {
         return Err(AppError::QuotaExceeded(
             "Document content exceeds 20 MiB".into(),
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_snapshot(kind: &str, raw: &str) -> Result<(), AppError> {
+    check_size(raw)?;
+    syntra_doc_engine::validate_snapshot(kind, raw).map_err(AppError::Validation)
+}
+
+pub(crate) fn serialize_document(content: &serde_json::Value) -> Result<String, AppError> {
+    let content =
+        serde_json::to_string(content).map_err(|error| AppError::Validation(error.to_string()))?;
+    check_size(&content)?;
     Ok(content)
 }
 
@@ -727,6 +748,15 @@ async fn drain_storage_gc_page_observed(
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CommitSource {
+    Rest,
+    Restore,
+    Wopi,
+    Collaboration,
+}
+
 pub async fn commit_document(
     db: &DbPool,
     storage: &StorageBackend,
@@ -737,6 +767,7 @@ pub async fn commit_document(
     label: Option<String>,
 ) -> Result<i32, AppError> {
     commit_document_inner(
+        CommitSource::Rest,
         db,
         storage,
         document_id,
@@ -766,6 +797,7 @@ pub async fn commit_document_with_credential(
     committed: oneshot::Sender<i32>,
 ) -> Result<i32, AppError> {
     commit_document_inner(
+        CommitSource::Rest,
         db,
         storage,
         document_id,
@@ -800,6 +832,7 @@ pub async fn restore_document_with_credential(
     credential: &crate::middleware::auth::AuthenticatedCredential,
 ) -> Result<i32, AppError> {
     commit_document_inner(
+        CommitSource::Restore,
         db,
         storage,
         document_id,
@@ -857,6 +890,7 @@ pub async fn commit_document_with_lock(
     token: Option<String>,
 ) -> Result<i32, AppError> {
     commit_document_inner(
+        CommitSource::Wopi,
         db,
         storage,
         document_id,
@@ -887,6 +921,7 @@ pub async fn commit_document_with_wopi_authorization(
     authorization: &super::wopi_sessions::WopiWriteAuthorization,
 ) -> Result<i32, AppError> {
     commit_document_inner(
+        CommitSource::Wopi,
         db,
         storage,
         document_id,
@@ -1027,6 +1062,7 @@ pub async fn commit_document_operation_with_request(
     request_hash: &str,
 ) -> Result<i32, AppError> {
     commit_document_inner(
+        CommitSource::Collaboration,
         db,
         storage,
         document,
@@ -1096,6 +1132,7 @@ pub async fn commit_document_operation_with_effects_and_credential(
         ));
     }
     commit_document_inner(
+        CommitSource::Collaboration,
         db,
         storage,
         document,
@@ -1120,6 +1157,7 @@ pub async fn commit_document_operation_with_effects_and_credential(
 
 #[allow(clippy::too_many_arguments)]
 async fn commit_document_inner(
+    source: CommitSource,
     db: &DbPool,
     storage: &StorageBackend,
     document_id: &str,
@@ -1177,31 +1215,32 @@ async fn commit_document_inner(
             if let Some(credential) = &read_credential {
                 credential.validate(conn)?;
             }
-            let (version, file) = d::documents
+            let (version, kind, file) = d::documents
                 .inner_join(f::files.on(d::file_id.eq(f::id)))
                 .filter(d::id.eq(&read_id))
-                .select((d::version, File::as_select()))
-                .first::<(i32, File)>(conn)?;
+                .select((d::version, d::doc_type, File::as_select()))
+                .first::<(i32, String, File)>(conn)?;
             authorize(conn, &file, &read_user, "editor")?;
             if let (Some((client, counter)), Some(hash)) = (&read_client, &read_hash)
                 && let Some(version) =
                     check_operation_receipt(conn, &read_id, &read_user, client, *counter, hash)?
             {
-                return Ok((file, Some(version)));
+                return Ok((file, kind, Some(version)));
             }
             if version != expected_version {
                 return Err(AppError::Conflict(
                     "Document changed; reload before saving".into(),
                 ));
             }
-            Ok((file, None))
+            Ok((file, kind, None))
         })
     });
-    let (original, replayed_version): (File, Option<i32>) =
+    let (original, kind, replayed_version): (File, String, Option<i32>) =
         with_database_stage("document_preflight", preflight).await?;
     if let Some(version) = replayed_version {
         return Ok(version);
     }
+    validate_snapshot(&kind, &content)?;
     let owner = original
         .owner_id
         .parse()
@@ -1214,6 +1253,10 @@ async fn commit_document_inner(
         )
         .await?;
     let committed_path = new_path.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let event_db = db.clone();
+    let actor = user.clone();
+    let document = id.clone();
     let write = move |conn: &mut SqliteConnection| {
         observed_immediate_transaction::<_, AppError>(
             conn,
@@ -1231,10 +1274,10 @@ async fn commit_document_inner(
                         check_operation_receipt(conn, &id, &user, client, *counter, hash)?
                 {
                     enqueue_gc(conn, &committed_path)?;
-                    return Ok(version);
+                    return Ok((version, false));
                 }
 
-                if current.version != expected_version {
+                if current.doc_type != kind || current.version != expected_version {
                     return Err(AppError::Conflict(
                         "Document changed; reload before saving".into(),
                     ));
@@ -1347,11 +1390,20 @@ async fn commit_document_inner(
                         ));
                     }
                 }
-                Ok(next)
+                Ok((next, true))
             },
         )
     };
-    let commit = commit_blob_observed(db, new_path, write, move |version| {
+    let commit = commit_blob_observed(db, new_path, write, move |(version, fresh)| {
+        if *fresh {
+            let version = *version;
+            runtime.spawn(async move {
+                let payload = serde_json::json!({
+                    "id":document, "version":version, "actor_id":actor, "source":source
+                });
+                super::WebhookService::fire_event(&event_db, "document.updated", &payload).await;
+            });
+        }
         if let Some(committed) = committed {
             // Notify after the transaction completes even if its async caller timed out.
             let _ = committed.send(*version);
@@ -1359,7 +1411,7 @@ async fn commit_document_inner(
     });
     let result = with_database_stage("document_metadata_commit", commit).await;
     request_gc(db, storage);
-    result
+    result.map(|(version, _)| version)
 }
 
 pub async fn acquire_file_lock(
@@ -1523,10 +1575,7 @@ mod tests {
         )
         .unwrap();
         db.run_startup_migrations(|conn| {
-            crate::migrations::run_directory(
-                conn,
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
-            )?;
+            crate::migrations::run(conn)?;
             Ok(())
         })
         .await
@@ -1702,10 +1751,7 @@ mod tests {
         .unwrap();
         let candidate = "candidate";
         db.run_startup_migrations(move |conn| {
-            crate::migrations::run_directory(
-                conn,
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
-            )?;
+            crate::migrations::run(conn)?;
             diesel::sql_query("CREATE TABLE commit_fixture(version INTEGER NOT NULL)")
                 .execute(conn)?;
             super::super::maintenance::prepare_attachment(conn, candidate)?;

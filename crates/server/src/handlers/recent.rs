@@ -3,7 +3,7 @@ use diesel::sql_types::{Nullable, Text};
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 use serde::Serialize;
-use syntra_core::dto::{ApiResponse, FileResponse};
+use syntra_core::dto::{ApiResponse, RecentFileResponse};
 use syntra_core::error::AppError;
 use syntra_core::schema::recent_files::dsl as rf;
 use uuid::Uuid;
@@ -36,13 +36,6 @@ struct RecentRow {
     accessed_at: Option<String>,
 }
 
-#[derive(Serialize)]
-struct RecentFileResponse {
-    #[serde(flatten)]
-    file: FileResponse,
-    accessed_at: Option<String>,
-}
-
 #[handler]
 pub async fn list_recent(depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
@@ -61,7 +54,7 @@ pub async fn list_recent(depot: &mut Depot, res: &mut Response) {
             .into_iter()
             .map(|row| RecentFileResponse {
                 file: row.file.into_response(),
-                accessed_at: row.accessed_at,
+                accessed_at: row.accessed_at.and_then(|time| time.parse().ok()),
             })
             .collect::<Vec<_>>())
     }

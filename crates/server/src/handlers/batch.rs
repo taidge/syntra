@@ -1,3 +1,4 @@
+use super::render_error;
 use std::io::{Cursor, Write as IoWrite};
 
 use chrono::Utc;
@@ -19,13 +20,6 @@ use syntra_core::schema::tags::dsl as t;
 use crate::handlers::access::{load_accessible_file, load_accessible_target_folder};
 use crate::middleware::auth::get_user_id;
 use crate::services::StorageService;
-
-fn render_error(res: &mut Response, error: AppError) {
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
-}
 
 // ---------------------------------------------------------------------------
 // Request payloads
@@ -216,10 +210,7 @@ pub async fn batch_move(req: &mut Request, depot: &mut Depot, res: &mut Response
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -347,10 +338,7 @@ pub async fn batch_tag(req: &mut Request, depot: &mut Depot, res: &mut Response)
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -373,10 +361,7 @@ pub async fn batch_tag(req: &mut Request, depot: &mut Depot, res: &mut Response)
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     }
@@ -509,10 +494,7 @@ pub async fn batch_download(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -755,10 +737,7 @@ pub async fn batch_duplicate(req: &mut Request, depot: &mut Depot, res: &mut Res
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };

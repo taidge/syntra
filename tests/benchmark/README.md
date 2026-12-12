@@ -44,6 +44,27 @@ descriptive result from the earlier release binary, with its exact SHA256. It
 does not validate subsequent changes, and its host background load was not
 controlled. The raw artifact path identifies the complete original sample set.
 
+## Same-document collaboration
+
+```powershell
+cargo test --locked --release -p syntra-server --test messaging_regressions same_document_fanout -- --ignored --nocapture --test-threads=1
+```
+
+One REST writer saves a 128 KiB ASCII payload followed by a four-digit sequence
+number to a single Writer document. Eight authenticated loopback WebSockets
+share the same account. Seven read each update concurrently. The eighth drains
+every five commits. After five warmups the test measures 30 saves. The payload
+hash excludes the counter and generated document IDs.
+
+The JSON p95 covers each CAS request through receipt by all seven fast sockets.
+Slow drain timing starts after the fast readers finish. Maximum observed lag
+counts committed versions ahead of a received slow frame. Version skips count
+coalesced intermediate revisions. Neither metric measures internal channel
+overflow. All readers must reach the latest durable version and content at each
+burst boundary. The test reports partial counts and fails on the first measured
+transport or validation error. Peak RSS includes server, clients and test setup
+in the same process. Run each scenario separately on an otherwise idle host.
+
 ## Formula work and sparse XLSX export
 
 ```powershell

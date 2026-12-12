@@ -634,9 +634,7 @@ mod tests {
                         let queued = observe_database_operation(|| {
                             runtime.spawn_blocking(move || executed.send(()).unwrap())
                         });
-                        queued
-                            .await
-                            .map_err(|error| AppError::Database(error.to_string()))
+                        queued.await.map_err(AppError::database)
                     })
                     .await
                     .unwrap_err();

@@ -1,4 +1,9 @@
 use serde::{Deserialize, Serialize};
+use syntra_core::dto::ApiResponse;
+pub use syntra_core::dto::{
+    AuthResponse, CreateFolderRequest, FileResponse, LoginRequest, RecentFileResponse,
+    RegisterRequest, UserProfile,
+};
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -22,89 +27,23 @@ pub struct UserInfo {
     pub username: String,
     pub email: String,
     pub display_name: Option<String>,
-    pub role: String,
+    pub role: syntra_core::types::UserRole,
 }
 
-// ---------------------------------------------------------------------------
-// DTO types (mirroring server-side syntra_core::dto for JSON de/serialization)
-// ---------------------------------------------------------------------------
-
-/// Envelope used by the backend for all JSON responses.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct ApiResponse<T> {
-    pub success: bool,
-    pub data: Option<T>,
-    pub error: Option<ErrorBody>,
-}
-
-/// Error details returned inside an `ApiResponse`.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct ErrorBody {
-    pub code: u16,
-    pub message: String,
-    pub details: Option<String>,
-}
-
-/// Request body for `POST /auth/login`.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct LoginRequest {
-    pub email: String,
-    pub password: String,
-    pub totp_code: Option<String>,
-}
-
-/// Request body for `POST /auth/register`.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct RegisterRequest {
-    pub username: String,
-    pub email: String,
-    pub password: String,
-}
-
-/// Successful auth response (login or register).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct AuthResponseData {
-    pub token: String,
-    pub user: UserProfile,
-}
-
-/// Public-facing user profile returned by the backend.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct UserProfile {
-    pub id: Uuid,
-    pub username: String,
-    pub email: String,
-    pub display_name: Option<String>,
-    pub avatar_url: Option<String>,
-    pub role: String,
-    pub storage_used: i64,
-    pub storage_quota: i64,
-}
-
-/// Request body for `POST /folders`.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct CreateFolderRequest {
-    pub name: String,
-    pub parent_id: Option<Uuid>,
-}
-
-/// File/folder metadata returned by the backend.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct FileResponse {
-    pub id: Uuid,
-    pub name: String,
-    pub mime_type: Option<String>,
-    pub size: i64,
-    pub owner_id: Uuid,
-    pub parent_id: Option<Uuid>,
-    pub is_folder: bool,
-    pub is_trashed: bool,
-    pub trashed_at: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-    pub shared_with_count: u32,
-    pub document_id: Option<Uuid>,
-    pub accessed_at: Option<String>,
+impl From<AuthResponse> for AuthState {
+    fn from(response: AuthResponse) -> Self {
+        let user = response.user;
+        Self {
+            token: Some(response.token),
+            user: Some(UserInfo {
+                id: user.id,
+                username: user.username,
+                email: user.email,
+                display_name: user.display_name,
+                role: user.role,
+            }),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -594,4 +533,68 @@ pub async fn upload_file(
     }
 
     unwrap_envelope(&text)
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use syntra_core::types::UserRole;
+
+    #[test]
+    fn authentication_envelope_projects_to_browser_session() {
+        let response = ApiResponse::ok(AuthResponse {
+            token: "session".into(),
+            user: UserProfile {
+                id: Uuid::nil(),
+                username: "reader".into(),
+                email: "reader@example.test".into(),
+                display_name: None,
+                avatar_url: None,
+                role: UserRole::Viewer,
+                storage_used: 10,
+                storage_quota: 100,
+            },
+        });
+        let body = serde_json::to_string(&response).unwrap();
+        let session = AuthState::from(unwrap_envelope::<AuthResponse>(&body).unwrap());
+        let cached = serde_json::to_value(&session).unwrap();
+        assert_eq!(cached["token"], "session");
+        assert_eq!(cached["user"]["role"], "viewer");
+        assert!(cached["user"].get("storage_quota").is_none());
+        assert_eq!(
+            serde_json::from_value::<AuthState>(cached).unwrap(),
+            session
+        );
+    }
+
+    #[test]
+    fn recent_file_envelope_keeps_flat_metadata_and_utc_times() {
+        let updated = "2026-12-12T23:59:59.123Z".parse().unwrap();
+        let recent = RecentFileResponse {
+            file: FileResponse {
+                id: Uuid::from_u128(1),
+                name: "Example".into(),
+                mime_type: None,
+                size: 1024,
+                owner_id: Uuid::from_u128(2),
+                parent_id: None,
+                is_folder: false,
+                is_trashed: false,
+                trashed_at: None,
+                created_at: updated,
+                updated_at: updated,
+                shared_with_count: 1,
+                document_id: Some(Uuid::from_u128(3)),
+            },
+            accessed_at: Some(updated),
+        };
+        let body = serde_json::to_string(&ApiResponse::ok(&recent)).unwrap();
+        let file: FileResponse = unwrap_envelope(&body).unwrap();
+        assert_eq!(file.updated_at.date_naive().to_string(), "2026-12-12");
+        assert_eq!(file, recent.file);
+        assert_eq!(
+            unwrap_envelope::<RecentFileResponse>(&body).unwrap(),
+            recent
+        );
+    }
 }

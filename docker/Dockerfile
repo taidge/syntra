@@ -28,7 +28,6 @@ WORKDIR /app
 COPY --from=builder /app/distribution/syntra-server /app/syntra-server
 COPY --from=web-assets /web-assets/ /app/static/
 COPY config/ /app/config/
-COPY migrations/ /app/migrations/
 ENV RUST_LOG=info SYNTRA_ENV=production
 USER syntra
 EXPOSE 8080

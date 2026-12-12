@@ -117,7 +117,6 @@ def main():
     binary = instance / source.name
     shutil.copy2(source, binary)
     shutil.copytree(root / "config", instance / "config")
-    shutil.copytree(root / "migrations", instance / "migrations")
     (instance / "config" / "development.toml").write_text(
         '[server]\nhost="127.0.0.1"\n[rate_limit]\nenabled=false\n[ai]\nenabled=false\n'
         '[storage]\nbackend="local"\nbase_path="data/files"\n', encoding="utf-8")

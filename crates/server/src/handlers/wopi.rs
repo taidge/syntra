@@ -228,7 +228,7 @@ async fn load_active_lock(
         .first::<FileLock>(conn)
         .await
         .optional()
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(AppError::database)?;
 
     if let Some(lock) = lock {
         let is_expired = DateTime::parse_from_rfc3339(&lock.expires_at)
@@ -363,7 +363,7 @@ async fn read_file_bytes(
                 .first::<Option<String>>(conn)
                 .await
                 .optional()
-                .map_err(|e| AppError::Database(e.to_string()))?;
+                .map_err(AppError::database)?;
 
             if let Some(Some(content)) = document_content {
                 Ok(content.into_bytes())
@@ -401,10 +401,10 @@ async fn save_file_bytes(
         let content = std::str::from_utf8(data)
             .map_err(|_| AppError::Validation("Linked document content must be UTF-8".into()))?
             .to_owned();
-        let _: serde_json::Value = serde_json::from_str(&content).map_err(|_| {
+        let snapshot: serde_json::Value = serde_json::from_str(&content).map_err(|_| {
             AppError::Validation("Linked document content must be valid JSON".into())
         })?;
-        return crate::services::persistence::commit_document_with_wopi_authorization(
+        let version = crate::services::persistence::commit_document_with_wopi_authorization(
             &state.db,
             &state.storage,
             &document_id,
@@ -415,8 +415,14 @@ async fn save_file_bytes(
             Some(lock_token.to_owned()),
             &authorization,
         )
-        .await
-        .map(|version| version.to_string());
+        .await?;
+        if let Ok(id) = document_id.parse() {
+            state
+                .collab
+                .publish_snapshot(id, snapshot, version as u64)
+                .await;
+        }
+        return Ok(version.to_string());
     }
 
     let owner_uuid = file_row
@@ -506,7 +512,7 @@ async fn sibling_exists(
         .get_result::<i64>(conn)
         .await
         .map(|count| count > 0)
-        .map_err(|e| AppError::Database(e.to_string()))
+        .map_err(AppError::database)
 }
 
 fn sibling_exists_sync(
@@ -937,7 +943,7 @@ pub async fn check_file_info(req: &mut Request, depot: &mut Depot, res: &mut Res
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_wopi_error(res, AppError::Database(e.to_string()));
+            render_wopi_error(res, AppError::database(e));
             return;
         }
     };
@@ -1038,7 +1044,7 @@ pub async fn get_file_contents(req: &mut Request, depot: &mut Depot, res: &mut R
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_wopi_error(res, AppError::Database(e.to_string()));
+            render_wopi_error(res, AppError::database(e));
             return;
         }
     };
@@ -1104,7 +1110,7 @@ pub async fn put_file_contents(req: &mut Request, depot: &mut Depot, res: &mut R
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_wopi_error(res, AppError::Database(e.to_string()));
+            render_wopi_error(res, AppError::database(e));
             return;
         }
     };
@@ -1204,7 +1210,7 @@ pub async fn wopi_file_operation(req: &mut Request, depot: &mut Depot, res: &mut
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_wopi_error(res, AppError::Database(e.to_string()));
+            render_wopi_error(res, AppError::database(e));
             return;
         }
     };
@@ -1324,7 +1330,7 @@ pub async fn wopi_file_operation(req: &mut Request, depot: &mut Depot, res: &mut
             let existing_target = match target_query.first::<File>(&mut conn).await.optional() {
                 Ok(target) => target,
                 Err(e) => {
-                    render_wopi_error(res, AppError::Database(e.to_string()));
+                    render_wopi_error(res, AppError::database(e));
                     return;
                 }
             };

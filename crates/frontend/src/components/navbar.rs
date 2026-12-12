@@ -45,7 +45,11 @@ pub(crate) fn navbar_with_query(
             anchor(crate::i18n::t("nav.dashboard"), "/dashboard").class("navbar-item"),
             anchor(crate::i18n::t("nav.files"), "/files").class("navbar-item"),
             when(
-                scope.bond(move || auth.get().user.is_some_and(|user| user.role == "admin")),
+                scope.bond(move || {
+                    auth.get()
+                        .user
+                        .is_some_and(|user| user.role == syntra_core::types::UserRole::Admin)
+                }),
                 || anchor(crate::i18n::t("nav.admin"), "/admin").class("navbar-item"),
             ),
         )),

@@ -50,14 +50,9 @@ impl LimitedServer {
         std::fs::create_dir(&config.storage.base_path).unwrap();
         let operation_timeout = Duration::from_millis(config.database.operation_timeout_ms);
         let db = DbPool::connect(&config.database).unwrap();
-        db.run_startup_migrations(|conn| {
-            syntra_server::migrations::run_directory(
-                conn,
-                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
-            )
-        })
-        .await
-        .unwrap();
+        db.run_startup_migrations(syntra_server::migrations::run)
+            .await
+            .unwrap();
         let storage = Arc::new(StorageBackend::from_config(&config.storage).unwrap());
         storage.attach_database(db.clone()).unwrap();
         let state = Arc::new(AppState {

@@ -17,6 +17,7 @@ ssr = ["glory/ssr"]
 
 [dependencies]
 form_urlencoded = "1"
+syntra-core = { path = "../core", default-features = false }
 syntra-doc-engine = { path = "../doc-engine" }
 glory = { workspace = true }
 kartis = { workspace = true }

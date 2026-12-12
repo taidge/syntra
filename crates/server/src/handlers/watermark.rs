@@ -31,10 +31,7 @@ pub async fn get_watermark(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -68,10 +65,7 @@ pub async fn get_watermark(depot: &mut Depot, res: &mut Response) {
             }))));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -128,10 +122,7 @@ pub async fn update_watermark(req: &mut Request, depot: &mut Depot, res: &mut Re
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -162,10 +153,7 @@ pub async fn update_watermark(req: &mut Request, depot: &mut Depot, res: &mut Re
                 .execute(&mut conn)
                 .await
             {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                res.render(Json(ApiResponse::<()>::err(
-                    AppError::Database(e.to_string()).to_response(),
-                )));
+                super::render_error(res, AppError::database(e));
                 return;
             }
 
@@ -199,10 +187,7 @@ pub async fn update_watermark(req: &mut Request, depot: &mut Depot, res: &mut Re
                 .execute(&mut conn)
                 .await
             {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                res.render(Json(ApiResponse::<()>::err(
-                    AppError::Database(e.to_string()).to_response(),
-                )));
+                super::render_error(res, AppError::database(e));
                 return;
             }
 
@@ -219,10 +204,7 @@ pub async fn update_watermark(req: &mut Request, depot: &mut Depot, res: &mut Re
             }))));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -258,10 +240,7 @@ pub async fn disable_watermark(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -283,10 +262,7 @@ pub async fn disable_watermark(depot: &mut Depot, res: &mut Response) {
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }

@@ -130,7 +130,7 @@ impl Instrumentation for SqliteObservation {
             }
             InstrumentationEvent::FinishQuery { error, .. } => {
                 let elapsed = self.query_started.take().map(|started| started.elapsed());
-                let app_error = error.map(|error| AppError::Database(error.to_string()));
+                let app_error = error.map(|error| AppError::database(error.to_string()));
                 let error_cause = app_error.as_ref().map(telemetry::database_cause);
                 observe_statement(|observation, operation| {
                     if let Some(elapsed) = elapsed {
@@ -870,7 +870,7 @@ impl GetConnection for Database {
                     .fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
-                observation.record_pressure(&AppError::Database(error.to_string()));
+                observation.record_pressure(&AppError::database(error.to_string()));
             }
         }
         result
@@ -1083,7 +1083,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn operation_deadline_retains_capacity_even_when_cleanup_also_times_out() {
-        let (_directory, database) = single_slot(25);
+        // The channel keeps the worker blocked for both deadlines. Leave enough
+        // time for the independent replacement connection to open on a busy host.
+        let (_directory, database) = single_slot(250);
         let (started, running) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let (finished, completion) = oneshot::channel();
@@ -1447,12 +1449,8 @@ mod thread_migration_probe {
                 Duration::from_secs(3),
             )
             .unwrap();
-            let migrations =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
             database
-                .run_startup_migrations(move |connection| {
-                    crate::migrations::run_directory(connection, &migrations)
-                })
+                .run_startup_migrations(crate::migrations::run)
                 .await
                 .unwrap();
             // Keep each lease throughout the experiment. Its TEMP row is an
@@ -1727,10 +1725,7 @@ mod query_worker_regressions {
     async fn migrate(database: &Database) {
         database
             .run_startup_migrations(|connection| {
-                crate::migrations::run_directory(
-                    connection,
-                    &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
-                )?;
+                crate::migrations::run(connection)?;
                 connection.batch_execute(
                     "CREATE TABLE native_lifecycle_probe(value INTEGER NOT NULL);",
                 )?;

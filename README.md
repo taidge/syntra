@@ -149,7 +149,6 @@ syntra/
 │   ├── doc-engine/             # Document models (Writer, Calc, Slides, Whiteboard)
 │   ├── collab/                 # Real-time collaboration engine (CRDT/OT)
 │   └── export/                 # Export/import (HTML, Markdown, CSV, etc.)
-├── migrations/                 # SQL database migrations
 ├── config/                     # Configuration files (default.toml, production.toml)
 ├── static/                     # Static assets
 ├── docker/                     # Dockerfile + docker-compose.yml
@@ -195,7 +194,7 @@ External media is never fetched automatically. Embedded media is limited to 2 Mi
 Document saves and version restores require expected_version; conflicts return 409. Chunk uploads require an explicit chunk_index starting at 1.
 Collaboration does not provide offline CRDT merging.
 
-Run pwsh ./scripts/package.ps1 to generate a complete ZIP containing the server, configuration samples, migrations and browser assets under metadata's target_directory/dist.
+Run pwsh ./scripts/package.ps1 to generate a complete ZIP containing the server, configuration samples and browser assets under metadata's target_directory/dist.
 Run pwsh ./scripts/test-package.ps1 -BrowserTests to verify the ZIP from a source-free directory, including login, saving, and recovery after a process restart.
 Run pwsh ./scripts/test-e2e.ps1 for the full HTTP and browser suite after installing the e2e dependencies and Playwright Chromium. Each run uses its own database, storage and loopback port beneath the workspace target directory.
 
@@ -420,9 +419,7 @@ cargo clippy --locked --workspace --all-targets --no-deps --features syntra-fron
 
 ### Database Migrations
 
-Migrations run automatically on server startup. Migration files are in `migrations/`:
-
-- `001_init.sql` — Initial schema (users, files, documents, versions, shares, comments, notifications, activity_logs)
+The server embeds [the schema](crates/server/src/baseline.sql) and applies pending [migration batches](crates/server/src/migrations.rs) in one transaction at startup. Append new batches without editing published SQL. Back up unversioned databases before upgrading. Only an exact schema match is adopted automatically. Import older data into a new database.
 
 ## Architecture
 

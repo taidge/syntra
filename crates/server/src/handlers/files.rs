@@ -22,10 +22,7 @@ use crate::services::StorageService;
 
 fn render_error(res: &mut Response, error: AppError) {
     crate::middleware::request_observability::record_database_response("files", &error);
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
+    super::render_error(res, error);
 }
 
 // Destination-access failures retain the endpoint's established 403 contract;
@@ -74,7 +71,7 @@ pub async fn list_files(req: &mut Request, depot: &mut Depot, res: &mut Response
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -304,7 +301,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -570,6 +567,12 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                         })
                         .map(|value| (value, syntra_core::models::DocumentType::Slides)),
                 }
+                .and_then(|(value, kind)| {
+                    let raw = value.to_string();
+                    crate::services::persistence::validate_snapshot(kind.as_str(), &raw)
+                        .map_err(|error| error.to_string())?;
+                    Ok((value, kind, raw))
+                })
             })
             .await
             .map_err(|e| e.to_string())
@@ -577,7 +580,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
             Err(error) => Err(error.to_string()),
         };
         match parse_result {
-            Ok((content, doc_type)) => {
+            Ok((content, doc_type, raw)) => {
                 import_warnings = content
                     .pointer("/metadata/import_warnings")
                     .and_then(|value| value.as_array())
@@ -593,7 +596,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                     id: new_doc_id.to_string(),
                     file_id: file_id_val.to_string(),
                     doc_type: doc_type.as_str().to_owned(),
-                    content: Some(content.to_string()),
+                    content: Some(raw),
                     version: 1,
                     created_at: now.to_rfc3339(),
                     updated_at: now.to_rfc3339(),
@@ -704,7 +707,7 @@ pub async fn get_file(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -1031,7 +1034,7 @@ pub async fn download_file(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -1178,7 +1181,7 @@ pub async fn set_file_order(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };

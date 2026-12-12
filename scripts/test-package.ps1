@@ -402,7 +402,7 @@ try {
         Expand-SyntraSmokeArchive $taskArchive $taskPackage
         Assert-SyntraSmoke (-not (Test-Path -LiteralPath (Join-Path $taskPackage 'Cargo.toml')) -and -not (Test-Path -LiteralPath (Join-Path $taskPackage 'crates'))) 'Release ZIP unexpectedly contains an application source workspace.'
         $taskExecutable = Join-Path $taskPackage $(if ($IsWindows) { 'syntra-server.exe' } else { 'syntra-server' })
-        foreach ($required in @($taskExecutable, (Join-Path $taskPackage 'config/default.toml'), (Join-Path $taskPackage 'migrations/025_atomic_persistence.sql'), (Join-Path $taskPackage 'static/index.html'))) {
+        foreach ($required in @($taskExecutable, (Join-Path $taskPackage 'config/default.toml'), (Join-Path $taskPackage 'static/index.html'))) {
             Assert-SyntraSmoke (Test-Path -LiteralPath $required -PathType Leaf) "Required package file is missing: $required"
         }
         if (-not $IsWindows) {
@@ -419,7 +419,7 @@ try {
     if ($Image) {
         $uid = Invoke-SyntraSmokeDocker exec $taskContainer id -u
         Assert-SyntraSmoke ($uid -match '^[1-9][0-9]*$') 'The image must run as a non-root user.'
-        $null = Invoke-SyntraSmokeDocker exec $taskContainer sh -ec 'test ! -e /app/Cargo.toml && test ! -d /app/crates && test -x /app/syntra-server && test -f /app/config/production.toml && test -f /app/migrations/025_atomic_persistence.sql'
+        $null = Invoke-SyntraSmokeDocker exec $taskContainer sh -ec 'test ! -e /app/Cargo.toml && test ! -d /app/crates && test -x /app/syntra-server && test -f /app/config/production.toml'
     }
     $html = Assert-SyntraSmokeAsset '/' 'text/html'
     # '/' must match the index.html bytes shipped in this ZIP.

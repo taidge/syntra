@@ -89,7 +89,7 @@ pub fn Profile(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                 .map(|profile| match key {
                     "username" => profile.username.clone(),
                     "email" => profile.email.clone(),
-                    "role" => profile.role.clone(),
+                    "role" => profile.role.as_str().to_owned(),
                     _ => String::new(),
                 })
                 .unwrap_or_else(|| crate::i18n::t("common.loading"))

@@ -119,14 +119,9 @@ async fn fixture() -> (tempfile::TempDir, DbPool) {
         Duration::from_secs(3),
     )
     .unwrap();
-    db.run_startup_migrations(|conn| {
-        syntra_server::migrations::run_directory(
-            conn,
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations"),
-        )
-    })
-    .await
-    .unwrap();
+    db.run_startup_migrations(syntra_server::migrations::run)
+        .await
+        .unwrap();
     db.run(|conn| {
         conn.batch_execute("INSERT INTO users(id,username,email,password_hash) VALUES ('owner','owner','owner@example.invalid','fixture-only')")
     }).await.unwrap();
@@ -390,12 +385,7 @@ fn inspection_does_not_materialize_an_id_string_for_each_retained_row() {
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
     // Use the actual table and index, without pool scheduling in the measured
     // thread. These rows only exercise the synchronous catalog inspection.
-    conn.batch_execute(include_str!("../../../migrations/014_operation_log.sql"))
-        .unwrap();
-    conn.batch_execute(include_str!(
-        "../../../migrations/027_operation_history_retention.sql"
-    ))
-    .unwrap();
+    syntra_server::migrations::run(&mut conn).unwrap();
     conn.transaction::<_, diesel::result::Error, _>(|conn| {
         for (document, rows) in [("short", 16), ("large", MAX_HISTORY_ROWS + 1)] {
             for index in 0..rows {

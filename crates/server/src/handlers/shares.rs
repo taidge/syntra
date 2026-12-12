@@ -1,3 +1,4 @@
+use super::render_error;
 use chrono::Utc;
 use diesel::prelude::*;
 use horme::OptionalExtension;
@@ -21,13 +22,6 @@ async fn hash_share_password(password: &str) -> Result<String, AppError> {
         "Failed to hash share password",
     )
     .await
-}
-
-fn render_error(res: &mut Response, error: AppError) {
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
 }
 
 async fn authorize_share_management(
@@ -103,10 +97,7 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -300,10 +291,7 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
             res.render(Json(ApiResponse::ok(resp)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -331,10 +319,7 @@ pub async fn get_share(req: &mut Request, depot: &mut Depot, res: &mut Response)
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -399,10 +384,7 @@ pub async fn get_share(req: &mut Request, depot: &mut Depot, res: &mut Response)
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -471,10 +453,7 @@ pub async fn update_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -533,10 +512,7 @@ pub async fn update_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -564,10 +540,7 @@ pub async fn delete_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -593,10 +566,7 @@ pub async fn delete_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -624,10 +594,7 @@ pub async fn list_file_shares(req: &mut Request, depot: &mut Depot, res: &mut Re
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -694,10 +661,7 @@ pub async fn list_file_shares(req: &mut Request, depot: &mut Depot, res: &mut Re
             res.render(Json(ApiResponse::ok(share_list)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -726,10 +690,7 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -760,10 +721,7 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -816,10 +774,7 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            render_error(res, AppError::database(e));
             return;
         }
     };

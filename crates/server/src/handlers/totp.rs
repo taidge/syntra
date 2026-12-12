@@ -282,7 +282,7 @@ pub(crate) async fn verify_second_factor(
     ))
     .execute(conn)
     .await
-    .map_err(|e| AppError::Database(format!("Failed to consume backup code: {e}")))?;
+    .map_err(|e| AppError::database(e).with_database_context("Failed to consume backup code"))?;
     Ok(changed == 1)
 }
 
@@ -356,10 +356,7 @@ pub async fn setup_totp(req: &mut Request, depot: &mut Depot, res: &mut Response
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -391,10 +388,7 @@ pub async fn setup_totp(req: &mut Request, depot: &mut Depot, res: &mut Response
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -422,7 +416,8 @@ pub async fn setup_totp(req: &mut Request, depot: &mut Depot, res: &mut Response
     {
         res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
         res.render(Json(ApiResponse::<()>::err(
-            AppError::Database(format!("Failed to replace pending TOTP setup: {error}"))
+            AppError::database(error)
+                .with_database_context("Failed to replace pending TOTP setup")
                 .to_response(),
         )));
         return;
@@ -438,10 +433,7 @@ pub async fn setup_totp(req: &mut Request, depot: &mut Depot, res: &mut Response
     {
         Ok(existing) => existing,
         Err(error) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(error.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(error));
             return;
         }
     };
@@ -492,10 +484,7 @@ pub async fn setup_totp(req: &mut Request, depot: &mut Depot, res: &mut Response
             res.render(Json(ApiResponse::ok(resp)));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -532,10 +521,7 @@ pub async fn verify_totp(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -558,10 +544,7 @@ pub async fn verify_totp(req: &mut Request, depot: &mut Depot, res: &mut Respons
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -598,10 +581,7 @@ pub async fn verify_totp(req: &mut Request, depot: &mut Depot, res: &mut Respons
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -627,10 +607,7 @@ pub async fn disable_totp(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -661,10 +638,7 @@ pub async fn disable_totp(req: &mut Request, depot: &mut Depot, res: &mut Respon
             return;
         }
         Err(error) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(error.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(error));
             return;
         }
     };
@@ -701,10 +675,7 @@ pub async fn disable_totp(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -730,10 +701,7 @@ pub async fn totp_status(depot: &mut Depot, res: &mut Response) {
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -753,10 +721,7 @@ pub async fn totp_status(depot: &mut Depot, res: &mut Response) {
             }))));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }

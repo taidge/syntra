@@ -33,7 +33,7 @@ pub enum AppError {
 
     /// 500/503 - Database failure (503 only for known temporary contention)
     #[error("Database error: {0}")]
-    Database(String),
+    Database(#[source] DatabaseFailure),
 
     /// 500 - File storage read/write failure
     #[error("Storage error: {0}")]
@@ -63,35 +63,78 @@ pub struct ErrorResponse {
     pub details: Option<String>,
 }
 
-impl AppError {
-    /// Temporary admission/checkout pressure and SQLite lock contention are
-    /// retryable service failures. Match only canonical diagnostics, never a
-    /// broad "database"/"timeout" substring that could hide corruption or SQL
-    /// errors. Horme adds one documented prefix for acquisition failures.
-    pub fn is_transient_database(&self) -> bool {
-        let Self::Database(message) = self else {
-            return false;
-        };
-        let message = message
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseCause {
+    Capacity,
+    CheckoutTimeout,
+    OperationTimeout,
+    Backpressure,
+    Busy,
+    Unexpected,
+}
+
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct DatabaseFailure {
+    pub cause: DatabaseCause,
+    message: String,
+    #[source]
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl From<&str> for DatabaseFailure {
+    fn from(message: &str) -> Self {
+        use DatabaseCause::*;
+        // Only the driver boundary deals with unstructured SQLite / pool diagnostics.
+        let diagnostic = message
             .strip_prefix("connection acquisition failed: ")
             .unwrap_or(message);
-        matches!(
-            message,
-            "database admission capacity exceeded"
-                | "database checkout timed out"
-                | "database operation timed out; cleanup remains admitted"
-                | "collaboration database backpressure deadline exceeded"
-                | "database is locked"
-                | "database is busy"
-                | "database table is locked"
-                | "database schema is locked"
-        ) || ["database table is locked: ", "database schema is locked: "]
-            .iter()
-            .any(|prefix| {
-                message
-                    .strip_prefix(prefix)
-                    .is_some_and(|table| !table.is_empty() && !table.contains('\n'))
-            })
+        let cause = match diagnostic {
+            "database admission capacity exceeded" => Capacity,
+            "database checkout timed out" => CheckoutTimeout,
+            "database operation timed out; cleanup remains admitted" => OperationTimeout,
+            "collaboration database backpressure deadline exceeded" => Backpressure,
+            "database is locked"
+            | "database is busy"
+            | "database table is locked"
+            | "database schema is locked" => Busy,
+            _ if ["database table is locked: ", "database schema is locked: "]
+                .iter()
+                .any(|prefix| {
+                    diagnostic
+                        .strip_prefix(prefix)
+                        .is_some_and(|table| !table.is_empty() && !table.contains('\n'))
+                }) =>
+            {
+                Busy
+            }
+            _ => Unexpected,
+        };
+        Self {
+            cause,
+            message: message.to_owned(),
+            source: None,
+        }
+    }
+}
+
+impl AppError {
+    pub fn database(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        let source = error.into();
+        let mut failure = DatabaseFailure::from(source.to_string().as_str());
+        failure.source = Some(source);
+        Self::Database(failure)
+    }
+
+    pub fn with_database_context(mut self, context: &str) -> Self {
+        if let Self::Database(failure) = &mut self {
+            failure.message = format!("{context}: {}", failure.message);
+        }
+        self
+    }
+
+    pub fn is_transient_database(&self) -> bool {
+        matches!(self, Self::Database(failure) if failure.cause!=DatabaseCause::Unexpected)
     }
 
     /// Returns the HTTP status code that corresponds to this error variant.
@@ -121,16 +164,17 @@ impl AppError {
     }
 }
 
+#[cfg(feature = "async-db")]
 impl From<diesel::result::Error> for AppError {
     fn from(e: diesel::result::Error) -> Self {
-        AppError::Database(e.to_string())
+        Self::database(e)
     }
 }
 
 #[cfg(feature = "async-db")]
 impl From<horme::Error> for AppError {
     fn from(error: horme::Error) -> Self {
-        Self::Database(error.to_string())
+        Self::database(error)
     }
 }
 
@@ -149,7 +193,7 @@ mod tests {
             "database table is locked: documents",
             "database schema is locked: main",
         ] {
-            let error = AppError::Database(message.into());
+            let error = AppError::Database(message.into()).with_database_context("save");
             assert!(error.is_transient_database(), "{message}");
             assert_eq!(error.status_code(), 503);
             assert_eq!(error.to_response().code, 503);
@@ -166,7 +210,7 @@ mod tests {
             "other timeout",
             "collaboration database backpressure deadline exceeded: unexpected detail",
         ] {
-            let error = AppError::Database(message.into());
+            let error = AppError::Database(message.into()).with_database_context("save");
             assert!(!error.is_transient_database(), "{message}");
             assert_eq!(error.status_code(), 500);
             assert_eq!(error.to_response().code, 500);

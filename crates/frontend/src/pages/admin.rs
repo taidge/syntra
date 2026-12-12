@@ -63,7 +63,10 @@ fn choice(name: &str, value: Cage<String>, options: Vec<(&str, String)>) -> sapi
 }
 #[allow(non_snake_case)]
 pub fn Admin(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
-    let allowed = auth.get().user.is_some_and(|user| user.role == "admin");
+    let allowed = auth
+        .get()
+        .user
+        .is_some_and(|user| user.role == syntra_core::types::UserRole::Admin);
     if !allowed {
         return Box::new(col().fill((
             Navbar(scope, auth),

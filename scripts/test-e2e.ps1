@@ -30,7 +30,7 @@ try {
     New-Item -ItemType Directory -Path $instance | Out-Null
     $instanceBinary = Join-Path $instance "syntra-server$extension"
     Copy-Item -LiteralPath $binary -Destination $instanceBinary
-    Copy-Item -LiteralPath config,migrations -Destination $instance -Recurse
+    Copy-Item -LiteralPath config -Destination $instance -Recurse
     @'
 [rate_limit]
 enabled = false

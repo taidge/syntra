@@ -84,7 +84,7 @@ def unpack_runtime(archive, destination, binary_name):
                     and all(part.rstrip(" .") == part for part in parts)
                     and not stat.S_ISLNK(entry.external_attr >> 16),
                     "unsafe release ZIP entry")
-            if entry.is_dir() or (name != binary_name and parts[0] not in {"config", "migrations", "static"}):
+            if entry.is_dir() or (name != binary_name and parts[0] not in {"config", "static"}):
                 continue
             key = "/".join(parts).casefold()
             require(key not in seen, "duplicate release ZIP entry")
@@ -94,8 +94,7 @@ def unpack_runtime(archive, destination, binary_name):
             with package.open(entry) as source, path.open("xb") as file:
                 shutil.copyfileobj(source, file)
     binary = destination / binary_name
-    for path in (binary, destination / "config/default.toml", destination / "static/index.html",
-                 destination / "migrations/025_atomic_persistence.sql"):
+    for path in (binary, destination / "config/default.toml", destination / "static/index.html"):
         require(path.is_file(), f"missing release runtime file {path.name}")
     if os.name != "nt":
         binary.chmod(0o755)

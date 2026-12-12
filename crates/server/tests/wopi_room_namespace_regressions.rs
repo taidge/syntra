@@ -201,7 +201,8 @@ async fn relative_overwrite_updates_the_authorized_existing_room_target_without_
     let fixture = fixture().await;
     let source = file_snapshot(&fixture.server, &fixture.source).await;
     let target = file_snapshot(&fixture.server, &fixture.target).await;
-    let replacement = json!({"text":"authorized cross-owner room overwrite"});
+    let replacement =
+        common::writer_snapshot(json!({"text":"authorized cross-owner room overwrite"}));
     let response = operation(&fixture, "PUT_RELATIVE")
         .header("X-WOPI-RelativeTarget", "taken")
         .header("X-WOPI-OverwriteRelativeTarget", "true")

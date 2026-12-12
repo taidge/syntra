@@ -1,3 +1,4 @@
+use super::render_error;
 use crate::middleware::auth::{AuthenticatedCredential, get_credential};
 use crate::middleware::request_observability::{observe_ws_operation, with_database_stage};
 use crate::services::collaboration::{self, Snapshot};
@@ -6,16 +7,10 @@ use salvo::prelude::*;
 use salvo::websocket::{Message, WebSocket, WebSocketUpgrade};
 use std::sync::Arc;
 use syntra_collab::CollabMessage;
-use syntra_core::{dto::ApiResponse, error::AppError};
+use syntra_core::error::AppError;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-fn render_error(res: &mut Response, error: AppError) {
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
-}
 async fn authorized(
     state: &AppState,
     credential: &AuthenticatedCredential,
@@ -417,6 +412,9 @@ mod tests {
             crate::middleware::request_observability::database_cause(&worker),
             "operation_timeout"
         );
-        assert_eq!(close_policy(&worker), close_policy(&error));
+        assert_eq!(
+            close_policy(&worker.with_database_context("commit")),
+            close_policy(&error)
+        );
     }
 }

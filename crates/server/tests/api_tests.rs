@@ -375,6 +375,12 @@ async fn test_delete_folder() {
 // Document tests
 // ===========================================================================
 
+fn writer_paragraph(title: &str, text: &str) -> serde_json::Value {
+    let mut writer = syntra_doc_engine::WriterDocument::new(title.into());
+    writer.add_paragraph(text);
+    serde_json::to_value(writer).unwrap()
+}
+
 #[tokio::test]
 async fn test_create_writer_document() {
     let server = TestServer::new().await;
@@ -464,6 +470,60 @@ async fn test_get_document() {
 }
 
 #[tokio::test]
+async fn invalid_native_snapshots_leave_content_and_version_unchanged() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("owner", "owner@test.com", "password123")
+        .await;
+    for kind in ["writer", "calc", "slides", "whiteboard"] {
+        let (id, _, created) = server.create_document(&token, kind, kind, None).await;
+        let url = server.url(&format!("/api/v1/documents/{id}"));
+        // The request is valid JSON, but the snapshot cannot be decoded by the editor.
+        let mut invalid = created["data"]["content"].clone();
+        invalid["title"] = serde_json::json!({"unexpected": true});
+        let rejected = server
+            .client
+            .put(&url)
+            .headers(server.auth_header(&token))
+            .json(&serde_json::json!({"expected_version": 1, "content": invalid}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 400, "{kind}");
+        let current: serde_json::Value = server
+            .client
+            .get(&url)
+            .headers(server.auth_header(&token))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(current["data"]["version"], 1, "{kind}");
+        assert_eq!(
+            current["data"]["content"], created["data"]["content"],
+            "{kind}"
+        );
+        let history: serde_json::Value = server
+            .client
+            .get(format!("{url}/versions"))
+            .headers(server.auth_header(&token))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(history["data"], serde_json::json!([]), "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn test_update_document_content() {
     let server = TestServer::new().await;
     let (token, _) = server
@@ -473,10 +533,7 @@ async fn test_update_document_content() {
         .create_document(&token, "ToUpdate", "writer", None)
         .await;
 
-    let new_content = serde_json::json!({
-        "title": "ToUpdate",
-        "body": [{ "type": "paragraph", "children": [{ "text": "Hello world" }] }]
-    });
+    let new_content = writer_paragraph("ToUpdate", "Hello world");
 
     let resp = server
         .client
@@ -550,7 +607,8 @@ async fn test_document_version_history() {
 
     // Update twice to create version history.
     for i in 1..=2 {
-        let content = serde_json::json!({ "title": "Versioned", "iteration": i });
+        let content =
+            common::writer_snapshot(serde_json::json!({ "title": format!("Versioned {i}") }));
         let saved = server
             .client
             .put(server.url(&format!("/api/v1/documents/{}", doc_id)))
@@ -592,7 +650,7 @@ async fn test_restore_version() {
         .await;
 
     // Update the document so we have a version to restore.
-    let updated_content = serde_json::json!({ "title": "Restorable", "state": "modified" });
+    let updated_content = common::writer_snapshot(serde_json::json!({ "title": "Modified" }));
     let saved = server
         .client
         .put(server.url(&format!("/api/v1/documents/{}", doc_id)))
@@ -1256,7 +1314,7 @@ async fn test_search_matches_document_content_without_external_index() {
         .put(server.url(&format!("/api/v1/documents/{document_id}")))
         .headers(server.auth_header(&token))
         .json(&serde_json::json!({
-            "content": { "text": "The internal phrase is sapphire-orbit" },
+            "content": writer_paragraph("Unrelated title", "The internal phrase is sapphire-orbit"),
             "expected_version": 1
         }))
         .send()
@@ -1299,7 +1357,7 @@ async fn test_content_search_never_crosses_document_ownership() {
         .put(server.url(&format!("/api/v1/documents/{document_id}")))
         .headers(server.auth_header(&owner_token))
         .json(&serde_json::json!({
-            "content": { "text": "owner-only-needle" },
+            "content": writer_paragraph("Private notes", "owner-only-needle"),
             "expected_version": 1
         }))
         .send()
@@ -1390,7 +1448,7 @@ async fn test_ai_assistant_calls_provider_sanitizes_output_and_audits() {
         .put(server.url(&format!("/api/v1/documents/{document_id}")))
         .headers(server.auth_header(&token))
         .json(&serde_json::json!({
-            "content": { "text": "confidential-marker" },
+            "content": writer_paragraph("AI provider document", "confidential-marker"),
             "expected_version": 1
         }))
         .send()
@@ -2548,12 +2606,7 @@ async fn test_wopi_put_file_syncs_document_and_rename_file_updates_name() {
 
     assert_eq!(lock_resp.status(), 200);
 
-    let new_content = serde_json::json!({
-        "kind": "writer",
-        "blocks": [
-            { "type": "paragraph", "text": "Saved from WOPI" }
-        ]
-    });
+    let new_content = writer_paragraph("Editable Doc", "Saved from WOPI");
 
     let put_resp = server
         .client
@@ -2640,7 +2693,7 @@ async fn test_wopi_put_relative_creates_sibling_file() {
         .header("X-WOPI-Override", "PUT_RELATIVE")
         .header("X-WOPI-Lock", lock_token)
         .header("X-WOPI-SuggestedTarget", ".docx")
-        .body("copy body")
+        .body(writer_paragraph("Relative Source", "copy body").to_string())
         .send()
         .await
         .unwrap();
@@ -6031,10 +6084,7 @@ async fn test_create_template() {
         .register("user1", "user1@test.com", "password123")
         .await;
 
-    let template_content = serde_json::json!({
-        "title": "Meeting Notes Template",
-        "body": [{ "type": "paragraph", "children": [{ "text": "Agenda:" }] }]
-    });
+    let template_content = writer_paragraph("Meeting Notes Template", "Agenda:");
 
     let resp = server
         .client
@@ -6069,7 +6119,7 @@ async fn test_list_templates() {
     let (other, _) = server
         .register("user2", "user2@test.com", "password123")
         .await;
-    let content = serde_json::json!({"body": "document body".repeat(8_192)});
+    let content = writer_paragraph("Template", &"document body".repeat(8_192));
     for (owner, name, global) in [
         (&token, "Personal", false),
         (&other, "Team", true),
@@ -6136,9 +6186,11 @@ async fn template_writes_share_the_document_model_budget_and_keep_metadata_bound
         .await;
     let collection = server.url("/api/v1/templates");
     let template = |name: &str, text: &str| {
-        let mut writer = syntra_doc_engine::WriterDocument::new(name.into());
-        writer.add_paragraph(text);
-        serde_json::json!({"name": name, "document_type": "writer", "content": writer})
+        serde_json::json!({
+            "name": name,
+            "document_type": "writer",
+            "content": writer_paragraph(name, text),
+        })
     };
     let create = template("Initial", &"one".repeat(32 * 1024));
     let created = server
@@ -6171,7 +6223,12 @@ async fn template_writes_share_the_document_model_budget_and_keep_metadata_bound
         "content": "x".repeat(syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES)});
     let metadata_only = serde_json::json!({"name": "n".repeat(40 * 1024),
         "description": "d".repeat(32 * 1024), "document_type": "writer"});
-    for rejected in [&too_large, &metadata_only] {
+    let malformed = serde_json::json!({
+        "name": "Invalid model",
+        "document_type": "writer",
+        "content": syntra_doc_engine::Workbook::new("Wrong type".into()),
+    });
+    for (rejected, status) in [(&too_large, 413), (&metadata_only, 413), (&malformed, 400)] {
         let response = server
             .client
             .post(&collection)
@@ -6180,7 +6237,7 @@ async fn template_writes_share_the_document_model_budget_and_keep_metadata_bound
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 413);
+        assert_eq!(response.status(), status);
         let response = server
             .client
             .put(&url)
@@ -6189,7 +6246,7 @@ async fn template_writes_share_the_document_model_budget_and_keep_metadata_bound
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 413);
+        assert_eq!(response.status(), status);
     }
     let unchanged: serde_json::Value = server
         .client
@@ -6260,10 +6317,7 @@ async fn test_create_document_from_template() {
         .register("user1", "user1@test.com", "password123")
         .await;
 
-    let template_content = serde_json::json!({
-        "title": "Default Title",
-        "body": [{ "type": "paragraph", "children": [{ "text": "Placeholder" }] }]
-    });
+    let template_content = writer_paragraph("Default Title", "Placeholder");
 
     let create_resp = server
         .client

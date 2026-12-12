@@ -1,3 +1,5 @@
+#[path = "common/collab_benchmark.rs"]
+mod collab_benchmark;
 #[allow(dead_code)]
 mod common;
 

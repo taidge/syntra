@@ -1,5 +1,6 @@
 //! Authenticated PDF viewing, immutable saves, history restoration and editable copies.
 
+use super::render_error;
 use std::sync::{Arc, LazyLock};
 
 use chrono::Utc;
@@ -22,13 +23,6 @@ use crate::services::persistence;
 use crate::state::AppState;
 
 static CAPACITY: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
-
-fn error_response(res: &mut Response, error: AppError) {
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
-}
 
 fn user(depot: &Depot) -> Result<String, AppError> {
     get_user_id(depot).ok_or_else(|| AppError::Auth("Not authenticated".into()))
@@ -214,7 +208,7 @@ pub async fn get_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
                 (*bytes).clone(),
             )));
         }
-        Err(error) => error_response(res, error),
+        Err(error) => render_error(res, error),
     }
 }
 
@@ -356,7 +350,7 @@ pub async fn save_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     .await;
     match result {
         Ok(result) => res.render(Json(ApiResponse::ok(result))),
-        Err(error) => error_response(res, error),
+        Err(error) => render_error(res, error),
     }
 }
 
@@ -415,7 +409,7 @@ pub async fn restore_pdf(req: &mut Request, depot: &mut Depot, res: &mut Respons
     .await;
     match result {
         Ok(result) => res.render(Json(ApiResponse::ok(result))),
-        Err(error) => error_response(res, error),
+        Err(error) => render_error(res, error),
     }
 }
 
@@ -457,6 +451,7 @@ pub async fn convert_pdf(req: &mut Request, depot: &mut Depot, res: &mut Respons
         let warnings=imported.warnings;
         let page_count=imported.page_count;
         let content=serde_json::to_string(&imported.document).map_err(|error|AppError::Internal(error.to_string()))?;
+        persistence::validate_snapshot("writer",&content)?;
         let size=content.len() as i64;
         let owner=actor.parse().map_err(|_|AppError::Validation("Invalid file owner".into()))?;
         let quota_actor=actor.clone();
@@ -487,7 +482,7 @@ pub async fn convert_pdf(req: &mut Request, depot: &mut Depot, res: &mut Respons
             res.status_code(StatusCode::CREATED);
             res.render(Json(ApiResponse::ok(result)));
         }
-        Err(error) => error_response(res, error),
+        Err(error) => render_error(res, error),
     }
 }
 

@@ -1,5 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { test, expect } from '@playwright/test';
 import { registerUser, authHeaders, createDocument, uniqueEmail, uniqueUsername } from './helpers';
+
+function withParagraph(model: Record<string, unknown>, runs: { text: string; bold?: boolean }[]) {
+  return { ...model, body: [{
+    type: 'Paragraph', id: randomUUID(), runs, alignment: 'Left', indent_level: 0,
+    spacing: { before: 0, after: 8, line_height: 1.15 },
+  }] };
+}
 
 test.describe('Search API @api', () => {
   let token: string;
@@ -65,9 +73,9 @@ test.describe('Search API @api', () => {
       const response = await request.put(path, {headers, data: {content, expected_version: version}});
       expect(response.status()).toBe(200);
     };
-    await save({body: [{type:'Paragraph', runs: [{text:'quarter'}, {text:'ly 春天 50% off_A', bold:true}]}]}, 1);
+    await save(withParagraph(created.content, [{ text: 'quarter' }, { text: 'ly 春天 50% off_A', bold: true }]), 1);
     const result = await lookup('quarterly');
-    expect(result.results[0].snippet).toBe('quarterly 春天 50% off_A');
+    expect(result.results[0].snippet).toBe('quarterly 春天 50% off_A\n\n\nIndex sample');
     for (const term of ['春', '春天', '%', '_', '% off']) expect((await lookup(term)).total).toBe(1);
     expect((await lookup('bold')).total).toBe(0);
     expect((await lookup('quarterly',token,3))).toMatchObject({results: [], total:1, page:3});
@@ -77,7 +85,7 @@ test.describe('Search API @api', () => {
     }});
     expect(share.ok()).toBeTruthy();
     expect((await lookup('quarterly',peer.token)).total).toBe(1);
-    await save({text:'second draft'}, 2);
+    await save(withParagraph(created.content, [{ text: 'second draft' }]), 2);
     expect((await lookup('quarterly')).total).toBe(0);
     const versions = (await (await request.get(path+'/versions',{headers})).json()).data;
     const previous = versions.find((v: {version_number: number}) => v.version_number === 2);
@@ -107,7 +115,7 @@ test.describe('Search API @api', () => {
     const document = (await createDocument(request, token, title, 'writer')).body.data;
     const text = '前'.repeat(32_768) + 'İstanbul ÜBER 方案' + '后'.repeat(1_024);
     const saved = await request.put('/api/v1/documents/' + document.id, {
-      headers, data: { expected_version: 1, content: { text } },
+      headers, data: { expected_version: 1, content: withParagraph(document.content, [{ text }]) },
     });
     expect(saved.ok()).toBe(true);
     for (const [q, expected] of [

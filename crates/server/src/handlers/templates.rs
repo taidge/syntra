@@ -60,10 +60,7 @@ fn read_template<T: serde::de::DeserializeOwned>(
 
 fn render_error(res: &mut Response, error: AppError) {
     crate::middleware::request_observability::record_database_response("templates", &error);
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
+    super::render_error(res, error);
 }
 
 fn template_to_response(row: Template) -> Result<TemplateResponse, AppError> {
@@ -119,6 +116,13 @@ pub async fn create_template(req: &mut Request, depot: &mut Depot, res: &mut Res
                 return;
             }
         };
+    if let Some(raw) = content_str.as_deref()
+        && let Err(error) =
+            crate::services::persistence::validate_snapshot(body.document_type.as_str(), raw)
+    {
+        render_error(res, error);
+        return;
+    }
     let template_id = Uuid::new_v4();
     let now = Utc::now();
     let is_global = body.is_global.unwrap_or(false);
@@ -199,10 +203,7 @@ pub async fn list_templates(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -274,10 +275,7 @@ pub async fn get_template(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -304,10 +302,7 @@ pub async fn get_template(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -341,22 +336,22 @@ pub async fn update_template(req: &mut Request, depot: &mut Depot, res: &mut Res
     let owned = tmpl::templates
         .filter(tmpl::id.eq(&template_id_param))
         .filter(tmpl::created_by.eq(&uid));
-    match owned
-        .select(tmpl::id)
+    let kind = match owned
+        .select(tmpl::doc_type)
         .first::<String>(&mut db)
         .await
         .optional()
     {
-        Ok(Some(_)) => {}
+        Ok(Some(kind)) => kind,
         Ok(None) => {
             render_error(res, AppError::NotFound("Template not found".into()));
             return;
         }
         Err(error) => {
-            render_error(res, AppError::Database(error.to_string()));
+            render_error(res, AppError::database(error));
             return;
         }
-    }
+    };
     let ((body, _, content), capacity) =
         match super::model_request::read(req, res, &state, read_template::<UpdateTemplateRequest>)
             .await
@@ -368,6 +363,12 @@ pub async fn update_template(req: &mut Request, depot: &mut Depot, res: &mut Res
             }
         };
 
+    if let Some(raw) = content.as_deref()
+        && let Err(error) = crate::services::persistence::validate_snapshot(&kind, raw)
+    {
+        render_error(res, error);
+        return;
+    }
     let commit_capacity = capacity.clone();
     let result = state
         .db
@@ -381,6 +382,7 @@ pub async fn update_template(req: &mut Request, depot: &mut Depot, res: &mut Res
                     &format!("/api/v1/templates/{template_id_param}"),
                 )?;
                 let owned = tmpl::templates
+                    .filter(tmpl::doc_type.eq(&kind))
                     .filter(tmpl::id.eq(&template_id_param))
                     .filter(tmpl::created_by.eq(&uid));
                 let count = diesel::RunQueryDsl::execute(
@@ -433,10 +435,7 @@ pub async fn delete_template(req: &mut Request, depot: &mut Depot, res: &mut Res
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -463,10 +462,7 @@ pub async fn delete_template(req: &mut Request, depot: &mut Depot, res: &mut Res
             )));
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
         }
     }
 }
@@ -525,10 +521,7 @@ pub async fn create_document_from_template(
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };
@@ -550,10 +543,7 @@ pub async fn create_document_from_template(
             return;
         }
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Database(e.to_string()).to_response(),
-            )));
+            super::render_error(res, AppError::database(e));
             return;
         }
     };

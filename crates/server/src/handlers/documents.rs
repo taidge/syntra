@@ -70,10 +70,7 @@ async fn persist_document_blob(
 
 fn render_error(res: &mut Response, error: AppError) {
     crate::middleware::request_observability::record_database_response("documents", &error);
-    res.status_code(
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-    );
-    res.render(Json(ApiResponse::<()>::err(error.to_response())));
+    super::render_error(res, error);
 }
 
 // Destination-access failures retain the endpoint's established 403 contract;
@@ -149,12 +146,22 @@ pub(super) async fn create_with_content(
     let requested_room_id = body.room_id.map(|rid| rid.to_string());
     let content =
         initial_content.unwrap_or_else(|| default_content(&body.document_type, &body.name));
-    let content_str = serde_json::to_string(&content).unwrap_or_default();
+    let content_str =
+        match crate::services::persistence::serialize_document(&content).and_then(|raw| {
+            crate::services::persistence::validate_snapshot(body.document_type.as_str(), &raw)?;
+            Ok(raw)
+        }) {
+            Ok(raw) => raw,
+            Err(error) => {
+                render_error(res, error);
+                return;
+            }
+        };
     let storage_name = document_storage_name(&body.name);
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -340,7 +347,7 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -361,12 +368,6 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    use syntra_core::schema::file_versions::dsl as fv;
-    let has_original = diesel::dsl::exists(
-        fv::file_versions
-            .filter(fv::file_id.eq(d::file_id))
-            .filter(fv::version_number.eq(0)),
-    );
     let row = d::documents
         .inner_join(f::files.on(d::file_id.eq(f::id)))
         .filter(d::id.eq(&resolved_doc_id))
@@ -380,7 +381,6 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
             f::owner_id,
             d::created_at,
             d::updated_at,
-            has_original,
         ))
         .first::<(
             String,
@@ -392,7 +392,6 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
             String,
             String,
             String,
-            bool,
         )>(&mut conn)
         .await
         .optional();
@@ -408,7 +407,6 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
             owner_val,
             created_val,
             updated_val,
-            has_original,
         ))) => {
             let doc_type = match DocumentType::from_stored(&doc_type_str) {
                 Ok(kind) => kind,
@@ -417,40 +415,14 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
                     return;
                 }
             };
-            let content: serde_json::Value = content_opt
-                .as_deref()
-                .and_then(|v| serde_json::from_str(v).ok())
-                .unwrap_or_default();
-            let content = if has_original && doc_type == DocumentType::Writer {
-                crate::services::legacy_writer_layout::for_response(
-                    &state.db,
-                    &state.storage,
-                    &file_id_val,
-                    version_val,
-                    content,
-                )
-                .await
-            } else if has_original && doc_type == DocumentType::Slides {
-                crate::services::legacy_slides_layout::for_response(
-                    &state.db,
-                    &state.storage,
-                    &file_id_val,
-                    version_val,
-                    content,
-                )
-                .await
-            } else if has_original && doc_type == DocumentType::Calc {
-                crate::services::legacy_calc_layout::for_response(
-                    &state.db,
-                    &state.storage,
-                    &file_id_val,
-                    version_val,
-                    content,
-                )
-                .await
-            } else {
-                content
-            };
+            let content =
+                match crate::services::persistence::stored_snapshot(content_opt.as_deref()) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        render_error(res, error);
+                        return;
+                    }
+                };
             let resp = DocumentResponse {
                 id: id_val.parse().unwrap_or_default(),
                 file_id: file_id_val.parse().unwrap_or_default(),
@@ -472,7 +444,7 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
             )));
         }
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -553,12 +525,6 @@ pub async fn update_document(req: &mut Request, depot: &mut Depot, res: &mut Res
                     .publish_snapshot(document_id, body.content, version as u64)
                     .await;
             }
-            crate::services::WebhookService::fire_event(
-                &state.db,
-                "document.updated",
-                &serde_json::json!({"id":id,"version":version}),
-            )
-            .await;
         };
         if result.is_ok() {
             publish.await;
@@ -659,7 +625,7 @@ pub async fn get_document_content(req: &mut Request, depot: &mut Depot, res: &mu
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -690,10 +656,14 @@ pub async fn get_document_content(req: &mut Request, depot: &mut Depot, res: &mu
 
     match row {
         Ok(Some((content_opt, version_val))) => {
-            let content: serde_json::Value = content_opt
-                .as_deref()
-                .and_then(|v| serde_json::from_str(v).ok())
-                .unwrap_or_default();
+            let content =
+                match crate::services::persistence::stored_snapshot(content_opt.as_deref()) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        render_error(res, error);
+                        return;
+                    }
+                };
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(serde_json::json!({
                 "content": content,
@@ -707,7 +677,7 @@ pub async fn get_document_content(req: &mut Request, depot: &mut Depot, res: &mu
             )));
         }
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -748,7 +718,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -772,15 +742,15 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
     let row = d::documents
         .inner_join(f::files.on(d::file_id.eq(f::id)))
         .filter(d::id.eq(&resolved_doc_id))
-        .select((d::doc_type, d::content, f::name, d::file_id, d::version))
-        .first::<(String, Option<String>, String, String, i32)>(&mut conn)
+        .select((d::doc_type, d::content, f::name, d::version))
+        .first::<(String, Option<String>, String, i32)>(&mut conn)
         .await
         .optional();
 
-    let (doc_type, content_opt, file_name, source_file_id, source_version) = match row {
-        Ok(Some((stored_type, content, name, file_id, version))) => {
+    let (doc_type, content_opt, file_name, source_version) = match row {
+        Ok(Some((stored_type, content, name, version))) => {
             match DocumentType::from_stored(&stored_type) {
-                Ok(kind) => (kind, content, name, file_id, version),
+                Ok(kind) => (kind, content, name, version),
                 Err(error) => {
                     render_error(res, error);
                     return;
@@ -795,7 +765,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
             return;
         }
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -818,19 +788,15 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
             return;
         }
     }
+    let Some(content) = content_opt else {
+        render_error(res, AppError::Internal("Missing document snapshot".into()));
+        return;
+    };
     let prepared = if export_format == ExportFormat::Pdf {
-        crate::services::pdf_resources::prepare_document(
-            &state.db,
-            &state.storage,
-            &uid,
-            &source_file_id,
-            source_version,
-            doc_type.as_str(),
-            content_opt.unwrap_or_default(),
-        )
-        .await
+        crate::services::pdf_resources::prepare_document(&state.db, &state.storage, &uid, content)
+            .await
     } else {
-        Ok(content_opt.unwrap_or_default())
+        Ok(content)
     };
     let exported = match prepared {
         Ok(content) => {
@@ -886,7 +852,7 @@ pub async fn list_versions(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -963,7 +929,7 @@ pub async fn list_versions(req: &mut Request, depot: &mut Depot, res: &mut Respo
             res.render(Json(ApiResponse::ok(version_list)));
         }
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -1112,7 +1078,7 @@ pub async fn diff_versions(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let mut conn = match state.db.get() {
         Ok(c) => c,
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -1169,7 +1135,7 @@ pub async fn diff_versions(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
@@ -1193,7 +1159,7 @@ pub async fn diff_versions(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
         Err(e) => {
-            render_error(res, AppError::Database(e.to_string()));
+            render_error(res, AppError::database(e));
             return;
         }
     };
