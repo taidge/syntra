@@ -6,6 +6,7 @@ use horme::{OptionalExtension, RunQueryDsl};
 use serde_json::Value;
 use syntra_collab::{OpType, Operation};
 use syntra_core::error::AppError;
+use syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES;
 use uuid::Uuid;
 
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -181,13 +182,7 @@ async fn commit_operation_inner(
     op.op_type = effects[0].clone();
     validate_content(&current.kind, &current.content)?;
     op.base_version = version;
-    let content =
-        serde_json::to_string(&current.content).map_err(|e| AppError::Validation(e.to_string()))?;
-    if content.len() > MAX_MESSAGE_BYTES {
-        return Err(AppError::Validation(
-            "Document exceeds collaboration message budget".into(),
-        ));
-    }
+    let content = super::persistence::serialize_document(&current.content)?;
     let committed_version =
         super::persistence::commit_document_operation_with_effects_and_credential(
             &state.db,
@@ -233,7 +228,7 @@ async fn historical_content(
     let stored = diesel::sql_query("SELECT content FROM versions WHERE document_id = ? AND version_number = ? AND content IS NOT NULL AND LENGTH(CAST(content AS BLOB)) <= ? ORDER BY created_at DESC LIMIT 1")
         .bind::<diesel::sql_types::Text,_>(id.to_string())
         .bind::<diesel::sql_types::Integer,_>(i32::try_from(version).map_err(|_| invalid())?)
-        .bind::<diesel::sql_types::BigInt,_>(MAX_MESSAGE_BYTES as i64)
+        .bind::<diesel::sql_types::BigInt,_>(MAX_DOCUMENT_CONTENT_BYTES as i64)
         .get_result::<HistoricalContent>(&mut db).await.optional()?
         .ok_or_else(|| AppError::Conflict("Base snapshot compacted; synchronize before retrying".into()))?;
     serde_json::from_str(&stored.content)
@@ -599,7 +594,11 @@ fn validate_operation_budget(op: &OpType) -> Result<(), AppError> {
         | OpType::SetProperty { path, .. }
         | OpType::DeleteProperty { path, .. } => (path, vec![]),
     };
-    if path.len() > 128 || offsets.iter().any(|offset| *offset > MAX_MESSAGE_BYTES) {
+    if path.len() > 128
+        || offsets
+            .iter()
+            .any(|offset| *offset > MAX_DOCUMENT_CONTENT_BYTES)
+    {
         return Err(AppError::Validation(
             "Operation path or index exceeds the document budget".into(),
         ));
@@ -1002,6 +1001,29 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn small_edits_can_target_snapshots_larger_than_a_websocket_frame() {
+        let mut doc = syntra_doc_engine::WriterDocument::new("Draft".into());
+        doc.add_paragraph(&"x".repeat(MAX_MESSAGE_BYTES));
+        let mut content = serde_json::to_value(doc).unwrap();
+        let edit = OpType::Insert {
+            path: vec!["title".into()],
+            index: 5,
+            content: "!".into(),
+        };
+        validate_operation_budget(&edit).unwrap();
+        apply(&mut content, "writer", &edit).unwrap();
+        validate_content("writer", &content).unwrap();
+        let encoded = crate::services::persistence::serialize_document(&content).unwrap();
+        assert!(encoded.len() > MAX_MESSAGE_BYTES);
+        assert_eq!(content["title"], "Draft!");
+        let oversized = Value::String("x".repeat(MAX_DOCUMENT_CONTENT_BYTES - 1));
+        assert!(matches!(
+            crate::services::persistence::serialize_document(&oversized),
+            Err(AppError::QuotaExceeded(_))
+        ));
+    }
+
     #[tokio::test]
     async fn missing_or_invalid_stored_snapshot_never_becomes_empty_content() {
         let dir = tempfile::tempdir().unwrap();

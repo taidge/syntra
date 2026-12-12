@@ -53,7 +53,7 @@ fn read_template<T: serde::de::DeserializeOwned>(
         .transpose()?;
     let serialized = content
         .as_ref()
-        .map(super::model_request::serialize)
+        .map(crate::services::persistence::serialize_document)
         .transpose()?;
     Ok((envelope.metadata, content, serialized))
 }

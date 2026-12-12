@@ -503,7 +503,7 @@ pub async fn update_document(req: &mut Request, depot: &mut Depot, res: &mut Res
     let ((body, content), capacity) =
         match super::model_request::read(req, res, &state, |payload| {
             let body: UpdateDocumentRequest = super::model_request::parse(payload)?;
-            let content = super::model_request::serialize(&body.content)?;
+            let content = crate::services::persistence::serialize_document(&body.content)?;
             Ok((body, content))
         })
         .await
