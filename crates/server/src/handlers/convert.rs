@@ -93,19 +93,18 @@ where
 
 pub(super) async fn export_content(
     content_str: String,
-    doc_type_str: String,
+    doc_type: DocumentType,
     export_format: ExportFormat,
     target_format: String,
 ) -> Result<Vec<u8>, String> {
     run_export_worker(&EXPORT_WORKERS, move || {
-        let doc_type = DocumentType::parse_lossy(&doc_type_str);
         let content: serde_json::Value = serde_json::from_str(&content_str).unwrap_or_default();
 
         // Perform the export based on doc type and format.
         match (&doc_type, &export_format) {
             (_, ExportFormat::Pdf) => {
                 let printable =
-                    syntra_export::pdf::document_to_print_html(&content, &doc_type_str)?;
+                    syntra_export::pdf::document_to_print_html(&content, doc_type.as_str())?;
                 crate::services::pdf_renderer::render(&printable.html)
             }
             (DocumentType::Writer, ExportFormat::Html) => {
@@ -167,9 +166,16 @@ pub(super) async fn export_content(
                 }
             }
             (_, ExportFormat::Json) => Ok(content_str.into_bytes()),
-            _ => Err(format!(
+            (
+                DocumentType::Writer
+                | DocumentType::Calc
+                | DocumentType::Slides
+                | DocumentType::Whiteboard,
+                _,
+            ) => Err(format!(
                 "Export format '{}' not supported for document type '{}'",
-                target_format, doc_type_str
+                target_format,
+                doc_type.as_str()
             )),
         }
     })
@@ -191,7 +197,7 @@ mod conversion_worker_tests {
         items.set_formula(1, 0, "=A1+1".into());
         let csv = export_content(
             serde_json::to_string(&book).unwrap(),
-            "calc".into(),
+            DocumentType::Calc,
             ExportFormat::Csv,
             "csv".into(),
         )
@@ -236,7 +242,7 @@ mod conversion_worker_tests {
         let content = serde_json::to_string(&document).unwrap();
         let html = export_content(
             content.clone(),
-            "writer".into(),
+            DocumentType::Writer,
             ExportFormat::Html,
             "html".into(),
         )
@@ -247,9 +253,14 @@ mod conversion_worker_tests {
                 .unwrap()
                 .contains("Off-thread conversion content")
         );
-        let package = export_content(content, "writer".into(), ExportFormat::Docx, "docx".into())
-            .await
-            .unwrap();
+        let package = export_content(
+            content,
+            DocumentType::Writer,
+            ExportFormat::Docx,
+            "docx".into(),
+        )
+        .await
+        .unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package)).unwrap();
         assert!(archive.by_name("word/document.xml").is_ok());
     }
@@ -258,7 +269,7 @@ mod conversion_worker_tests {
     async fn worker_keeps_invalid_document_failure_and_json_bytes() {
         let invalid = export_content(
             "{}".into(),
-            "writer".into(),
+            DocumentType::Writer,
             ExportFormat::Docx,
             "docx".into(),
         )
@@ -269,7 +280,7 @@ mod conversion_worker_tests {
         assert_eq!(
             export_content(
                 source.into(),
-                "calc".into(),
+                DocumentType::Calc,
                 ExportFormat::Json,
                 "json".into()
             )
@@ -323,7 +334,7 @@ async fn export_pdf_source(
     })
     .await??;
     let content = serde_json::to_string(&imported.document).map_err(|error| error.to_string())?;
-    export_content(content, "writer".into(), format, target.into()).await
+    export_content(content, DocumentType::Writer, format, target.into()).await
 }
 
 /// Attempt to convert a document and update the conversion job record.
@@ -387,7 +398,14 @@ async fn perform_conversion(
         }
     })
     .await
-    .optional();
+    .optional()
+    .map_err(AppError::from)
+    .and_then(|row| {
+        row.map(|(kind, content, version)| {
+            DocumentType::from_stored(&kind).map(|kind| (kind, content, version))
+        })
+        .transpose()
+    });
 
     let exported = match doc_row {
         Ok(Some((kind, content, version))) => {
@@ -398,7 +416,7 @@ async fn perform_conversion(
                     &source_user,
                     source_file_id,
                     version,
-                    &kind,
+                    kind.as_str(),
                     content.unwrap_or_default(),
                 )
                 .await
@@ -423,7 +441,7 @@ async fn perform_conversion(
             )
             .await
         }
-        Err(error) => Err(format!("Database error: {error}")),
+        Err(error) => Err(error.to_string()),
     };
 
     match exported {
@@ -1019,7 +1037,7 @@ mod review_conversion_regressions {
         book.sheets[0].set_formula(0, 1, "=A1+2".into());
         let bytes = export_content(
             serde_json::to_string(&book).unwrap(),
-            "calc".into(),
+            DocumentType::Calc,
             ExportFormat::Csv,
             "csv".into(),
         )
@@ -1051,7 +1069,7 @@ mod review_conversion_regressions {
             cell.value = CellValue::Text("stale cache must not escape".into());
         }
         let content = serde_json::to_string(&book).unwrap();
-        let bytes = export_content(content, "calc".into(), ExportFormat::Csv, "csv".into())
+        let bytes = export_content(content, DocumentType::Calc, ExportFormat::Csv, "csv".into())
             .await
             .unwrap();
         assert_eq!(
@@ -1071,7 +1089,7 @@ mod review_conversion_regressions {
         assert!(
             export_content(
                 content.clone(),
-                "calc".into(),
+                DocumentType::Calc,
                 ExportFormat::Csv,
                 "csv".into()
             )
@@ -1088,9 +1106,14 @@ mod review_conversion_regressions {
         .unwrap();
         drop(all_slots);
         assert!(
-            export_content(content, "calc".into(), ExportFormat::Xlsx, "xlsx".into())
-                .await
-                .is_ok()
+            export_content(
+                content,
+                DocumentType::Calc,
+                ExportFormat::Xlsx,
+                "xlsx".into()
+            )
+            .await
+            .is_ok()
         );
     }
 }
@@ -1108,7 +1131,7 @@ mod imported_download_export_regressions {
         workbook.sheets[0].set_cell(0, 0, CellValue::Number(20.0));
         let bytes = export_content(
             serde_json::to_string(&workbook).unwrap(),
-            "calc".into(),
+            DocumentType::Calc,
             ExportFormat::Xlsx,
             "xlsx".into(),
         )
@@ -1141,7 +1164,7 @@ mod imported_download_export_regressions {
         }
         let bytes = export_content(
             serde_json::to_string(&slides).unwrap(),
-            "slides".into(),
+            DocumentType::Slides,
             ExportFormat::Pptx,
             "pptx".into(),
         )
@@ -1164,7 +1187,7 @@ mod imported_download_export_regressions {
         imported.add_paragraph("Edited imported paragraph");
         let bytes = export_content(
             serde_json::to_string(&imported).unwrap(),
-            "writer".into(),
+            DocumentType::Writer,
             ExportFormat::Docx,
             "docx".into(),
         )

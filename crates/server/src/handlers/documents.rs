@@ -410,7 +410,13 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
             updated_val,
             has_original,
         ))) => {
-            let doc_type = DocumentType::parse_lossy(&doc_type_str);
+            let doc_type = match DocumentType::from_stored(&doc_type_str) {
+                Ok(kind) => kind,
+                Err(error) => {
+                    render_error(res, error);
+                    return;
+                }
+            };
             let content: serde_json::Value = content_opt
                 .as_deref()
                 .and_then(|v| serde_json::from_str(v).ok())
@@ -771,8 +777,16 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         .await
         .optional();
 
-    let (doc_type_str, content_opt, file_name, source_file_id, source_version) = match row {
-        Ok(Some(r)) => r,
+    let (doc_type, content_opt, file_name, source_file_id, source_version) = match row {
+        Ok(Some((stored_type, content, name, file_id, version))) => {
+            match DocumentType::from_stored(&stored_type) {
+                Ok(kind) => (kind, content, name, file_id, version),
+                Err(error) => {
+                    render_error(res, error);
+                    return;
+                }
+            }
+        }
         Ok(None) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
@@ -811,7 +825,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
             &uid,
             &source_file_id,
             source_version,
-            &doc_type_str,
+            doc_type.as_str(),
             content_opt.unwrap_or_default(),
         )
         .await
@@ -820,7 +834,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
     };
     let exported = match prepared {
         Ok(content) => {
-            super::convert::export_content(content, doc_type_str, export_format, format_str).await
+            super::convert::export_content(content, doc_type, export_format, format_str).await
         }
         Err(error) => Err(error),
     };
