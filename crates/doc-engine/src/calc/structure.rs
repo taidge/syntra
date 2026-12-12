@@ -1,5 +1,5 @@
 //! Coordinate rules for inserting and deleting worksheet rows and columns.
-use super::{CellRef, MergedRange, Sheet};
+use super::{CellRef, MergedRange, PivotTable, Sheet, ValidationRule};
 mod formula;
 pub(super) use formula::adjust_formula_refs;
 pub use formula::rename_sheet_references;
@@ -129,6 +129,74 @@ impl AxisEdit {
         Some((start, end))
     }
 
+    /// Plan before editing cells so an invalid pivot edit leaves the entire
+    /// workbook (including all the other pivots) unchanged.
+    pub fn relocate_pivots(
+        self,
+        sheet: uuid::Uuid,
+        pivots: &[PivotTable],
+    ) -> Option<Vec<PivotTable>> {
+        let mut next = pivots.to_vec();
+        for pivot in &mut next {
+            if pivot.source_sheet_id == sheet {
+                // Include the header when inserting before the first data row.
+                // A deleted header or field has no unambiguous replacement.
+                let mut first = pivot.source_start.clone();
+                let has_header = first.row != 0;
+                if has_header {
+                    first.row -= 1;
+                    if self.axis == SheetAxis::Row {
+                        self.index(first.row)?;
+                    }
+                }
+                if self.insert {
+                    self.cell(pivot.source_end.clone())?;
+                }
+                let (mut start, end) = self.range(&first, &pivot.source_end)?;
+                if has_header {
+                    start.row += 1;
+                    if start.row > end.row {
+                        return None;
+                    }
+                }
+                pivot.source_start = start;
+                pivot.source_end = end;
+                if self.axis == SheetAxis::Column {
+                    pivot.row_field_col = self.index(pivot.row_field_col)?;
+                    pivot.value_field_col = self.index(pivot.value_field_col)?;
+                }
+            }
+            if pivot.target_sheet_id == sheet {
+                // Outputs may move as a unit. Splitting or deleting part of the
+                // owned rectangle would let a later refresh erase unrelated cells.
+                let first = self
+                    .axis
+                    .index(pivot.target.row.saturating_sub(1), pivot.target.col);
+                let last = self.axis.index(
+                    pivot
+                        .target
+                        .row
+                        .checked_add(pivot.output_rows.saturating_sub(1))?,
+                    pivot.target.col.checked_add(1)?,
+                );
+                if self.index(last)?.checked_sub(self.index(first)?)? != last - first {
+                    return None;
+                }
+                pivot.target = self.cell(pivot.target.clone())?;
+            }
+        }
+        Some(next)
+    }
+
+    fn resize_rule(self, start: &mut CellRef, end: &mut CellRef) -> bool {
+        let Some((a, b)) = self.range(start, end) else {
+            return false;
+        };
+        *start = a;
+        *end = b;
+        true
+    }
+
     /// A fully deleted or single-cell merge disappears.
     pub fn merged(self, range: &MergedRange) -> Option<MergedRange> {
         let (a, b) = self.range(&range.start, &range.end)?;
@@ -157,6 +225,14 @@ impl CellRef {
 }
 
 impl Sheet {
+    pub(super) fn rewrite_validations(&mut self, edit: AxisEdit, edited_name: &str) {
+        for validation in &mut self.data_validations {
+            if let ValidationRule::CustomFormula(formula) = &mut validation.rule {
+                *formula = edit.rewrite_formula(formula, &self.name, edited_name);
+            }
+        }
+    }
+
     fn visit_drawing_references(&mut self, mut visit: impl FnMut(&mut CellRef)) {
         for image in &mut self.images {
             visit(&mut image.anchor_start);
@@ -235,6 +311,12 @@ impl Sheet {
             .iter()
             .filter_map(|range| edit.merged(range))
             .collect();
+        self.conditional_formats
+            .retain_mut(|format| edit.resize_rule(&mut format.range_start, &mut format.range_end));
+        self.data_validations.retain_mut(|validation| {
+            edit.resize_rule(&mut validation.range_start, &mut validation.range_end)
+        });
+        self.rewrite_validations(edit, &self.name.clone());
         self.visit_drawing_references(|point| {
             let index = edit.axis.index(point.row, point.col);
             edit.axis
@@ -314,6 +396,31 @@ mod tests {
             sheet.merged_cells.is_empty(),
             "all rows in the merge were deleted"
         );
+    }
+
+    #[test]
+    fn validation_and_format_ranges_shrink_then_vanish_when_fully_deleted() {
+        use crate::calc::{CellFormat, ConditionalFormat, ConditionalRule, DataValidation};
+        let mut sheet = Sheet::new("Rules".into());
+        sheet.conditional_formats.push(ConditionalFormat {
+            range_start: CellRef::new(1, 2),
+            range_end: CellRef::new(4, 3),
+            rule: ConditionalRule::IsEmpty,
+            format: CellFormat::default(),
+        });
+        sheet.data_validations.push(DataValidation {
+            range_start: CellRef::new(1, 2),
+            range_end: CellRef::new(4, 3),
+            rule: ValidationRule::List(vec!["yes".into()]),
+            input_message: None,
+            error_message: None,
+        });
+        sheet.delete_rows(0, 3);
+        assert_eq!(sheet.conditional_formats[0].range_start, CellRef::new(0, 2));
+        assert_eq!(sheet.data_validations[0].range_end, CellRef::new(1, 3));
+        sheet.delete_cols(2, 2);
+        assert!(sheet.conditional_formats.is_empty());
+        assert!(sheet.data_validations.is_empty());
     }
 
     #[test]

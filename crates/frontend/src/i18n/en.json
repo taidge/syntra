@@ -165,6 +165,8 @@
   "editor.save_failed": "Save failed: {err}",
   "editor.save_unconfirmed": "Save could not be confirmed. Local changes retained. Press Save to try again.",
   "calc.formula_pending": "Calculating formulas…",
+  "calc.pivot_edit_conflict": "This edit would break a pivot header, source field or result range.",
+  "calc.pivot_selection": "Select two or more columns with text headings and at least one data row.",
   "calc.pivot_needs_values": "Calculate the selected formulas before creating a pivot summary.",
   "calc.formula_cancelled": "Calculation cancelled. Formulas and edits can still be saved.",
   "calc.formula_unavailable": "Formula calculation is unavailable. Formulas and edits can still be saved.",

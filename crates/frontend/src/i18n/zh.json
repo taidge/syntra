@@ -165,6 +165,8 @@
   "editor.save_failed": "保存失败:{err}",
   "editor.save_unconfirmed": "无法确认保存结果。本地修改已保留，请再次点击保存。",
   "calc.formula_pending": "正在计算公式…",
+  "calc.pivot_edit_conflict": "本次操作会破坏透视表的表头、源字段或结果范围。",
+  "calc.pivot_selection": "请选择至少两列数据，首行为文本表头，后面至少有一行数据。",
   "calc.pivot_needs_values": "请先完成所选区域的公式计算，再创建透视汇总。",
   "calc.formula_cancelled": "计算已取消。公式和编辑内容仍可保存。",
   "calc.formula_unavailable": "暂时无法计算公式。公式和编辑内容仍可保存。",

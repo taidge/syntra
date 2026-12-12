@@ -1205,7 +1205,7 @@ pub fn xlsx_to_workbook(bytes: &[u8]) -> Result<Workbook, String> {
         let start = formulas.start().unwrap_or((0, 0));
         for (row, col, formula) in formulas.cells() {
             if !formula.is_empty() {
-                sheet.set_formula(
+                sheet.import_formula(
                     start.0 + row as u32,
                     start.1 + col as u32,
                     format!("={}", formula.trim_start_matches('=')),

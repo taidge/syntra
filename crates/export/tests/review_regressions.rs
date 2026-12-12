@@ -263,6 +263,7 @@ fn xlsx_cell_counts_include_chart_and_pivot_coordinate_lookups() {
         row_field_col: 0,
         value_field_col: 1,
         aggregation: PivotAggregation::Sum,
+        output_rows: 0,
     });
     let (bytes, stats) = workbook_to_xlsx_with_stats(&book).unwrap();
     assert_eq!(stats.chart_cell_lookups, 3);

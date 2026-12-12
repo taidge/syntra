@@ -1027,7 +1027,7 @@ fn pivots(
                 );
                 continue;
             }
-            let Some((target, _)) = definition
+            let Some((target, target_end)) = definition
                 .child("location")
                 .and_then(|n| n.attr("ref"))
                 .and_then(range)
@@ -1070,6 +1070,10 @@ fn pivots(
                     source_end: end,
                     target_sheet_id: result.sheets[si].id,
                     target: CellRef::new(target.row.saturating_add(first_data), target.col),
+                    output_rows: target_end
+                        .row
+                        .saturating_add(1)
+                        .saturating_sub(target.row.saturating_add(first_data)),
                     row_field_col: start.col + row_field,
                     value_field_col: start.col + value_field,
                     aggregation,
