@@ -953,9 +953,9 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                                 view()
                                     .class("whiteboard-color-swatch")
                                     .style(color.map(|value| {
-                                        let mut style = Style::new();
-                                        style.background = sapid::parse_hex_color(value).ok();
-                                        style
+                                        sapid::parse_hex_color(value)
+                                            .map(|color| Style::new().background(color))
+                                            .unwrap_or_default()
                                     }))
                                     .fill(
                                         sapid::color_input("board-stroke")
@@ -996,10 +996,9 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
                                 view()
                                     .class("whiteboard-color-swatch")
                                     .style(scope.bond(move || {
-                                        let mut style = Style::new();
-                                        style.background =
-                                            sapid::parse_hex_color(&background.get()).ok();
-                                        style
+                                        sapid::parse_hex_color(&background.get())
+                                            .map(|color| Style::new().background(color))
+                                            .unwrap_or_default()
                                     }))
                                     .fill(
                                         sapid::color_input("board-background")

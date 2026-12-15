@@ -2659,10 +2659,10 @@ fn cell_style(style: &CellStyle) -> Style {
         .width(Length::Percent(100.0))
         .min_height(Length::Px(24.0));
     if style.bold {
-        out.font_weight = Some(700.0);
+        out = out.font_weight(700.0);
     }
     if let Some(value) = color(&style.text_color) {
-        out.color = Some(value);
+        out = out.color(value);
     }
     if let Some(value) = style
         .font_size
@@ -2670,17 +2670,17 @@ fn cell_style(style: &CellStyle) -> Style {
         .ok()
         .filter(|n| n.is_finite())
     {
-        out.font_size = Some(value.clamp(6.0, 96.0) * 96. / 72.);
+        out = out.font_size(value.clamp(6.0, 96.0) * 96. / 72.);
     }
     if !style.font_family.is_empty() {
-        out.font_family = Some(vec![Family::Named(style.font_family.clone())]);
+        out = out.font_family(vec![Family::Named(style.font_family.clone())]);
     }
-    out.white_space = Some(if style.wrap_text.unwrap_or_default() {
+    out = out.white_space(if style.wrap_text.unwrap_or_default() {
         WhiteSpace::PreWrap
     } else {
         WhiteSpace::Pre
     });
-    out.line_height = Some(style.font_size.parse::<f64>().unwrap_or(11.) * 96. / 72. * 1.2);
+    out = out.line_height(style.font_size.parse::<f64>().unwrap_or(11.) * 96. / 72. * 1.2);
     out
 }
 fn grid_context(scope: &Scope, ed: Editor) -> impl Widget {
@@ -2797,8 +2797,8 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                             .width(Length::Px(width))
                             .min_width(Length::Px(width));
                         if (c as u64) < sheet["frozen_cols"].as_u64().unwrap_or(0) {
-                            style.position = Some(Position::Sticky);
-                            style.left = Some(Length::Px(
+                            style = style.position(Position::Sticky);
+                            style = style.left(Length::Px(
                                 80.0 + (window.start.1..c)
                                     .map(|prior| ed.dimension(sheet, true, prior))
                                     .sum::<f64>(),
@@ -2873,8 +2873,8 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                                 })
                                 .map(|prior| ed.dimension(sheet, false, prior))
                                 .sum();
-                            style.position = Some(Position::Sticky);
-                            style.top = Some(Length::Px(24.0 + preceding_height));
+                            style = style.position(Position::Sticky);
+                            style = style.top(Length::Px(24.0 + preceding_height));
                         }
                         style
                     })
@@ -2939,10 +2939,10 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                             .map(|diff| merge_conditional_style(base.clone(), diff))
                             .unwrap_or(base);
                         if let Some(fill) = color(&effective.fill_color) {
-                            style.background = Some(fill);
+                            style = style.background(fill);
                         }
                         if (r as u64) < sheet["frozen_rows"].as_u64().unwrap_or(0) {
-                            style.position = Some(Position::Sticky);
+                            style = style.position(Position::Sticky);
                             let preceding_height: f64 = (window.start.0..r)
                                 .filter(|prior| {
                                     *prior == 0
@@ -2961,14 +2961,14 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                                 })
                                 .map(|prior| ed.dimension(sheet, false, prior))
                                 .sum();
-                            style.top = Some(Length::Px(24.0 + preceding_height));
+                            style = style.top(Length::Px(24.0 + preceding_height));
                         }
                         if (c as u64) < sheet["frozen_cols"].as_u64().unwrap_or(0) {
-                            style.position = Some(Position::Sticky);
+                            style = style.position(Position::Sticky);
                             let preceding_width: f64 = (window.start.1..c)
                                 .map(|prior| ed.dimension(sheet, true, prior))
                                 .sum();
-                            style.left = Some(Length::Px(80.0 + preceding_width));
+                            style = style.left(Length::Px(80.0 + preceding_width));
                         }
                         style
                     })
@@ -3174,7 +3174,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                                         .color
                                         .and_then(|v| color(&v))
                                     {
-                                        result.color = Some(formatted_color);
+                                        result = result.color(formatted_color);
                                     }
                                     result
                                 })
