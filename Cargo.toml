@@ -34,7 +34,7 @@ deadpool = { version = "0.13", default-features = false, features = ["managed", 
 libsqlite3-sys = { version = "0.39.1", features = ["bundled"] }
 
 # Web
-salvo = { version = "=2.0.0-rc.2", features = ["cors", "logging", "websocket", "serve-static", "cookie", "compression"] }
+salvo = { version = "=2.0.0-rc.3", features = ["cors", "logging", "websocket", "serve-static", "cookie", "compression"] }
 
 # Auth
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
