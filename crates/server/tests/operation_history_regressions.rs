@@ -8,7 +8,7 @@ use std::time::Duration;
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Integer, Text};
-use syntra_core::error::AppError;
+use syntra_server::error::AppError;
 use syntra_server::services::operation_history::{
     MAX_HISTORY_BYTES, MAX_HISTORY_ROWS, OperationHistoryCursor, catch_up_operation_history_page,
     has_future_history, prune_operation_history_page, run_operation_history_retention,

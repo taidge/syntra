@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use image::imageops::FilterType;
 
-use syntra_core::error::AppError;
+use crate::error::AppError;
 
 use crate::services::StorageBackend;
 

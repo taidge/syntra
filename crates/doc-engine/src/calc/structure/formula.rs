@@ -198,22 +198,16 @@ fn on_edited_sheet(qualifier: Option<&str>, local: &str, edited: &str) -> bool {
     }
 }
 
-fn rewrite_operands(
-    formula: &str,
-    mut write: impl FnMut(&Term<'_>, Option<&Term<'_>>, &mut String) -> bool,
-) -> String {
-    let mut output = String::with_capacity(formula.len());
+fn scan_operands(formula: &str, mut visit: impl FnMut(usize, usize, &Term<'_>, Option<&Term<'_>>)) {
     let mut i = 0;
     while i < formula.len() {
         if formula.as_bytes()[i] == b'"' {
             let end = quoted_end(formula, i, b'"');
-            output.push_str(&formula[i..end]);
             i = end;
             continue;
         }
         let Some(first) = Term::read(formula, i) else {
             let ch = formula[i..].chars().next().unwrap();
-            output.push(ch);
             i += ch.len_utf8();
             continue;
         };
@@ -230,12 +224,56 @@ fn rewrite_operands(
             second = Some(next);
         }
         let is_function = formula[end..].trim_start().starts_with('(');
-        if chained || is_function || !write(&first, second.as_ref(), &mut output) {
-            output.push_str(&formula[i..end]);
+        if !chained && !is_function {
+            visit(i, end, &first, second.as_ref());
         }
         i = end;
     }
+}
+
+fn rewrite_operands(
+    formula: &str,
+    mut write: impl FnMut(&Term<'_>, Option<&Term<'_>>, &mut String) -> bool,
+) -> String {
+    let mut output = String::with_capacity(formula.len());
+    let mut cursor = 0;
+    scan_operands(formula, |start, end, first, second| {
+        output.push_str(&formula[cursor..start]);
+        if !write(first, second, &mut output) {
+            output.push_str(&formula[start..end]);
+        }
+        cursor = end;
+    });
+    output.push_str(&formula[cursor..]);
     output
+}
+
+/// Targets used by structural edits. An empty qualifier denotes the formula's own sheet.
+pub fn formula_sheet_targets(formula: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    scan_operands(formula, |_, _, first, second| {
+        let name = match first.sheet {
+            Some(raw) if raw.contains(['[', ']', ':']) => return,
+            Some(raw) => raw
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .map_or_else(
+                    || raw.to_lowercase(),
+                    |s| s.replace("''", "'").to_lowercase(),
+                ),
+            None if Address::parse(first.address).is_some_and(|a| {
+                second.is_some() || (!a.row.is_empty() && !a.column.is_empty())
+            }) =>
+            {
+                String::new()
+            }
+            None => return,
+        };
+        names.push(name);
+    });
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// Translate the relative components of an A1 reference during native copy and
@@ -299,6 +337,10 @@ pub fn rename_sheet_references(formula: &str, old: &str, new: &str) -> String {
         {
             return false;
         }
+        if new.is_empty() {
+            output.push_str("#REF!");
+            return true;
+        }
         output.push_str(&replacement);
         output.push_str(first.address);
         if let Some(second) = second {
@@ -313,7 +355,28 @@ pub fn rename_sheet_references(formula: &str, old: &str, new: &str) -> String {
     })
 }
 
+enum OperandEdit {
+    Unchanged,
+    Moved,
+    Removed,
+}
+
 impl AxisEdit {
+    pub fn invalidates_reference(&self, formula: &str, local: &str, edited: &str) -> bool {
+        let mut removed = false;
+        let mut scratch = String::new();
+        scan_operands(formula, |_, _, first, second| {
+            if !removed {
+                scratch.clear();
+                removed = matches!(
+                    self.write_operand(formula, first, second, local, edited, &mut scratch),
+                    OperandEdit::Removed
+                );
+            }
+        });
+        removed
+    }
+
     /// Rewrite A1 references on the edited sheet. Absolute markers affect
     /// copying, but follow the addressed cells during structural edits.
     pub fn rewrite_formula(
@@ -323,7 +386,14 @@ impl AxisEdit {
         edited_sheet: &str,
     ) -> String {
         rewrite_operands(formula, |first, second, output| {
-            self.write_operand(formula, first, second, formula_sheet, edited_sheet, output)
+            match self.write_operand(formula, first, second, formula_sheet, edited_sheet, output) {
+                OperandEdit::Unchanged => false,
+                OperandEdit::Moved => true,
+                OperandEdit::Removed => {
+                    output.push_str("#REF!");
+                    true
+                }
+            }
         })
     }
 
@@ -335,12 +405,12 @@ impl AxisEdit {
         local: &str,
         edited: &str,
         output: &mut String,
-    ) -> bool {
+    ) -> OperandEdit {
         if !on_edited_sheet(first.sheet, local, edited) {
-            return false;
+            return OperandEdit::Unchanged;
         }
         let Some(a) = Address::parse(first.address) else {
-            return false;
+            return OperandEdit::Unchanged;
         };
         if let Some(second) = second {
             // Only an explicitly qualified left endpoint can introduce a
@@ -348,17 +418,17 @@ impl AxisEdit {
             if second.sheet.is_some()
                 && (first.sheet.is_none() || !on_edited_sheet(second.sheet, local, edited))
             {
-                return false;
+                return OperandEdit::Unchanged;
             }
             let Some(b) = Address::parse(second.address) else {
-                return false;
+                return OperandEdit::Unchanged;
             };
             if a.row.is_empty() != b.row.is_empty()
                 || a.column.is_empty() != b.column.is_empty()
                 || (a.row.is_empty() && self.axis == SheetAxis::Row)
                 || (a.column.is_empty() && self.axis == SheetAxis::Column)
             {
-                return false;
+                return OperandEdit::Unchanged;
             }
             if let Some((left, right)) = self.range(&a.point, &b.point) {
                 output.push_str(first.prefix);
@@ -366,20 +436,20 @@ impl AxisEdit {
                 output.push_str(&formula[first.end..second.address_start]);
                 b.write(&right, output);
             } else {
-                output.push_str("#REF!");
+                return OperandEdit::Removed;
             }
         } else {
             if a.row.is_empty() || a.column.is_empty() {
-                return false;
+                return OperandEdit::Unchanged;
             }
             if let Some(point) = self.cell(a.point.clone()) {
                 output.push_str(first.prefix);
                 a.write(&point, output);
             } else {
-                output.push_str("#REF!");
+                return OperandEdit::Removed;
             }
         }
-        true
+        OperandEdit::Moved
     }
 }
 

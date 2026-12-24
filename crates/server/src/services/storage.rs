@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use syntra_core::config::StorageConfig;
-use syntra_core::error::AppError;
+use crate::config::StorageConfig;
+use crate::error::AppError;
 use uuid::Uuid;
 
 use crate::middleware::request_observability::with_database_stage;

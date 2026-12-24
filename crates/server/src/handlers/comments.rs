@@ -5,11 +5,11 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::NewComment;
+use crate::database::schema::comments::dsl as c;
+use crate::database::schema::users::dsl as u;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, CommentResponse, CreateCommentRequest};
-use syntra_core::error::AppError;
-use syntra_core::models::NewComment;
-use syntra_core::schema::comments::dsl as c;
-use syntra_core::schema::users::dsl as u;
 
 use crate::handlers::access::load_accessible_document;
 use crate::middleware::auth::get_user_id;
@@ -229,8 +229,8 @@ pub async fn create_comment(req: &mut Request, depot: &mut Depot, res: &mut Resp
     .await;
 
     {
-        use syntra_core::schema::documents::dsl as d;
-        use syntra_core::schema::files::dsl as f;
+        use crate::database::schema::documents::dsl as d;
+        use crate::database::schema::files::dsl as f;
         let owner: Option<String> = d::documents
             .inner_join(f::files.on(d::file_id.eq(f::id)))
             .filter(d::id.eq(&doc_id_param))

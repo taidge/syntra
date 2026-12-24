@@ -6,10 +6,10 @@ use diesel::prelude::*;
 use horme::OptionalExtension;
 use horme::RunQueryDsl;
 
-use syntra_core::error::AppError;
-use syntra_core::models::File;
-use syntra_core::schema::files::dsl as f;
-use syntra_core::schema::room_members::dsl as rm;
+use crate::database::models::File;
+use crate::database::schema::files::dsl as f;
+use crate::database::schema::room_members::dsl as rm;
+use crate::error::AppError;
 
 /// Check if user has at least `required_role` access to a room.
 pub async fn check_room_access(
@@ -18,7 +18,7 @@ pub async fn check_room_access(
     room_id: &str,
     required_role: &str,
 ) -> Result<(), AppError> {
-    use syntra_core::schema::rooms::dsl as rooms;
+    use crate::database::schema::rooms::dsl as rooms;
     let owner = rooms::rooms
         .find(room_id)
         .select(rooms::owner_id)
@@ -142,7 +142,7 @@ pub async fn load_accessible_document(
     user_id: &str,
     required_role: &str,
 ) -> Result<Option<File>, AppError> {
-    use syntra_core::schema::documents::dsl as d;
+    use crate::database::schema::documents::dsl as d;
 
     let row = d::documents
         .inner_join(f::files.on(d::file_id.eq(f::id)))

@@ -8,6 +8,7 @@ license.workspace = true
 description = "Operational transforms, protocol and live collaboration sessions for syntra"
 
 [dependencies]
+syntra-doc-engine = { path = "../doc-engine" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

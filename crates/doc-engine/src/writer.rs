@@ -286,6 +286,10 @@ pub struct ProfessionalLayout {
     pub footer_alignment: Option<Alignment>,
     pub page_numbers: bool,
     pub different_first_page: bool,
+    #[serde(default)]
+    pub first_section: SectionLayout,
+    #[serde(default)]
+    pub even_and_odd_headers: bool,
     pub sections: Vec<DocumentSection>,
     pub footnotes: Vec<DocumentNote>,
     pub endnotes: Vec<DocumentNote>,
@@ -602,8 +606,30 @@ mod office_font_line_tests {
 pub struct DocumentSection {
     pub start_block: usize,
     pub page_settings: PageSettings,
-    pub header: Option<String>,
-    pub footer: Option<String>,
+    pub header: Option<RunningText>,
+    pub footer: Option<RunningText>,
+    pub different_first_page: bool,
+    pub layout: SectionLayout,
+}
+
+/// An absent part inherits the preceding section. Empty text explicitly clears it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunningText {
+    pub text: String,
+    pub alignment: Option<Alignment>,
+    pub page_numbers: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SectionLayout {
+    pub page_number_start: Option<u32>,
+    pub break_kind: Option<String>,
+    pub first_header: Option<RunningText>,
+    pub first_footer: Option<RunningText>,
+    pub even_header: Option<RunningText>,
+    pub even_footer: Option<RunningText>,
+    pub header_page_numbers: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -776,15 +802,11 @@ impl WriterDocument {
 
     /// Extract plain text from every block, separated by newlines.
     pub fn to_plain_text(&self) -> String {
-        let mut out = String::new();
-        for block in &self.body {
-            block_to_plain_text(block, &mut out);
-        }
-        // Trim the trailing newline if present
-        if out.ends_with('\n') {
-            out.pop();
-        }
-        out
+        self.project_text(TextProjection::default())
+    }
+
+    pub fn project_text(&self, options: TextProjection) -> String {
+        projection::render(&self.body, &self.professional.revisions, options)
     }
 
     /// Find and replace text across the entire document.
@@ -903,14 +925,13 @@ impl WriterDocument {
         let clamped_start = start.min(self.body.len());
         let clamped_end = end.min(self.body.len());
 
-        let mut out = String::new();
-        for block in &self.body[clamped_start..clamped_end] {
-            block_to_plain_text(block, &mut out);
-        }
-        if out.ends_with('\n') {
-            out.pop();
-        }
-        out
+        projection::render(
+            self.body
+                .get(clamped_start..clamped_end)
+                .unwrap_or_default(),
+            &[],
+            TextProjection::default(),
+        )
     }
 }
 
@@ -964,70 +985,8 @@ fn list_item_word_count(item: &ListItem) -> usize {
     own + children
 }
 
-fn block_to_plain_text(block: &Block, out: &mut String) {
-    match block {
-        Block::Paragraph(p) => {
-            out.push_str(&runs_plain_text(&p.runs));
-            out.push('\n');
-        }
-        Block::Heading(h) => {
-            out.push_str(&runs_plain_text(&h.runs));
-            out.push('\n');
-        }
-        Block::List(list) => {
-            for item in &list.items {
-                list_item_to_plain_text(item, out, 0);
-            }
-        }
-        Block::Table(table) => {
-            for row in &table.rows {
-                let cells: Vec<String> = row
-                    .cells
-                    .iter()
-                    .map(|cell| {
-                        let mut s = String::new();
-                        for b in &cell.blocks {
-                            block_to_plain_text(b, &mut s);
-                        }
-                        s.trim_end().to_owned()
-                    })
-                    .collect();
-                out.push_str(&cells.join("\t"));
-                out.push('\n');
-            }
-        }
-        Block::CodeBlock(cb) => {
-            out.push_str(&cb.code);
-            out.push('\n');
-        }
-        Block::Blockquote(bq) => {
-            for b in &bq.blocks {
-                block_to_plain_text(b, out);
-            }
-        }
-        Block::Image(img) => {
-            if !img.alt_text.is_empty() {
-                out.push_str(&img.alt_text);
-                out.push('\n');
-            }
-        }
-        Block::HorizontalRule => {
-            out.push_str("---\n");
-        }
-        Block::PageBreak => {}
-    }
-}
-
-fn list_item_to_plain_text(item: &ListItem, out: &mut String, depth: usize) {
-    for _ in 0..depth {
-        out.push_str("  ");
-    }
-    out.push_str(&runs_plain_text(&item.runs));
-    out.push('\n');
-    for child in &item.children {
-        list_item_to_plain_text(child, out, depth + 1);
-    }
-}
+mod projection;
+pub use projection::{RevisionView, TextProjection, replace_body_text, writer_content_to_plain};
 
 // ---------------------------------------------------------------------------
 // Find-replace helpers
@@ -1384,26 +1343,18 @@ mod tests {
     }
 }
 
-// Shared compatibility adapter for legacy plain-text collaboration messages.
-#[derive(Deserialize)]
-struct WriterDocLite {
-    #[serde(default)]
-    body: Vec<serde_json::Value>,
-}
-
 pub fn extract_run_text(runs: &[serde_json::Value]) -> String {
     runs.iter()
         .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
         .collect::<String>()
 }
 
-pub fn writer_content_to_plain(content: &serde_json::Value) -> String {
-    let doc: WriterDocLite = match serde_json::from_value(content.clone()) {
-        Ok(d) => d,
-        Err(_) => return String::new(),
-    };
-    doc.body
-        .iter()
+/// Only paragraph/heading runs and explicit page breaks are addressable by a flat editor.
+pub fn writer_editable_text(content: &serde_json::Value) -> String {
+    content["body"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|block| {
             if block["type"] == "PageBreak" {
                 Some("\u{000c}".to_string())
@@ -1472,7 +1423,7 @@ pub fn replace_writer_runs(runs: &[serde_json::Value], text: &str) -> Vec<serde_
 
 pub fn writer_content_with_text(base: &serde_json::Value, text: &str) -> serde_json::Value {
     // A metadata-only save must never rewrite rich blocks or their stable IDs.
-    if writer_content_to_plain(base) == text {
+    if writer_editable_text(base) == text || writer_content_to_plain(base) == text {
         return base.clone();
     }
     let mut content = base.clone();

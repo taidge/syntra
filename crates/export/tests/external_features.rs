@@ -23,9 +23,6 @@ fn replace(bytes: &[u8], path: &str, value: &str) -> Vec<u8> {
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).unwrap();
         let name = file.name().unwrap().into_owned();
-        if name.starts_with("customXml/") {
-            continue;
-        }
         let mut data = Vec::new();
         file.read_to_end(&mut data).unwrap();
         output
@@ -49,10 +46,11 @@ fn cross_sheet_cycle_exports_readable_error_caches_without_losing_formulas() {
         .set_formula(0, 0, "=Sheet1!A1".into());
     book.recalculate();
     let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
-    let native = syntra_export::xlsx::xlsx_to_workbook(&bytes).unwrap();
-    let standard = syntra_export::xlsx::xlsx_to_workbook(&replace(&bytes, "unused", "")).unwrap();
+    let standard = syntra_export::xlsx::xlsx_to_workbook(&bytes).unwrap();
+    let mut recalculated = standard.clone();
+    recalculated.recalculate();
     for (index, formula) in ["=Other!A1", "=Sheet1!A1"].iter().enumerate() {
-        let source = native.sheets[index].get_cell(0, 0).unwrap();
+        let source = recalculated.sheets[index].get_cell(0, 0).unwrap();
         assert!(matches!(&source.value, CellValue::Error(e) if e == "Circular reference"));
         let cell = standard.sheets[index].get_cell(0, 0).unwrap();
         assert_eq!(cell.formula.as_deref(), Some(*formula));
@@ -179,7 +177,7 @@ fn external_xlsx_imports_styles_dimensions_names_validations_chart_and_simple_pi
     assert_eq!(sheet.column_widths.get(&0), Some(&140.));
     assert_eq!(sheet.row_heights.get(&0), Some(&40.));
     assert!(
-        matches!(&sheet.get_cell(1,3).unwrap().value,CellValue::Date(value) if value=="2024-01-01")
+        matches!(&sheet.get_cell(1,3).unwrap().value,CellValue::Number(value) if *value==45292.)
     );
     assert_eq!(book.named_ranges.len(), 1);
     assert_eq!(book.named_ranges[0].name, "SalesValues");
@@ -228,8 +226,7 @@ fn external_xlsx_imports_styles_dimensions_names_validations_chart_and_simple_pi
             .contains("<worksheetSource ref=\"A1:B4\" sheet=\"Data\"")
     );
     assert!(part(&exported, "xl/pivotCache/pivotCacheRecords1.xml").contains("count=\"3\""));
-    let external = replace(&exported, "unused", "");
-    let reparsed = syntra_export::xlsx::xlsx_to_workbook(&external).unwrap();
+    let reparsed = syntra_export::xlsx::xlsx_to_workbook(&exported).unwrap();
     assert_eq!(reparsed.pivot_tables.len(), 1);
     assert_eq!(reparsed.named_ranges.len(), 1);
     assert_eq!(reparsed.sheets[0].charts[0].series_sources.len(), 1);
@@ -322,10 +319,16 @@ fn external_pptx_imports_actual_coordinates_theme_runs_images_groups_charts_and_
     assert_eq!(slide.notes, "Presenter notes");
     assert_eq!(slide.transition.as_ref().unwrap().duration_ms, 750);
     assert_eq!(slide.animations.len(), 1);
-    assert_eq!(slide.animations[0].target_id, shape.id);
-    assert_eq!(slide.animations[0].effect, AnimationEffect::Fade);
-    assert_eq!(slide.animations[0].duration_ms, 600);
-    assert_eq!(slide.animations[0].delay_ms, 120);
+    assert_eq!(slide.animations[0].behaviors[0].target_id, shape.id);
+    assert_eq!(
+        slide.animations[0].behaviors[0].effect,
+        AnimationEffect::Fade
+    );
+    assert_eq!(
+        slide.animations[0].behaviors[0].timing.duration_ms,
+        Some(TimeValue::Value(600))
+    );
+    assert_eq!(slide.animations[0].timing.start[0].delay_ms, Some(120));
     let model = serde_json::to_string(&presentation).unwrap();
     assert!(!model.contains("127.0.0.1")); // external media never enters the renderable model.
     assert!(
@@ -346,9 +349,7 @@ fn external_pptx_imports_actual_coordinates_theme_runs_images_groups_charts_and_
     assert!(part(&exported, "ppt/presentation.xml").contains("cx=\"12192000\""));
     assert!(part(&exported, "ppt/slides/slide1.xml").contains("<p:pic>"));
     assert!(part(&exported, "ppt/charts/chart1.xml").contains("<c:v>20</c:v>"));
-    // Strip the native part, then verify the standard exported elements.
-    let external = replace(&exported, "unused", "");
-    let reparsed = syntra_export::pptx::pptx_to_presentation(&external).unwrap();
+    let reparsed = syntra_export::pptx::pptx_to_presentation(&exported).unwrap();
     assert!(
         reparsed.slides[0]
             .elements
@@ -566,8 +567,7 @@ fn master_decorations_and_embedded_background_images_are_real_standard_objects()
     );
     let exported = syntra_export::pptx::presentation_to_pptx(&model).unwrap();
     assert!(part(&exported, "ppt/slides/slide1.xml").contains("<p:bg><p:bgPr><a:blipFill>"));
-    let model =
-        syntra_export::pptx::pptx_to_presentation(&replace(&exported, "unused", "")).unwrap();
+    let model = syntra_export::pptx::pptx_to_presentation(&exported).unwrap();
     assert!(
         matches!(&model.slides[0].background,Background::Image(url) if url.starts_with("data:image/png;base64,"))
     );
@@ -764,8 +764,7 @@ fn standard_pptx_page_size_uses_model_pixels_for_landscape_portrait_and_fraction
         );
         assert!(xml.contains(&expected), "{xml}");
         assert!(xml.contains("<p:notesSz cx=\"6858000\" cy=\"9144000\"/>"));
-        let standard_only = replace(&bytes, "unused", "");
-        let imported = syntra_export::pptx::pptx_to_presentation(&standard_only).unwrap();
+        let imported = syntra_export::pptx::pptx_to_presentation(&bytes).unwrap();
         assert!((imported.metadata.slide_width - width).abs() < 0.001);
         assert!((imported.metadata.slide_height - height).abs() < 0.001);
     }
@@ -935,5 +934,298 @@ fn blank_pivot_keys_do_not_grant_ownership_of_the_next_row() {
             reopened.sheets[1].get_cell(below, 1).unwrap().value,
             CellValue::Number(99.)
         ));
+    }
+}
+
+#[test]
+fn external_edits_are_authoritative_even_with_a_conflicting_private_model() {
+    fn with_private_part(bytes: Vec<u8>, path: &str, model: serde_json::Value) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut hashes = serde_json::Map::new();
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            let name = file.name().unwrap().into_owned();
+            assert!(!name.starts_with("customXml/"));
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).unwrap();
+            hashes.insert(name, format!("{:x}", Sha256::digest(&content)).into());
+        }
+        let mut zip = ZipWriter::new_append(archive.into_inner()).unwrap();
+        zip.start_file(path, SimpleFileOptions::default()).unwrap();
+        serde_json::to_writer(&mut zip, &serde_json::json!({"parts":hashes,"model":model}))
+            .unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+    let mut book = Workbook::new("Book".into());
+    book.sheets[0].set_cell(0, 0, CellValue::Number(12.));
+    let bytes = syntra_export::xlsx::workbook_to_xlsx(&book).unwrap();
+    let path = "xl/worksheets/sheet1.xml";
+    let changed = replace(
+        &bytes,
+        path,
+        &part(&bytes, path).replace("<v>12</v>", "<v>42</v>"),
+    );
+    let bytes = with_private_part(
+        changed,
+        "customXml/syntra-workbook.json",
+        serde_json::json!(book),
+    );
+    let imported = syntra_export::xlsx::xlsx_to_workbook(&bytes).unwrap();
+    assert!(matches!(
+        imported.sheets[0].get_cell(0, 0).unwrap().value,
+        CellValue::Number(42.)
+    ));
+    let mut slides = Presentation::new("Slides".into());
+    slides.slides[0].add_text_box(0., 0., 120., 50., "before");
+    let bytes = syntra_export::pptx::presentation_to_pptx(&slides).unwrap();
+    let path = "ppt/slides/slide1.xml";
+    let changed = replace(&bytes, path, &part(&bytes, path).replace("before", "after"));
+    let bytes = with_private_part(
+        changed,
+        "customXml/syntra-presentation.json",
+        serde_json::json!(slides),
+    );
+    let imported = syntra_export::pptx::pptx_to_presentation(&bytes).unwrap();
+    assert_eq!(imported.find_text("after"), vec![0]);
+    assert!(imported.find_text("before").is_empty());
+}
+
+#[test]
+fn edit_rich_sheets_by_identity() {
+    use syntra_export::xlsx::*;
+    let mut book = xlsx_to_workbook(include_bytes!("fixtures/external-rich.xlsx")).unwrap();
+    let data = book.sheets[0].id;
+    let summary = book.sheets[1].id;
+    let i = book.edit_sheet(data, SheetEdit::Duplicate).unwrap();
+    assert_ne!(book.sheets[i].charts[0].id, book.sheets[0].charts[0].id);
+    assert_eq!(
+        book.sheets[i].data_validations.len(),
+        book.sheets[0].data_validations.len()
+    );
+    assert_eq!(book.pivot_tables.len(), 1);
+    let j = book.edit_sheet(summary, SheetEdit::Duplicate).unwrap();
+    let copy = book.sheets[j].id;
+    book.edit_sheet(copy, SheetEdit::MoveTo(0)).unwrap();
+    book.edit_sheet(data, SheetEdit::Rename("Source data".into()))
+        .unwrap();
+    assert_eq!(book.pivot_tables[1].target_sheet_id, copy);
+    assert_eq!(book.pivot_tables[1].source_sheet_id, data);
+    let reopened = xlsx_to_workbook(&workbook_to_xlsx(&book).unwrap()).unwrap();
+    assert_eq!(reopened.pivot_tables.len(), 2);
+    assert_eq!(reopened.sheets[0].name, book.sheets[0].name);
+    book.edit_sheet(data, SheetEdit::Delete).unwrap();
+    assert!(book.pivot_tables.is_empty());
+}
+
+#[test]
+fn nested_timeline_preserves_siblings_and_reports_unmapped_behavior() {
+    use syntra_export::pptx::*;
+    let bytes = include_bytes!("fixtures/external-rich.pptx");
+    let path = "ppt/slides/slide1.xml";
+    let xml = part(bytes, path);
+    let start = xml.find("<p:par><p:cTn id=\"2\"").unwrap();
+    let effect = &xml[start..start + xml[start..].find("</p:par>").unwrap() + 8];
+    let second = effect
+        .replace("withEffect", "afterEffect")
+        .replace("120", "340")
+        .replace("id=\"2\"", "id=\"7\"")
+        .replace("id=\"3\" dur", "id=\"8\" dur");
+    let group = format!(
+        r#"<p:seq><p:cTn id="4"><p:childTnLst><p:par><p:cTn id="5"><p:stCondLst><p:cond delay="45"/></p:stCondLst><p:childTnLst>{effect}{second}<p:animMotion><p:cBhvr><p:tgtEl><p:spTgt spid="3"/></p:tgtEl></p:cBhvr></p:animMotion></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>"#
+    );
+    let deck = pptx_to_presentation(&replace(bytes, path, &xml.replace(effect, &group))).unwrap();
+    assert!(
+        deck.metadata
+            .import_warnings
+            .iter()
+            .any(|w| w.contains("Slide 1, shape 3") && w.contains("animMotion"))
+    );
+    let reopened = pptx_to_presentation(&presentation_to_pptx(&deck).unwrap()).unwrap();
+    for model in [&deck, &reopened] {
+        let a = &model.slides[0].animations;
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].timing_path, a[1].timing_path);
+        assert_eq!(a[0].timing_path.len(), 2);
+        assert!(a[0].timing_path[0].sequential);
+        assert_eq!(a[0].timing_path[1].timing.start[0].delay_ms, Some(45));
+        assert_eq!(a[0].trigger, AnimationTrigger::WithPrevious);
+        assert_eq!(a[1].trigger, AnimationTrigger::AfterPrevious);
+        assert_eq!(a[1].timing.start[0].delay_ms, Some(340));
+    }
+}
+
+#[test]
+fn relocated_docx_sections_keep_scope_inheritance_and_number_restart() {
+    use syntra_export::docx::*;
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (path, xml) in [
+        (
+            "_rels/.rels",
+            r#"<Relationships><Relationship Id="d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="custom/story.xml"/></Relationships>"#,
+        ),
+        (
+            "custom/_rels/story.xml.rels",
+            r#"<Relationships><Relationship Id="a" Type="rel/header" Target="../a.xml"/><Relationship Id="b" Type="rel/header" Target="b.xml"/><Relationship Id="s" Type="rel/settings" Target="opts.xml"/><Relationship Id="sty" Type="rel/styles" Target="style.xml"/></Relationships>"#,
+        ),
+        (
+            "custom/story.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+ <w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="a"/><w:headerReference w:type="first" r:id="b"/><w:pgSz w:w="10000" w:h="13000"/><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>A</w:t></w:r></w:p>
+ <w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="b"/><w:headerReference w:type="even" r:id="a"/><w:type w:val="oddPage"/><w:pgSz w:w="14000" w:h="11000" w:orient="landscape"/><w:pgNumType w:start="9"/></w:sectPr></w:pPr><w:r><w:t>B</w:t></w:r></w:p>
+ <w:p><w:r><w:t>C</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        ),
+        ("a.xml", "<hdr><p><r><t>Initial</t></r></p></hdr>"),
+        ("custom/b.xml", "<hdr><p><r><t>Next</t></r></p></hdr>"),
+        (
+            "custom/style.xml",
+            r#"<styles><docDefaults><lang val="de-DE"/></docDefaults></styles>"#,
+        ),
+        (
+            "custom/opts.xml",
+            "<settings><evenAndOddHeaders/></settings>",
+        ),
+    ] {
+        zip.start_file(path, SimpleFileOptions::default()).unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let original = docx_to_writer(&bytes).unwrap();
+    assert_eq!(original.professional.language.as_deref(), Some("de-DE"));
+    let mut model = original;
+    for _ in 0..3 {
+        let p = &model.professional;
+        assert_eq!(model.body.len(), 3);
+        assert_eq!(p.header, "Initial");
+        assert!(p.different_first_page && p.even_and_odd_headers);
+        assert_eq!(p.first_section.first_header.as_ref().unwrap().text, "Next");
+        assert_eq!(p.sections.len(), 2);
+        let second = &p.sections[0];
+        assert_eq!(second.start_block, 1);
+        assert!(second.page_settings.width_mm > model.page_settings.width_mm);
+        assert_eq!(second.header.as_ref().unwrap().text, "Next");
+        assert_eq!(second.layout.even_header.as_ref().unwrap().text, "Initial");
+        assert_eq!(second.layout.page_number_start, Some(9));
+        assert_eq!(second.layout.break_kind.as_deref(), Some("oddPage"));
+        assert_eq!(p.sections[1].start_block, 2);
+        assert!(p.sections[1].header.is_none());
+        model = docx_to_writer(&writer_to_docx(&model).unwrap()).unwrap();
+    }
+    let rels = "custom/_rels/story.xml.rels";
+    for target in ["style.xml", "b.xml", "opts.xml"] {
+        let broken = replace(
+            &bytes,
+            rels,
+            &part(&bytes, rels).replace(target, "missing.xml"),
+        );
+        assert!(docx_to_writer(&broken).is_err());
+    }
+}
+
+#[test]
+fn compound_effect_keeps_trigger_and_rejects_dangling_sources() {
+    use syntra_export::pptx::*;
+    let bytes = include_bytes!("fixtures/external-rich.pptx");
+    let path = "ppt/slides/slide1.xml";
+    let xml=part(bytes,path).replace(r#"<p:cond delay="120"/>"#,r#"<p:cond delay="120" evt="onClick"><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cond>"#)
+ .replace("</p:animEffect>",r#"</p:animEffect><p:seq><p:cTn id="6"><p:childTnLst><p:par><p:cTn id="7" repeatDur="800"><p:childTnLst><p:animMotion path="M 0 0 L 1 1 E" origin="parent"><p:cBhvr><p:cTn id="8" dur="330" repeatCount="2500"><p:stCondLst><p:cond evt="onEnd" delay="25"><p:tn val="3"/></p:cond></p:stCondLst><p:endCondLst><p:cond evt="onNext" delay="0"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:endCondLst></p:cTn><p:tgtEl><p:spTgt spid="3"/></p:tgtEl></p:cBhvr></p:animMotion></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>"#);
+    let deck = pptx_to_presentation(&replace(bytes, path, &xml)).unwrap();
+    let mut reopened = pptx_to_presentation(&presentation_to_pptx(&deck).unwrap()).unwrap();
+    for model in [&deck, &reopened] {
+        let slide = &model.slides[0];
+        let SlideElement::TextBox(text) = &slide.elements[0] else {
+            panic!()
+        };
+        assert_eq!(slide.animations.len(), 1);
+        let a = &slide.animations[0];
+        assert_eq!(a.timing.start[0].source, Some(TimingSource::Shape(text.id)));
+        assert_eq!(a.behaviors.len(), 2);
+        let b = &a.behaviors[1];
+        assert!(a.behaviors[0].timing_path.is_empty());
+        assert_eq!(b.timing_path.len(), 2);
+        assert!(b.timing_path[0].sequential);
+        assert!(!b.timing_path[1].sequential);
+        assert_eq!(
+            b.timing_path[1].timing.repeat_duration_ms,
+            Some(TimeValue::Value(800))
+        );
+        assert_eq!(b.target_id, a.behaviors[0].target_id);
+        assert_eq!(
+            b.effect,
+            AnimationEffect::Motion {
+                path: Some("M 0 0 L 1 1 E".into()),
+                vectors: AnimationVectors::default(),
+                rotation_center: None,
+                origin: MotionOrigin::Parent
+            }
+        );
+        assert_eq!(b.timing.duration_ms, Some(TimeValue::Value(330)));
+        assert_eq!(b.timing.repeat_count, Some(TimeValue::Value(2500)));
+        assert_eq!(b.timing.start[0].source, Some(TimingSource::Node(3)));
+        assert_eq!(b.timing.start[0].delay_ms, Some(25));
+        assert_eq!(b.timing.end[0].source, Some(TimingSource::Slide));
+    }
+    let mut broken = reopened.clone();
+    broken.slides[0].animations[0].behaviors.remove(0);
+    assert!(
+        presentation_to_pptx(&broken)
+            .unwrap_err()
+            .contains("time node 3")
+    );
+    reopened.slides[0].elements.remove(0);
+    assert!(
+        presentation_to_pptx(&reopened)
+            .unwrap_err()
+            .contains("event source")
+    );
+}
+
+#[test]
+fn vectors_roundtrip_without_a_motion_path_or_preset_approximation() {
+    use syntra_export::pptx::*;
+    let bytes = include_bytes!("fixtures/external-rich.pptx");
+    let path = "ppt/slides/slide1.xml";
+    let xml = part(bytes, path);
+    let start = xml.find("<p:animEffect").unwrap();
+    let end = xml.find("</p:animEffect>").unwrap() + "</p:animEffect>".len();
+    let common =
+        &xml[xml.find("<p:cBhvr>").unwrap()..xml.find("</p:cBhvr>").unwrap() + "</p:cBhvr>".len()];
+    let xml = format!(
+        r#"{}<p:animMotion origin="layout">{}<p:from x="-3000" y="4000"/><p:to x="12500" y="-25000"/><p:rCtr x="-5000" y="50000"/></p:animMotion><p:animScale zoomContents="0">{}<p:by x="200000" y="150000"/></p:animScale>{}"#,
+        &xml[..start],
+        common,
+        common.replacen("id=\"3\"", "id=\"17\"", 1),
+        &xml[end..]
+    );
+    let deck = pptx_to_presentation(&replace(bytes, path, &xml)).unwrap();
+    let saved = presentation_to_pptx(&deck).unwrap();
+    let second = pptx_to_presentation(&saved).unwrap();
+    for doc in [&deck, &second] {
+        let behaviors = &doc.slides[0].animations[0].behaviors;
+        assert_eq!(behaviors.len(), 2);
+        let point = |x, y| Some(AnimationPoint { x, y });
+        assert_eq!(
+            behaviors[0].effect,
+            AnimationEffect::Motion {
+                origin: MotionOrigin::Layout,
+                path: None,
+                vectors: AnimationVectors {
+                    by: None,
+                    from: point(-3000, 4000),
+                    to: point(12500, -25000)
+                },
+                rotation_center: point(-5000, 50000)
+            }
+        );
+        assert_eq!(
+            behaviors[1].effect,
+            AnimationEffect::Scale {
+                vectors: AnimationVectors {
+                    by: point(200000, 150000),
+                    ..Default::default()
+                },
+                zoom_contents: Some(false)
+            }
+        );
     }
 }

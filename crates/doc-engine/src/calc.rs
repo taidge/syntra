@@ -6,18 +6,87 @@ use uuid::Uuid;
 #[path = "calc_format.rs"]
 mod display_format;
 mod lookup;
+mod sheet_edit;
+pub use sheet_edit::{SheetEdit, SheetEditError};
 mod pivot;
 mod workbook_eval;
-pub use display_format::{FormattedCell, format_cell_value, format_display_value};
+pub use display_format::{
+    FormattedCell, format_cell_in_system, format_cell_value, format_display_in_system,
+    format_display_value,
+};
 use workbook_eval::{CellKey, FormulaEvaluator, WorkbookView};
 pub use workbook_eval::{evaluate_cells, recalculate_sheets};
 mod structure;
 use structure::adjust_formula_refs;
-pub use structure::{AxisEdit, SheetAxis, rename_sheet_references};
+pub use structure::{
+    AxisEdit, AxisTransform, SheetAxis, formula_sheet_targets, rename_sheet_references,
+};
 
 // ---------------------------------------------------------------------------
 // Workbook
 // ---------------------------------------------------------------------------
+
+/// Worksheet names in the editor must remain usable in SpreadsheetML.
+pub fn valid_sheet_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.encode_utf16().count() <= 31
+        && !name.starts_with('\'')
+        && !name.ends_with('\'')
+        && !name.contains(['[', ']', ':', '*', '?', '/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+pub fn sheet_name_taken(sheets: &[String], name: &str, skip: Option<usize>) -> bool {
+    let folded = name.to_lowercase();
+    sheets
+        .iter()
+        .enumerate()
+        .any(|(si, other)| Some(si) != skip && other.to_lowercase() == folded)
+}
+
+pub fn copy_sheet_name(sheets: &[String], source: usize) -> String {
+    let names: std::collections::HashSet<_> = sheets.iter().map(|s| s.to_lowercase()).collect();
+    for n in 1.. {
+        let suffix = if n == 1 {
+            " copy".to_string()
+        } else {
+            format!(" copy {n}")
+        };
+        let mut budget = 31 - suffix.len();
+        let prefix: String = sheets[source]
+            .chars()
+            .take_while(|c| {
+                if c.len_utf16() > budget {
+                    return false;
+                }
+                budget -= c.len_utf16();
+                true
+            })
+            .collect();
+        let name = prefix + &suffix;
+        if !names.contains(&name.to_lowercase()) {
+            return name;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn worksheet_names_reserve_suffix_space_and_ignore_case() {
+    for name in ["", "   ", "A/B", "'start", "end'", "[old]", "name?", "a:b"] {
+        assert!(!valid_sheet_name(name));
+    }
+    assert!(valid_sheet_name("Sam's Data"));
+    let mut names = vec!["A".repeat(31)];
+    assert!(valid_sheet_name(&names[0]));
+    assert!(!valid_sheet_name(&"a".repeat(32)));
+    assert!(sheet_name_taken(&names, &"a".repeat(31), None));
+    names.push(copy_sheet_name(&names, 0).to_uppercase());
+    let next = copy_sheet_name(&names, 0);
+    assert!(valid_sheet_name(&next) && next.ends_with(" copy 2"));
+    let next = copy_sheet_name(&["\u{1F980}".repeat(15)], 0);
+    assert!(valid_sheet_name(&next));
+}
 
 /// A Calc workbook — spreadsheet similar to Excel / Google Sheets.
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +106,8 @@ pub struct Workbook {
 pub struct WorkbookMetadata {
     pub author: Option<String>,
     #[serde(default)]
+    pub date1904: bool,
+    #[serde(default)]
     pub xlsx_import_revision: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_warnings: Vec<String>,
@@ -49,6 +120,7 @@ impl Default for WorkbookMetadata {
         let now = chrono::Utc::now();
         Self {
             author: None,
+            date1904: false,
             xlsx_import_revision: 0,
             import_warnings: Vec::new(),
             created_at: now,
@@ -58,6 +130,16 @@ impl Default for WorkbookMetadata {
 }
 
 impl Workbook {
+    pub fn validate_sheet_names(&self) -> Result<(), String> {
+        let mut names = std::collections::HashSet::new();
+        for sheet in &self.sheets {
+            if !valid_sheet_name(&sheet.name) || !names.insert(sheet.name.to_lowercase()) {
+                return Err("Invalid or duplicate worksheet name".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Refresh formula caches with references resolved across all worksheets.
     pub fn recalculate(&mut self) -> CalculationStats {
         recalculate_sheets(&mut self.sheets)
@@ -83,14 +165,17 @@ impl Workbook {
 
     /// Edit the sheet and update references to it throughout this workbook.
     pub fn apply_axis_edit(&mut self, sheet_id: Uuid, edit: AxisEdit) -> bool {
+        self.try_axis_edit(sheet_id, edit).is_ok()
+    }
+    fn try_axis_edit(&mut self, sheet_id: Uuid, edit: AxisEdit) -> Result<(), SheetEditError> {
         let Some(sheet) = self.sheets.iter_mut().find(|sheet| sheet.id == sheet_id) else {
-            return false;
+            return Err(SheetEditError::MissingSheet);
         };
         let Some(pivots) = edit.relocate_pivots(sheet_id, &self.pivot_tables) else {
-            return false;
+            return Err(SheetEditError::PivotConflict);
         };
         if !sheet.apply_axis_edit(edit) {
-            return false;
+            return Err(SheetEditError::OutOfBounds);
         }
         self.pivot_tables = pivots;
         let edited_name = sheet.name.clone();
@@ -109,7 +194,7 @@ impl Workbook {
         {
             range.apply_axis_edit(edit);
         }
-        true
+        Ok(())
     }
 }
 
@@ -258,7 +343,23 @@ impl Sheet {
                 && row <= validation.range_end.row
                 && col >= validation.range_start.col
                 && col <= validation.range_end.col
-                && !validation.rule.accepts(value)
+                && !match &validation.rule {
+                    ValidationRule::CustomFormula(_) => {
+                        let _scope = EvaluationScope::enter();
+                        EVALUATION.with(|slot| {
+                            let mut pass = slot.borrow_mut();
+                            let pass = pass.as_mut().unwrap();
+                            pass.scheduled.insert((0, row, col));
+                            pass.values.insert((0, row, col), value.clone());
+                        });
+                        validate_custom_formulas(
+                            std::slice::from_ref(self),
+                            [(0, CellRef::new(row, col), validation)],
+                        )
+                        .is_ok()
+                    }
+                    rule => rule.accepts(value),
+                }
             {
                 return Err(validation
                     .error_message
@@ -687,9 +788,50 @@ pub enum ValidationRule {
     WholeNumberBetween(i64, i64),
     DecimalBetween(f64, f64),
     List(Vec<String>),
-    DateBetween(String, String),
+    DateBetween(f64, f64),
     TextLengthBetween(u32, u32),
     CustomFormula(String),
+}
+
+/// Evaluate against the proposed worksheet state, sharing one dependency cache.
+/// References are relative to the top-left cell of the validation range.
+pub fn validate_custom_formulas<'a>(
+    sheets: &[Sheet],
+    checks: impl IntoIterator<Item = (usize, CellRef, &'a DataValidation)>,
+) -> Result<(), String> {
+    let _scope = EvaluationScope::enter();
+    let view = WorkbookView::new(sheets);
+    for (si, point, validation) in checks {
+        let ValidationRule::CustomFormula(formula) = &validation.rule else {
+            return Err("Expected a custom validation formula".into());
+        };
+        if si >= sheets.len() {
+            return Err("Missing validation worksheet".into());
+        }
+        let origin = &validation.range_start;
+        let shifted = adjust_formula_refs(
+            formula,
+            i64::from(point.row) - i64::from(origin.row),
+            i64::from(point.col) - i64::from(origin.col),
+        );
+        match view.at(si).evaluate_formula(&shifted) {
+            CellValue::Boolean(true) => {}
+            CellValue::Number(n) if n.is_finite() && n != 0.0 => {}
+            CellValue::Error(error) => {
+                return Err(format!(
+                    "Cannot evaluate validation at {}: {error}",
+                    point.to_a1()
+                ));
+            }
+            _ => {
+                return Err(validation
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "Cell value violates data validation".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ValidationRule {
@@ -701,14 +843,11 @@ impl ValidationRule {
                 }
                 _ => false,
             },
-            Self::DecimalBetween(low, high) => {
+            Self::DecimalBetween(low, high) | Self::DateBetween(low, high) => {
                 matches!(value, CellValue::Number(value) if value >= low && value <= high)
             }
             Self::List(options) => {
                 matches!(value, CellValue::Text(value) if options.iter().any(|item| item == value))
-            }
-            Self::DateBetween(low, high) => {
-                matches!(value, CellValue::Date(value) if value >= low && value <= high)
             }
             Self::TextLengthBetween(low, high) => match value {
                 CellValue::Text(value) => {
@@ -717,9 +856,8 @@ impl ValidationRule {
                 }
                 _ => false,
             },
-            // Formula evaluation belongs to the workbook calculation engine;
-            // retaining the rule is still useful for XLSX round-tripping.
-            Self::CustomFormula(_) => true,
+            // Without a worksheet context a formula cannot authorize input.
+            Self::CustomFormula(_) => false,
         }
     }
 }
@@ -3772,6 +3910,31 @@ mod tests {
             CellValue::Empty => {}
             other => panic!("Expected Empty, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn custom_validation_overrides_the_old_value_only_during_the_check() {
+        let mut sheet = Sheet::new("Rules".into());
+        sheet.set_cell(1, 0, CellValue::Number(5.));
+        sheet.set_formula(1, 1, "=A2+10".into());
+        sheet.data_validations.push(DataValidation {
+            range_start: CellRef::new(0, 1),
+            range_end: CellRef::new(3, 1),
+            rule: ValidationRule::CustomFormula("B1>A1".into()),
+            input_message: None,
+            error_message: Some("Rejected".into()),
+        });
+        assert_eq!(
+            sheet
+                .validate_value(1, 1, &CellValue::Number(4.))
+                .unwrap_err(),
+            "Rejected"
+        );
+        assert!(sheet.validate_value(1, 1, &CellValue::Number(6.)).is_ok());
+        assert!(matches!(
+            sheet.evaluate_formula("B2"),
+            CellValue::Number(15.)
+        ));
     }
 
     #[test]

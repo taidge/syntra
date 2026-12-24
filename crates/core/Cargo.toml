@@ -5,16 +5,10 @@ edition.workspace = true
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "Shared types, models, and DTOs for syntra"
-
-[features]
-async-db = ["dep:diesel", "dep:horme"]
+description = "Shared types and DTOs for syntra"
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true, features = ["js"] }
 chrono = { workspace = true }
-thiserror = { workspace = true }
-diesel = { workspace = true, optional = true }
-horme = { workspace = true, optional = true }

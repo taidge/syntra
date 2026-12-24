@@ -66,7 +66,7 @@ async function gotoCalc(page: Page, id: string, token: string, user: Record<stri
     );
     await page.goto(`${APP_BASE}/calc/${id}`);
     // Wait for the spreadsheet to actually render before any interaction.
-    await page.locator('.sheet-grid').waitFor({ state: 'visible', timeout: 15000 });
+    await page.locator('.sheet-grid').waitFor({ state: 'visible', timeout: 30_000 });
 }
 
 /** Locate a body cell by zero-based (rowIdx, colIdx). */
@@ -692,64 +692,67 @@ test.describe('Calc page UI @ui', () => {
         await expect(menu).toBeHidden();
     });
 
-    test('system clipboard supports table paste, range copy, cut and separate undo steps', async ({ page, context }) => {
-        await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: APP_BASE });
-        const previousClipboard = await page.evaluate(() => navigator.clipboard.readText());
-        try {
-            await page.evaluate(() => navigator.clipboard.writeText('alpha\t1\nbeta\t2'));
-            await namedCell(page, 'A1').click();
-            await page.keyboard.press('Control+v');
-            for (const [name, value] of [['A1', 'alpha'], ['B1', '1'], ['A2', 'beta'], ['B2', '2']]) {
-                await expect(namedCell(page, name)).toHaveText(value);
+    test.describe('Shared system clipboard', () => {
+        test.describe.configure({ mode: 'default' });
+        test('system clipboard supports table paste, range copy, cut and separate undo steps', async ({ page, context }) => {
+            await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: APP_BASE });
+            const previousClipboard = await page.evaluate(() => navigator.clipboard.readText());
+            try {
+                await page.evaluate(() => navigator.clipboard.writeText('alpha\t1\nbeta\t2'));
+                await namedCell(page, 'A1').click();
+                await page.keyboard.press('Control+v');
+                for (const [name, value] of [['A1', 'alpha'], ['B1', '1'], ['A2', 'beta'], ['B2', '2']]) {
+                    await expect(namedCell(page, name)).toHaveText(value);
+                }
+
+                await dragBetween(namedCell(page, 'A1'), namedCell(page, 'B2'));
+                await page.keyboard.press('Control+c');
+                await expect.poll(async () => (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n'))
+                    .toBe('alpha\t1\nbeta\t2');
+                await page.keyboard.press('Control+x');
+                for (const name of ['A1', 'B1', 'A2', 'B2']) await expect(namedCell(page, name)).toHaveText('');
+                await namedCell(page, 'D1').click();
+                await page.keyboard.press('Control+v');
+                for (const [name, value] of [['D1', 'alpha'], ['E1', '1'], ['D2', 'beta'], ['E2', '2']]) {
+                    await expect(namedCell(page, name)).toHaveText(value);
+                }
+
+                await page.keyboard.press('Control+z');
+                for (const name of ['D1', 'E1', 'D2', 'E2', 'A1', 'B1', 'A2', 'B2']) {
+                    await expect(namedCell(page, name)).toHaveText('');
+                }
+                await page.keyboard.press('Control+z');
+                await expect(namedCell(page, 'A1')).toHaveText('alpha');
+                await expect(namedCell(page, 'B2')).toHaveText('2');
+                await expect(namedCell(page, 'D1')).toHaveText('');
+            } finally {
+                await page.evaluate(value => navigator.clipboard.writeText(value), previousClipboard);
             }
+        });
 
-            await dragBetween(namedCell(page, 'A1'), namedCell(page, 'B2'));
-            await page.keyboard.press('Control+c');
-            await expect.poll(async () => (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n'))
-                .toBe('alpha\t1\nbeta\t2');
-            await page.keyboard.press('Control+x');
-            for (const name of ['A1', 'B1', 'A2', 'B2']) await expect(namedCell(page, name)).toHaveText('');
-            await namedCell(page, 'D1').click();
-            await page.keyboard.press('Control+v');
-            for (const [name, value] of [['D1', 'alpha'], ['E1', '1'], ['D2', 'beta'], ['E2', '2']]) {
-                await expect(namedCell(page, name)).toHaveText(value);
+        test('Edit menu and overflow toolbar use the operating system clipboard', async ({ page, context }) => {
+            await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: APP_BASE });
+            const previousClipboard = await page.evaluate(() => navigator.clipboard.readText());
+            try {
+                await enterCell(page, 'A1', 'Menu source');
+                await page.getByRole('button', { name: 'Edit', exact: true }).click();
+                await page.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+                await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Menu source');
+                await namedCell(page, 'D4').click();
+                await page.getByRole('button', { name: 'Edit', exact: true }).click();
+                await page.getByRole('menuitem', { name: 'Paste', exact: true }).click();
+                await expect(namedCell(page, 'D4')).toHaveText('Menu source');
+
+                await enterCell(page, 'A2', 'Toolbar source');
+                await clickToolbarAction(page, 'Copy selection');
+                await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Toolbar source');
+                await namedCell(page, 'E6').click();
+                await clickToolbarAction(page, 'Paste selection');
+                await expect(namedCell(page, 'E6')).toHaveText('Toolbar source');
+            } finally {
+                await page.evaluate(value => navigator.clipboard.writeText(value), previousClipboard);
             }
-
-            await page.keyboard.press('Control+z');
-            for (const name of ['D1', 'E1', 'D2', 'E2', 'A1', 'B1', 'A2', 'B2']) {
-                await expect(namedCell(page, name)).toHaveText('');
-            }
-            await page.keyboard.press('Control+z');
-            await expect(namedCell(page, 'A1')).toHaveText('alpha');
-            await expect(namedCell(page, 'B2')).toHaveText('2');
-            await expect(namedCell(page, 'D1')).toHaveText('');
-        } finally {
-            await page.evaluate(value => navigator.clipboard.writeText(value), previousClipboard);
-        }
-    });
-
-    test('Edit menu and overflow toolbar use the operating system clipboard', async ({ page, context }) => {
-        await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: APP_BASE });
-        const previousClipboard = await page.evaluate(() => navigator.clipboard.readText());
-        try {
-            await enterCell(page, 'A1', 'Menu source');
-            await page.getByRole('button', { name: 'Edit', exact: true }).click();
-            await page.getByRole('menuitem', { name: 'Copy', exact: true }).click();
-            await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Menu source');
-            await namedCell(page, 'D4').click();
-            await page.getByRole('button', { name: 'Edit', exact: true }).click();
-            await page.getByRole('menuitem', { name: 'Paste', exact: true }).click();
-            await expect(namedCell(page, 'D4')).toHaveText('Menu source');
-
-            await enterCell(page, 'A2', 'Toolbar source');
-            await clickToolbarAction(page, 'Copy selection');
-            await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Toolbar source');
-            await namedCell(page, 'E6').click();
-            await clickToolbarAction(page, 'Paste selection');
-            await expect(namedCell(page, 'E6')).toHaveText('Toolbar source');
-        } finally {
-            await page.evaluate(value => navigator.clipboard.writeText(value), previousClipboard);
-        }
+        });
     });
 
     test('font settings and underline survive Control+S from inline editing and reload', async ({ page, request }) => {

@@ -5,10 +5,10 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::NewIpRestriction;
+use crate::database::schema::ip_restrictions::dsl as ip;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, CreateIpRestrictionRequest, IpRestrictionResponse};
-use syntra_core::error::AppError;
-use syntra_core::models::NewIpRestriction;
-use syntra_core::schema::ip_restrictions::dsl as ip;
 
 use crate::middleware::auth::{get_user_id, get_user_role};
 

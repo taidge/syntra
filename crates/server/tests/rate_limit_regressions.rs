@@ -7,7 +7,7 @@ use salvo::conn::Acceptor;
 use salvo::prelude::*;
 use serde_json::{Value, json};
 use syntra_collab::CollabManager;
-use syntra_core::config::AppConfig;
+use syntra_server::config::AppConfig;
 use syntra_server::routes::create_router;
 use syntra_server::services::{NotificationBus, StorageBackend, WopiSessionStore};
 use syntra_server::state::{AppState, DbPool};

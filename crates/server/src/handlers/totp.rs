@@ -6,11 +6,11 @@ use rand::RngExt;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{NewTotpSecret, TotpSecret, User};
+use crate::database::schema::totp_secrets::dsl as ts;
+use crate::database::schema::users::dsl as u;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, TotpSetupRequest, TotpSetupResponse, TotpVerifyRequest};
-use syntra_core::error::AppError;
-use syntra_core::models::{NewTotpSecret, TotpSecret, User};
-use syntra_core::schema::totp_secrets::dsl as ts;
-use syntra_core::schema::users::dsl as u;
 
 use crate::middleware::auth::get_user_id;
 use crate::services::password_crypto;

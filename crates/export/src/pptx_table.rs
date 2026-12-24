@@ -70,54 +70,8 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
                         MAX_XML,
                         "Native table XML expansion budget exceeded",
                     )?;
-                    if !table.width.is_finite()
-                        || !table.height.is_finite()
-                        || table.width <= 0.
-                        || table.height <= 0.
-                        || table.width > 100_000.
-                        || table.height > 100_000.
-                        || !table.x.is_finite()
-                        || !table.y.is_finite()
-                        || table.x.abs() > 10_000_000.
-                        || table.y.abs() > 10_000_000.
-                        || !table.rotation.is_finite()
-                    {
-                        return Err("Native table has invalid finite geometry".into());
-                    }
-                    if table
-                        .column_widths
-                        .iter()
-                        .chain(&table.row_heights)
-                        .any(|n| !n.is_finite() || *n <= 0. || *n > 10_000_000.)
-                    {
-                        return Err(
-                            "Native table grid dimensions must be finite and positive".into()
-                        );
-                    }
-                    let mut owners = vec![false; grid];
+                    table.validate_grid()?;
                     for cell in &table.cells {
-                        let row_end = cell
-                            .row
-                            .checked_add(cell.row_span)
-                            .filter(|n| cell.row_span > 0 && *n <= rows)
-                            .ok_or("Native table owner row/span is outside the grid")?;
-                        let column_end = cell
-                            .column
-                            .checked_add(cell.column_span)
-                            .filter(|n| cell.column_span > 0 && *n <= columns)
-                            .ok_or("Native table owner column/span is outside the grid")?;
-                        if cell.row >= rows || cell.column >= columns {
-                            return Err("Native table owner is outside the grid".into());
-                        }
-                        for row in cell.row..row_end {
-                            for column in cell.column..column_end {
-                                let owner = &mut owners[row * columns + column];
-                                if *owner {
-                                    return Err("Native table merge owners overlap".into());
-                                }
-                                *owner = true;
-                            }
-                        }
                         let l = &cell.text_layout;
                         if [l.inset_left, l.inset_right, l.inset_top, l.inset_bottom]
                             .iter()

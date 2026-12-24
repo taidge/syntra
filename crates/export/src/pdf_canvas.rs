@@ -106,10 +106,9 @@ fn slide_element(
         return Ok(());
     }
     if element["type"] == "Table" {
-        for cell in syntra_doc_engine::slides::table_render_cells(element) {
-            slide_element(&cell, out, remaining, depth + 1)?;
-        }
-        return Ok(());
+        return syntra_doc_engine::slides::render_table(element, |cell| {
+            slide_element(&cell, out, remaining, depth + 1)
+        });
     }
     let (x, y, width, height, rotation) = (
         num("x", 0.),
@@ -459,6 +458,18 @@ fn board_element(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn invalid_table_reports_the_shared_diagnostic() {
+        let table = json!({"type":"Table","id":"broken","cells":[]});
+        let expected = syntra_doc_engine::slides::render_table(&table, |_| Ok(())).unwrap_err();
+        let mut html = String::new();
+        let mut budget = MAX_OBJECTS;
+        assert_eq!(
+            slide_element(&table, &mut html, &mut budget, 0).unwrap_err(),
+            expected
+        );
+        assert!(html.is_empty() && expected.contains("broken"));
+    }
     #[test]
     fn slides_keep_order_text_shape_and_embedded_images_on_separate_pages() {
         let content = json!({"title":"多页演示","metadata":{"slide_width":1280,"slide_height":720},"slides":[{"background":{"Solid":"#112233"},"elements":[{"type":"TextBox","x":40,"y":50,"width":600,"height":100,"content":[{"text":"第一页 中文","font_size":24}],"text_layout":{"inset_left":2,"wrap":true}}]},{"background":{"Gradient":["#ffffff","#cc5500",45]},"elements":[{"type":"Shape","shape_type":"Ellipse","x":0,"y":0,"width":200,"height":100,"fill_color":"#ff0000"},{"type":"Image","x":200,"y":100,"width":20,"height":20,"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"}]}]});

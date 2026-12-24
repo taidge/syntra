@@ -118,11 +118,11 @@ async fn persistence_snapshot(server: &TestServer, id: &str) -> Value {
         .db
         .run(move |conn| {
             use diesel::prelude::*;
-            use syntra_core::{
-                models::{Document, File, Version},
-                schema::{documents, files, users, versions},
+            use syntra_server::{
+                database::models::{Document, File, Version},
+                database::schema::{documents, files, users, versions},
             };
-            conn.transaction::<_, syntra_core::error::AppError, _>(|conn| {
+            conn.transaction::<_, syntra_server::error::AppError, _>(|conn| {
                 let document = documents::table.find(id).first::<Document>(conn)?;
                 let file = files::table.find(&document.file_id).first::<File>(conn)?;
                 let history = versions::table
@@ -150,7 +150,7 @@ async fn inventory_paths(server: &TestServer) -> std::collections::BTreeSet<Stri
         .db
         .run(|conn| {
             use diesel::RunQueryDsl;
-            Ok::<_, syntra_core::error::AppError>(
+            Ok::<_, syntra_server::error::AppError>(
                 diesel::sql_query("SELECT path FROM blob_inventory")
                     .load::<Path>(conn)?
                     .into_iter()
@@ -229,7 +229,7 @@ async fn seed_two_legacy_operations(
 ) {
     let (document, user) = (document.to_owned(), user.to_owned());
     server.db.run(move |conn| {
-        use syntra_core::{error::AppError, models::{Document, NewOperationLogEntry, NewVersion}, schema::{documents::dsl as d, operation_log::dsl as ol, versions::dsl as v}};
+        use syntra_server::{error::AppError, database::models::{Document, NewOperationLogEntry, NewVersion}, database::schema::{documents::dsl as d, operation_log::dsl as ol, versions::dsl as v}};
         use diesel::{prelude::*, sql_types::{BigInt, Integer, Text}};
         conn.immediate_transaction::<_, AppError, _>(|conn| {
             let row = d::documents.find(&document).first::<Document>(conn)?;
@@ -239,7 +239,8 @@ async fn seed_two_legacy_operations(
             let now = chrono::Utc::now().to_rfc3339();
             for (counter, size) in [(1_u64, first_size), (2, last_size)] {
                 let operation = syntra_collab::Operation::new(uuid::Uuid::parse_str(&user).unwrap(), client, counter, syntra_collab::OpType::Replace {
-                    path: vec![], old_value: content.clone(), new_value: content.clone(),
+                    // Keep the padded no-op independent of the size of Writer's layout defaults.
+                    path: vec!["title".into()], old_value: content["title"].clone(), new_value: content["title"].clone(),
                 }).with_base_version(counter);
                 let id = format!("{document}:{client}:{counter}");
                 diesel::insert_into(v::versions).values(NewVersion {
@@ -421,7 +422,7 @@ async fn operation_history_future_row_conflicts_without_partial_metadata_commit(
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, syntra_core::error::AppError::Conflict(_)));
+    assert!(matches!(error, syntra_server::error::AppError::Conflict(_)));
     assert_eq!(persistence_snapshot(&server, &id).await, before);
     #[derive(diesel::QueryableByName)]
     struct Count {
@@ -1085,7 +1086,7 @@ async fn exclusive_locks_and_revoked_creator_acl_apply_to_document_writes() {
 #[tokio::test]
 async fn expired_lock_takeover_contends_and_fences_the_previous_token() {
     use diesel::{connection::SimpleConnection, prelude::*};
-    use syntra_core::{models::FileLock, schema::file_locks::dsl as fl};
+    use syntra_server::{database::models::FileLock, database::schema::file_locks::dsl as fl};
     let (server, token, owner) = setup().await;
     let (_, peer_body) = server
         .register("takeover", "takeover@example.test", "Takeover!2026")
@@ -1150,7 +1151,7 @@ async fn expired_lock_takeover_contends_and_fences_the_previous_token() {
                 entered.send(()).unwrap();
                 wait.recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap();
-                Ok::<_, syntra_core::error::AppError>(())
+                Ok::<_, syntra_server::error::AppError>(())
             })
             .await
             .unwrap();
@@ -1832,7 +1833,7 @@ async fn wait_for_gc(server: &TestServer, path: &str) {
             let queued = server
                 .db
                 .run(move |conn| {
-                    Ok::<_, syntra_core::error::AppError>(
+                    Ok::<_, syntra_server::error::AppError>(
                         diesel::RunQueryDsl::get_result::<Count>(
                             diesel::sql_query(
                                 "SELECT COUNT(*) AS total FROM storage_gc WHERE path = ?",
@@ -1875,7 +1876,7 @@ async fn dropping_an_unpolled_staged_commit_cleans_the_object_without_sql() {
     .unwrap();
     let path = staged.path.clone();
     assert_eq!(storage.read_file(&path).await.unwrap(), b"staged");
-    let never_polled = staged.commit(|_| -> Result<(), syntra_core::error::AppError> {
+    let never_polled = staged.commit(|_| -> Result<(), syntra_server::error::AppError> {
         panic!("unpolled transaction must never execute")
     });
     drop(never_polled);

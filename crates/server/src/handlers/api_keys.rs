@@ -6,10 +6,10 @@ use salvo::prelude::*;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::database::models::NewApiKey;
+use crate::database::schema::api_keys::dsl as ak;
+use crate::error::AppError;
 use syntra_core::dto::ApiResponse;
-use syntra_core::error::AppError;
-use syntra_core::models::NewApiKey;
-use syntra_core::schema::api_keys::dsl as ak;
 
 use crate::middleware::auth::{get_user_id, normalize_api_key_permissions};
 

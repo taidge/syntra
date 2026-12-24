@@ -1,10 +1,18 @@
 //! Atomic database commits for immutable blobs and durable deferred cleanup.
 use super::StorageBackend;
 use super::room_access::{AccessLevel, GrantSource};
+use crate::database::models::{
+    Document, File, FileLock, NewFileLock, NewOperationLogEntry, NewVersion,
+};
+use crate::database::schema::{
+    documents::dsl as d, file_locks::dsl as fl, files::dsl as f, room_members::dsl as rm,
+    versions::dsl as v,
+};
 use crate::database::telemetry::{
     GcObservation, GcPhase, TransactionStage,
     immediate_transaction as observed_immediate_transaction,
 };
+use crate::error::AppError;
 use crate::middleware::request_observability::{
     with_database_stage, with_request_database_observation,
 };
@@ -15,14 +23,6 @@ use diesel::sql_types::{BigInt, Integer, Text};
 use futures_util::StreamExt;
 use std::collections::HashSet;
 use std::sync::Arc;
-use syntra_core::error::AppError;
-use syntra_core::models::{
-    Document, File, FileLock, NewFileLock, NewOperationLogEntry, NewVersion,
-};
-use syntra_core::schema::{
-    documents::dsl as d, file_locks::dsl as fl, files::dsl as f, room_members::dsl as rm,
-    versions::dsl as v,
-};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use uuid::Uuid;
 
@@ -47,7 +47,10 @@ fn check_size(raw: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-pub(crate) fn validate_snapshot(kind: &str, raw: &str) -> Result<(), AppError> {
+pub(crate) fn validate_snapshot(
+    kind: syntra_core::types::DocumentType,
+    raw: &str,
+) -> Result<(), AppError> {
     check_size(raw)?;
     syntra_doc_engine::validate_snapshot(kind, raw).map_err(AppError::Validation)
 }
@@ -165,7 +168,7 @@ pub fn authorize_room(
     user: &str,
     role: &str,
 ) -> Result<(), AppError> {
-    use syntra_core::schema::rooms::dsl as r;
+    use crate::database::schema::rooms::dsl as r;
     let owner = r::rooms
         .find(room)
         .select(r::owner_id)
@@ -1240,7 +1243,8 @@ async fn commit_document_inner(
     if let Some(version) = replayed_version {
         return Ok(version);
     }
-    validate_snapshot(&kind, &content)?;
+    let kind = crate::database::document_type(&kind)?;
+    validate_snapshot(kind, &content)?;
     let owner = original
         .owner_id
         .parse()
@@ -1277,7 +1281,7 @@ async fn commit_document_inner(
                     return Ok((version, false));
                 }
 
-                if current.doc_type != kind || current.version != expected_version {
+                if current.doc_type != kind.as_str() || current.version != expected_version {
                     return Err(AppError::Conflict(
                         "Document changed; reload before saving".into(),
                     ));
@@ -1340,7 +1344,7 @@ async fn commit_document_inner(
                 replace_file_quota(conn, &file.owner_id, &file.path, file.size, size)?;
                 enqueue_gc(conn, &file.path)?;
                 if let (Some(operation), Some(op_id)) = (operation, operation_id) {
-                    use syntra_core::schema::operation_log::dsl as ol;
+                    use crate::database::schema::operation_log::dsl as ol;
                     let mut data = serde_json::to_value(&operation)
                         .map_err(|error| AppError::Validation(error.to_string()))?;
                     if let Some((effects, original)) = effects {

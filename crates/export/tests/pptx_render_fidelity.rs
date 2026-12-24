@@ -3,24 +3,6 @@ use syntra_doc_engine::slides::{Presentation, SlideElement};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/render-audit.pptx");
 
-fn native_parts_only(bytes: &[u8]) -> Vec<u8> {
-    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for i in 0..input.len() {
-        let mut part = input.by_index(i).unwrap();
-        let name = part.name().unwrap().into_owned();
-        if name.starts_with("customXml/") {
-            continue;
-        }
-        let mut content = Vec::new();
-        part.read_to_end(&mut content).unwrap();
-        output
-            .start_file(&name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        output.write_all(&content).unwrap();
-    }
-    output.finish().unwrap().into_inner()
-}
 fn assert_native_content(model: &Presentation) {
     let table = model.slides[1]
         .elements
@@ -81,10 +63,9 @@ fn assert_native_content(model: &Presentation) {
     for label in ["50%", "30%", "20%", "研发", "交付", "支持"] {
         assert!(svg.contains(label), "missing pie semantic: {label}");
     }
-    let cells =
-        syntra_doc_engine::slides::table_render_cells(&serde_json::to_value(table).unwrap());
-    assert_eq!(cells[0]["width"], 1120.);
-    assert_eq!(cells[0]["height"], 95.);
+    let cells = syntra_doc_engine::slides::table_render_cells(table).unwrap();
+    assert_eq!(cells[0].width, 1120.);
+    assert_eq!(cells[0].height, 95.);
     let body = model.slides[0]
         .elements
         .iter()
@@ -127,7 +108,7 @@ fn editable_text_roles_survive_pptx_without_the_custom_model() {
     }
 
     let bytes = syntra_export::pptx::presentation_to_pptx(&deck).unwrap();
-    let reopened = syntra_export::pptx::pptx_to_presentation(&native_parts_only(&bytes)).unwrap();
+    let reopened = syntra_export::pptx::pptx_to_presentation(&bytes).unwrap();
     let elements = &reopened.slides[0].elements;
     assert_eq!(elements.len(), boxes.len());
     for (element, (role, text, _)) in elements.iter().zip(boxes) {
@@ -158,8 +139,7 @@ fn native_pptx_roundtrip_does_not_depend_on_custom_model() {
         !pie_xml.contains("<c:dLblPos"),
         "do not invent outEnd for an automatic pie label position"
     );
-    let reparsed =
-        syntra_export::pptx::pptx_to_presentation(&native_parts_only(&exported)).unwrap();
+    let reparsed = syntra_export::pptx::pptx_to_presentation(&exported).unwrap();
     assert_native_content(&reparsed);
 }
 
@@ -201,8 +181,7 @@ fn gap_width_controls_native_and_svg_bar_geometry() {
     let custom_width = first_bar_width(chart);
     assert!((default_width / custom_width - 4.5 / 3.5).abs() < 0.001);
     let exported = syntra_export::pptx::presentation_to_pptx(&model).unwrap();
-    let reparsed =
-        syntra_export::pptx::pptx_to_presentation(&native_parts_only(&exported)).unwrap();
+    let reparsed = syntra_export::pptx::pptx_to_presentation(&exported).unwrap();
     let chart = reparsed.slides[2]
         .elements
         .iter()

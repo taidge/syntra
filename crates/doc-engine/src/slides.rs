@@ -503,40 +503,9 @@ pub struct TableCellBorders {
     pub left: Option<SlideBorder>,
 }
 
-/// Project native table cells onto the slide without discarding the grid model.
-/// Rotation is around the table's centre, rather than each cell's original centre.
-pub fn table_render_cells(value: &serde_json::Value) -> Vec<serde_json::Value> {
-    let Ok(table) = serde_json::from_value::<SlideTable>(value.clone()) else {
-        return Vec::new();
-    };
-    if table.column_widths.len() > 1000
-        || table.row_heights.len() > 1000
-        || table.cells.len() > 50000
-    {
-        return Vec::new();
-    }
-    let mut columns = vec![0.0f32];
-    let mut rows = vec![0.0f32];
-    for width in &table.column_widths {
-        columns.push(columns.last().copied().unwrap_or(0.) + width.max(0.));
-    }
-    for height in &table.row_heights {
-        rows.push(rows.last().copied().unwrap_or(0.) + height.max(0.));
-    }
-    let sx = table.width / columns.last().copied().unwrap_or(1.).max(0.01);
-    let sy = table.height / rows.last().copied().unwrap_or(1.).max(0.01);
-    let angle = table.rotation.to_radians();
-    let (sin, cos) = angle.sin_cos();
-    let (cx, cy) = (table.x + table.width / 2., table.y + table.height / 2.);
-    table.cells.iter().filter_map(|cell|{
-        let (left,top)=(*columns.get(cell.column)?,*rows.get(cell.row)?);
-        let right=*columns.get(cell.column.saturating_add(cell.column_span.max(1)).min(columns.len()-1))?;
-        let bottom=*rows.get(cell.row.saturating_add(cell.row_span.max(1)).min(rows.len()-1))?;
-        let (width,height)=((right-left)*sx,(bottom-top)*sy);
-        let (mx,my)=(table.x+left*sx+width/2.-cx,table.y+top*sy+height/2.-cy);
-        Some(serde_json::json!({"type":"TextBox","id":format!("{}-{}-{}",table.id,cell.row,cell.column),"x":cx+mx*cos-my*sin-width/2.,"y":cy+mx*sin+my*cos-height/2.,"width":width,"height":height,"rotation":table.rotation,"content":cell.content,"background_color":cell.background_color,"border":null,"padding":0.,"text_layout":cell.text_layout,"cell_borders":cell.borders}))
-    }).collect()
-}
+#[path = "slide_table.rs"]
+mod slide_table;
+pub use slide_table::*;
 
 pub fn table_borders_svg(
     value: &serde_json::Value,
@@ -666,33 +635,9 @@ pub struct Transition {
     pub duration_ms: u32,
 }
 
-/// An entrance/emphasis/exit animation tied to one slide element.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Animation {
-    pub target_id: Uuid,
-    pub effect: AnimationEffect,
-    pub trigger: AnimationTrigger,
-    pub duration_ms: u32,
-    pub delay_ms: u32,
-    pub order: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AnimationEffect {
-    Appear,
-    Fade,
-    FlyIn,
-    Zoom,
-    Pulse,
-    Disappear,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AnimationTrigger {
-    OnClick,
-    WithPrevious,
-    AfterPrevious,
-}
+#[path = "slide_animation.rs"]
+mod animation;
+pub use animation::*;
 
 /// Supported transition effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

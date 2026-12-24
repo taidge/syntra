@@ -35,18 +35,19 @@ impl Whiteboard {
         self.layers.last_mut().expect("just pushed")
     }
 
-    /// Flatten all layers into a single layer named "Flattened".
-    ///
-    /// All elements from every layer are collected into one layer. The
-    /// original layers are replaced.
+    /// Merge adjacent visible, editable, opaque layers in paint order.
+    /// Hidden, locked and partially transparent groups are boundaries:
+    /// moving their children would change visibility, editability or blending.
     pub fn flatten_layers(&mut self) {
-        let mut all_elements = Vec::new();
-        for layer in &self.layers {
-            all_elements.extend(layer.elements.clone());
-        }
-        let mut merged = Layer::new("Flattened".to_owned());
-        merged.elements = all_elements;
-        self.layers = vec![merged];
+        let eligible = |layer: &Layer| layer.visible && !layer.locked && layer.opacity == 1.0;
+        self.layers.dedup_by(|next, previous| {
+            if !eligible(previous) || !eligible(next) {
+                return false;
+            }
+            "Flattened".clone_into(&mut previous.name);
+            previous.elements.append(&mut next.elements);
+            true
+        });
     }
 
     /// Compute the axis-aligned bounding box that encloses all elements
@@ -382,6 +383,68 @@ mod tests {
         assert_eq!(wb.layers.len(), 1);
         assert_eq!(wb.layers[0].name, "Flattened");
         assert_eq!(wb.layers[0].elements.len(), 3);
+    }
+
+    #[test]
+    fn flatten_preserves_group_boundaries_and_moves_large_payloads() {
+        let mut board = Whiteboard::new("Groups".into());
+        let points = vec![Point::new(1., 2.); 100_000];
+        let addr = points.as_ptr();
+        let path = DrawElement::Path(DrawPath {
+            id: Uuid::new_v4(),
+            points,
+            stroke_color: "#070707".into(),
+            stroke_width: 1.,
+            fill_color: None,
+            closed: false,
+        });
+        let url = String::from(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=",
+        );
+        let image = DrawElement::Image(DrawImage {
+            id: Uuid::new_v4(),
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+            rotation: 0.,
+            url,
+        });
+        board.layers[0].elements.push(image.clone());
+        board.add_layer("Ink".into()).elements.push(path);
+        for name in ["hidden", "locked", "translucent"] {
+            let barrier = board.add_layer(name.into());
+            match name {
+                "hidden" => barrier.visible = false,
+                "locked" => barrier.locked = true,
+                _ => barrier.opacity = 0.5,
+            }
+            barrier.elements.push(image.clone());
+            board
+                .add_layer("Backdrop".into())
+                .elements
+                .push(image.clone());
+            board
+                .add_layer("Overlay".into())
+                .elements
+                .push(image.clone());
+        }
+        let barriers = [2, 5, 8].map(|i| serde_json::json!(board.layers[i]));
+        board.flatten_layers();
+        board.flatten_layers();
+        assert_eq!(board.layers.len(), 7);
+        assert_eq!(
+            barriers,
+            [1, 3, 5].map(|i| serde_json::json!(board.layers[i]))
+        );
+        for layer in board.layers.iter().step_by(2) {
+            assert_eq!(layer.elements.len(), 2);
+        }
+        let [DrawElement::Image(_), DrawElement::Path(path)] = board.layers[0].elements.as_slice()
+        else {
+            panic!("paint order changed")
+        };
+        assert_eq!(path.points.as_ptr(), addr);
     }
 
     #[test]

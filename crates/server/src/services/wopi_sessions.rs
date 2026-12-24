@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::database::schema::{sessions::dsl as s, users::dsl as u};
+use crate::error::AppError;
 use chrono::{DateTime, Duration, Utc};
 use diesel::prelude::*;
 use horme::{OptionalExtension, RunQueryDsl};
 use sha2::{Digest, Sha256};
-use syntra_core::error::AppError;
-use syntra_core::schema::{sessions::dsl as s, users::dsl as u};
 use uuid::Uuid;
 
 use crate::middleware::auth::JwtClaims;
@@ -117,15 +117,15 @@ impl WopiSession {
     fn authorized_source_in_transaction(
         &self,
         conn: &mut diesel::SqliteConnection,
-    ) -> Result<syntra_core::models::File, AppError> {
+    ) -> Result<crate::database::models::File, AppError> {
         crate::middleware::auth::validate_credential_in_transaction(
             conn,
             &self.credential(),
             &salvo::http::Method::POST,
             &format!("/api/v1/wopi/files/{}", self.file_id),
         )?;
-        let source = diesel::RunQueryDsl::first::<syntra_core::models::File>(
-            syntra_core::schema::files::table.find(&self.file_id),
+        let source = diesel::RunQueryDsl::first::<crate::database::models::File>(
+            crate::database::schema::files::table.find(&self.file_id),
             conn,
         )?;
         crate::services::persistence::authorize(conn, &source, &self.user_id, "editor")?;
@@ -136,7 +136,7 @@ impl WopiSession {
     /// was read. A relative overwrite also keeps its target's separate fence.
     pub fn write_authorization(
         &self,
-        source: &syntra_core::models::File,
+        source: &crate::database::models::File,
         lock_token: Option<&str>,
         relative: bool,
     ) -> Result<WopiWriteAuthorization, AppError> {

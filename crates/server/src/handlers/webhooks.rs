@@ -5,14 +5,14 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{NewWebhook, Webhook, WebhookDelivery};
+use crate::database::schema::webhook_deliveries::dsl as wd;
+use crate::database::schema::webhooks::dsl as w;
+use crate::error::AppError;
 use syntra_core::dto::{
     ApiResponse, CreateWebhookRequest, UpdateWebhookRequest, WebhookDeliveryResponse,
     WebhookResponse,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{NewWebhook, Webhook, WebhookDelivery};
-use syntra_core::schema::webhook_deliveries::dsl as wd;
-use syntra_core::schema::webhooks::dsl as w;
 
 use crate::middleware::auth::{get_user_id, get_user_role};
 use crate::services::WebhookService;

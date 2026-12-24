@@ -4,7 +4,6 @@ use super::*;
 use wasm_bindgen::{JsCast, closure::Closure};
 
 const WORKBOOK_MIME: &str = "application/x-syntra-calc-cells+json";
-const LEGACY_WORKBOOK_MIME: &str = "application/x-\x63ontrix-calc-cells+json";
 const MAX_CLIPBOARD_BYTES: usize = 1_048_576;
 type ClipboardResult<T> = std::result::Result<T, String>;
 
@@ -220,13 +219,9 @@ fn copied_cells(ed: Editor, cut: bool) -> ClipboardResult<ClipboardCells> {
             return Err("Unmerge the selected cells before copying or cutting".into());
         }
         if cut {
-            for row in range.start.0..=range.end.0 {
-                for col in range.start.1..=range.end.1 {
-                    if let Some(error) = validation_error_for(&book.content, sheet, row, col, "") {
-                        return Err(error);
-                    }
-                }
-            }
+            book.validate_edits((range.start.0..=range.end.0).flat_map(|row| {
+                (range.start.1..=range.end.1).map(move |col| ((sheet, row, col), ""))
+            }))?;
         }
         let cells = (range.start.0..=range.end.0)
             .map(|row| {
@@ -275,25 +270,10 @@ fn clear_cut(ed: Editor, sheet: usize, range: MergedRange) -> ClipboardResult<()
     let cells: Vec<_> = (range.start.0..=range.end.0)
         .flat_map(|row| (range.start.1..=range.end.1).map(move |col| (row, col)))
         .collect();
-    ed.book.with(|book| {
-        for &(row, col) in &cells {
-            if let Some(error) = validation_error_for(&book.content, sheet, row, col, "") {
-                return Err(error);
-            }
-        }
-        Ok(())
-    })?;
-    ed.book.revise(|book| {
-        if cells
-            .iter()
-            .any(|&(row, col)| book.snapshot.cells.contains_key(&(sheet, row, col)))
-        {
-            book.checkpoint();
-            for (row, col) in cells {
-                book.snapshot.cells.remove(&(sheet, row, col));
-            }
-        }
-    });
+    let mut result = Ok(());
+    ed.book
+        .revise(|book| result = book.clear_cells(sheet, cells, true));
+    result?;
     if ed.sheet.get() == sheet && range.contains(ed.active.get()) {
         ed.formula.revise(String::clear);
     }
@@ -463,20 +443,14 @@ fn paste(ed: Editor, plain: &str, internal: &str) -> ClipboardResult<()> {
         {
             return Err("Unmerge destination cells before pasting".into());
         }
-        for (dr, row) in values.iter().enumerate() {
-            for (dc, value) in row.iter().enumerate() {
-                if let Some(error) = validation_error_for(
-                    &book.content,
-                    sheet,
-                    start.0 + dr as u32,
-                    start.1 + dc as u32,
-                    value,
-                ) {
-                    return Err(error);
-                }
-            }
-        }
-        Ok(())
+        book.validate_edits(values.iter().enumerate().flat_map(|(dr, row)| {
+            row.iter().enumerate().map(move |(dc, value)| {
+                (
+                    (sheet, start.0 + dr as u32, start.1 + dc as u32),
+                    value.as_str(),
+                )
+            })
+        }))
     })?;
     ed.book.revise(|book| {
         let changed = values.iter().enumerate().any(|(dr, row)| {
@@ -501,7 +475,9 @@ fn paste(ed: Editor, plain: &str, internal: &str) -> ClipboardResult<()> {
         if !changed {
             return;
         }
-        book.checkpoint();
+        book.checkpoint_cells(
+            (start.0..=end.0).flat_map(|r| (start.1..=end.1).map(move |c| (sheet, r, c))),
+        );
         for (dr, row) in values.iter().enumerate() {
             for (dc, value) in row.iter().enumerate() {
                 let key = (sheet, start.0 + dr as u32, start.1 + dc as u32);
@@ -560,11 +536,6 @@ pub(super) fn install(scope: &Scope, ed: Editor) {
                 if kind == "paste" {
                     let plain = data.get_data("text/plain").unwrap_or_default();
                     let internal = data.get_data(WORKBOOK_MIME).unwrap_or_default();
-                    let internal = if internal.is_empty() {
-                        data.get_data(LEGACY_WORKBOOK_MIME).unwrap_or_default()
-                    } else {
-                        internal
-                    };
                     let internal = if internal.is_empty() {
                         cached(&plain)
                     } else {

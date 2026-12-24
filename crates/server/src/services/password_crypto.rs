@@ -1,9 +1,9 @@
 //! CPU-bound password work must not block an async worker or keep a DB lease.
+use crate::error::AppError;
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
-use syntra_core::error::AppError;
 
 // Bound Argon2's simultaneous memory/CPU use. A worker retains its permit even
 // if its HTTP caller is cancelled, so abandoned work cannot overrun this limit.

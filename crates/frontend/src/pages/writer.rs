@@ -5,9 +5,9 @@ use glory::prelude::*;
 use serde_json::{Value, json};
 use std::rc::Rc;
 #[cfg(test)]
-use syntra_doc_engine::writer::extract_run_text;
+use syntra_doc_engine::writer::{extract_run_text, writer_content_with_text};
 pub(super) use syntra_doc_engine::writer::{
-    plain_writer_run, replace_writer_runs, writer_content_to_plain, writer_content_with_text,
+    plain_writer_run, replace_body_text, replace_writer_runs, writer_content_to_plain,
 };
 
 fn update_professional_field(
@@ -143,10 +143,9 @@ pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             .on_press(move || {
                                 let query = search.get();
                                 if !query.is_empty() {
-                                    let base = replace.content.get();
-                                    let text = writer_content_to_plain(&base)
-                                        .replace(&query, &replacement.get());
-                                    edit_text(writer_content_with_text(&base, &text));
+                                    let mut base = replace.content.get();
+                                    replace_body_text(&mut base, &query, &replacement.get());
+                                    edit_text(base);
                                 }
                             }),
                         sapid::text_field()

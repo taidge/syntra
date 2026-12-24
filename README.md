@@ -94,6 +94,8 @@ A full-featured, open-source office suite built entirely in Rust. Syntra Office 
 | PNG      | —      | —    | —      | Export     |
 | SVG      | —      | —    | —      | Export     |
 
+Calc exports the active sheet to CSV. Use `POST /api/v1/documents/{id}/export/csv?sheet_id={uuid}` or pass `file_id`, `target_format: "csv"` and `sheet_id` in the JSON body of `POST /api/v1/convert`. Omitting the sheet ID selects only the first sheet and returns an `X-Syntra-Warning` download header or a job `warning`. A missing target sheet fails the export. CSV contains recalculated values. Use XLSX to keep formulas and multiple sheets.
+
 ### PDF support
 
 - Upload a PDF and open it directly from Files. The local viewer supports page navigation, zoom, selectable text and search, including password-protected reading.
@@ -143,7 +145,7 @@ The authenticated PDF API is `GET/PUT /api/v1/files/{id}/pdf` (use `If-Match` fo
 syntra/
 ├── Cargo.toml                  # Workspace root
 ├── crates/
-│   ├── core/                   # Shared types, models, DTOs, config
+│   ├── core/                   # Shared wire types, error responses and DTOs
 │   ├── server/                 # Salvo backend (REST API + WebSocket)
 │   ├── frontend/               # Glory + Sapid web frontend
 │   ├── doc-engine/             # Document models (Writer, Calc, Slides, Whiteboard)
@@ -183,7 +185,7 @@ Build separately with pwsh ./scripts/build-frontend.ps1, then pwsh ./scripts/dev
 -OutputDirectory selects browser asset output without changing compiler caches or temporary directories.
 Install wasm-bindgen-cli matching Cargo.lock before running the scripts.
 
-Office compatibility tests distinguish native custom-part round trips from independent external files.
+Office import and export use standard OOXML parts. Native document snapshots are stored separately as JSON.
 External DOCX preserves explicit page breaks, table shading/column widths/cell margins/vertical alignment/horizontal and vertical merges, inline image paragraph alignment, running header/footer text with page numbers, and separate Latin/CJK fonts. Theme fonts respect document theme languages and override explicit fallback names; default text languages survive standard export. Imported paragraph and list spacing uses available font metrics in the editor and PDF export; unsupported fonts fall back to the existing layout. Standard DOCX export carries these supported properties without relying on the native custom part.
 
 External PPTX imports actual slide order and page dimensions, inherited placeholder bounds and master/layout decorations, styled text runs and safe hyperlinks, positioned shapes/groups, embedded images with crop/rotation, native tables with merged cells/borders/fills/alignment, supported chart data and titles/legends/axes/data labels, notes, transitions and basic animation timing. The editor and PDF export share chart rendering, and representable content is exported through standard Office parts. Embedded video media and geometry are retained for export; the editing canvas shows a placeholder and does not play the full PowerPoint animation timeline. Complex paragraph layout, custom paths, mirroring, SmartArt/OLE and unsupported visual effects may be approximated or omitted, with specific import warnings and the uploaded original available for download.
@@ -406,6 +408,8 @@ cargo test -p syntra-doc-engine
 cargo test -p syntra-collab
 cargo test -p syntra-export
 ```
+
+Run `cargo test --locked -p syntra-server --lib backlog_recovers_after_lease_outage -- --ignored --nocapture` to exercise 10,000 queued jobs in an isolated SQLite database. A write lock outlasts the 120-second lease. Two workers claim jobs and publish synthetic conversion results. The measured recovery time covers scheduling and database operations. Admin metrics expose the oldest pending job age in `syntra_conversion_oldest_pending_seconds`, reclaims across retained jobs in `syntra_conversion_reclaims`, and failures by stage in `syntra_conversion_failures`.
 
 ### Lint & Format
 

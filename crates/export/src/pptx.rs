@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::io::{Cursor, Write};
 
-use crate::native_package::PackageWriter;
+use crate::package::PackageWriter;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use syntra_doc_engine::slides::{
@@ -48,7 +48,8 @@ struct SlideResources {
 /// Convert a [`Presentation`] to a `.pptx` byte vector (ZIP archive with Open XML).
 pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
     table_export::validate_tables(pres)?;
-    let mut zip = PackageWriter::new(pres)?;
+    crate::ooxml_import::model_budget(pres)?;
+    let mut zip = PackageWriter::new();
     let to_emu = |pixels: f32| -> Result<i64, String> {
         if !pixels.is_finite() || pixels <= 0.0 || pixels > 100_000.0 {
             return Err("Unsupported presentation page dimensions".into());
@@ -78,7 +79,6 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
   <Default Extension="jpeg" ContentType="image/jpeg"/>
   <Default Extension="gif" ContentType="image/gif"/>
   <Default Extension="mp4" ContentType="video/mp4"/>
-  <Override PartName="/customXml/syntra-presentation.json" ContentType="application/json"/>
   <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
   <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
   <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
@@ -185,7 +185,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
 
         zip.start_file(format!("ppt/slides/slide{}.xml", i + 1))?;
-        let xml = slide_to_xml(slide, slide_resources);
+        let xml = slide_to_xml(slide, slide_resources)?;
         if xml.len() as u64 > crate::ooxml::MAX_PART_BYTES {
             return Err("Native slide XML exceeds the Office part expansion budget".into());
         }
@@ -213,7 +213,7 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
         write_chart_parts(&mut zip, &slide.elements, slide_resources)?;
     }
 
-    zip.finish("customXml/syntra-presentation.json")
+    zip.finish()
 }
 
 fn decode_data_url(url: &str) -> Option<(&'static str, Vec<u8>)> {
@@ -306,7 +306,9 @@ fn collect_slide_resources(
                             relationship_id,
                             file_name: String::new(),
                             bytes: Vec::new(),
-                            external_url: video.url.starts_with("http").then(|| video.url.clone()),
+                            external_url: (video.url.starts_with("https://")
+                                || video.url.starts_with("http://"))
+                            .then(|| video.url.clone()),
                         }
                     };
                     resources.videos.insert(video.id, part);
@@ -465,7 +467,7 @@ fn notes_slide_xml(notes: &str) -> String {
     )
 }
 
-fn slide_to_xml(slide: &Slide, resources: &SlideResources) -> String {
+fn slide_to_xml(slide: &Slide, resources: &SlideResources) -> Result<String, String> {
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
@@ -486,9 +488,9 @@ fn slide_to_xml(slide: &Slide, resources: &SlideResources) -> String {
 
     xml.push_str("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>");
     transition_to_xml(slide, &mut xml);
-    animations_to_xml(slide, &shape_ids, &mut xml);
+    animation::write(slide, &shape_ids, &mut xml)?;
     xml.push_str("</p:sld>");
-    xml
+    Ok(xml)
 }
 
 fn element_to_xml(
@@ -777,51 +779,8 @@ fn transition_to_xml(slide: &Slide, xml: &mut String) {
     ));
 }
 
-fn animations_to_xml(slide: &Slide, shape_ids: &HashMap<Uuid, u32>, xml: &mut String) {
-    use syntra_doc_engine::slides::{AnimationEffect, AnimationTrigger};
-    if slide.animations.is_empty() {
-        return;
-    }
-    let mut animations = slide.animations.clone();
-    animations.sort_by_key(|a| a.order);
-    xml.push_str("<p:timing><p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" nodeType=\"tmRoot\"><p:childTnLst><p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst>");
-    for (index, animation) in animations.iter().enumerate() {
-        let Some(shape_id) = shape_ids.get(&animation.target_id) else {
-            continue;
-        };
-        let (filter, preset) = match animation.effect {
-            AnimationEffect::Appear => ("appear", 1),
-            AnimationEffect::Fade => ("fade", 10),
-            AnimationEffect::FlyIn => ("slide", 2),
-            AnimationEffect::Zoom => ("zoom", 23),
-            AnimationEffect::Pulse => ("pulse", 26),
-            AnimationEffect::Disappear => ("fade", 10),
-        };
-        let trigger = match animation.trigger {
-            AnimationTrigger::OnClick => "clickEffect",
-            AnimationTrigger::WithPrevious => "withEffect",
-            AnimationTrigger::AfterPrevious => "afterEffect",
-        };
-        let transition = if animation.effect == AnimationEffect::Disappear {
-            "out"
-        } else {
-            "in"
-        };
-        let class = if animation.effect == AnimationEffect::Disappear {
-            "exit"
-        } else if animation.effect == AnimationEffect::Pulse {
-            "emph"
-        } else {
-            "entr"
-        };
-        let outer = 3 + index * 2;
-        let effect = outer + 1;
-        xml.push_str(&format!("<p:par><p:cTn id=\"{outer}\" presetID=\"{preset}\" presetClass=\"{class}\" nodeType=\"{trigger}\" fill=\"hold\"><p:stCondLst><p:cond delay=\"{}\"/></p:stCondLst><p:childTnLst><p:animEffect transition=\"{transition}\" filter=\"{filter}\"><p:cBhvr><p:cTn id=\"{effect}\" dur=\"{}\" fill=\"hold\"/><p:tgtEl><p:spTgt spid=\"{shape_id}\"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par>",animation.delay_ms,animation.duration_ms.max(1)));
-    }
-    xml.push_str(
-        "</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>",
-    );
-}
+#[path = "pptx_animation.rs"]
+mod animation;
 
 /// Emit a simple rectangle text box used as a placeholder for elements that are
 /// not yet fully serialised to OOXML, so their position and a label survive.
@@ -1188,16 +1147,6 @@ fn escape_xml(s: &str) -> String {
 /// Parse a `.pptx` byte slice into a [`Presentation`].
 pub fn pptx_to_presentation(bytes: &[u8]) -> Result<Presentation, String> {
     crate::ooxml::validate(bytes)?;
-    let native_paths = [
-        "customXml/syntra-presentation.json",
-        "customXml/\x63ontrix-presentation.json",
-    ];
-    if let Some(model) = crate::native_package::read(bytes, &native_paths)
-        && let Ok(presentation) = serde_json::from_value::<Presentation>(model)
-    {
-        return Ok(presentation);
-    }
-
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let title = read_title(&mut archive).unwrap_or_else(|| "Imported Presentation".to_string());
 
@@ -1314,8 +1263,7 @@ mod tests {
     #[test]
     fn media_charts_groups_and_animation_are_real_ooxml_and_round_trip() {
         use syntra_doc_engine::slides::{
-            Animation, AnimationEffect, AnimationTrigger, ChartData, Dataset, ElementGroup,
-            SlideChart, SlideVideo,
+            Animation, ChartData, Dataset, ElementGroup, SlideChart, SlideVideo,
         };
         let mut pres = Presentation::new("Rich".into());
         let slide = &mut pres.slides[0];
@@ -1368,14 +1316,7 @@ mod tests {
             url: "https://cdn.example.com/demo.mp4".into(),
             autoplay: false,
         }));
-        slide.animations.push(Animation {
-            target_id: image_id,
-            effect: AnimationEffect::Fade,
-            trigger: AnimationTrigger::OnClick,
-            duration_ms: 500,
-            delay_ms: 0,
-            order: 1,
-        });
+        slide.animations.push(Animation::fade(image_id, 1));
         slide.notes = "Presenter note".into();
 
         let bytes = presentation_to_pptx(&pres).unwrap();
@@ -1397,8 +1338,17 @@ mod tests {
 
         let imported = pptx_to_presentation(&bytes).unwrap();
         assert_eq!(imported.slides[0].elements.len(), 4);
+        assert!(
+            matches!(&imported.slides[0].elements[3],SlideElement::Video(v) if v.url=="https://cdn.example.com/demo.mp4")
+        );
         assert_eq!(imported.slides[0].notes, "Presenter note");
         assert_eq!(imported.slides[0].animations.len(), 1);
+        let path = &imported.slides[0].animations[0].timing_path;
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].timing.start[0].delay_ms, None);
+        assert_eq!(path[1].timing.start[0].delay_ms, Some(0));
+        let reopened = pptx_to_presentation(&presentation_to_pptx(&imported).unwrap()).unwrap();
+        assert_eq!(&reopened.slides[0].animations[0].timing_path, path);
     }
 
     #[test]

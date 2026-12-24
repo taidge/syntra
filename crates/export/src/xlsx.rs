@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
 
-use crate::native_package::PackageWriter;
+use crate::package::PackageWriter;
 use calamine::{Data, Reader, Xlsx};
 use serde::Serialize;
 use syntra_doc_engine::calc::{
@@ -27,12 +27,11 @@ mod styles;
 ///
 /// A visit counts one source-map entry consumed by the named pass, or one
 /// chart/pivot coordinate lookup including an absent coordinate. Repeated
-/// passes count separately. The native snapshot serializes each map entry once
-/// through the workbook's canonical serializer. Sorting, XML text processing,
+/// passes count separately. Sorting, XML text processing,
 /// metadata, ZIP compression and allocation are outside these counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct XlsxExportStats {
-    pub native_snapshot_cell_visits: usize,
+    pub model_budget_cell_visits: usize,
     pub coordinate_cell_visits: usize,
     pub shared_string_cell_visits: usize,
     pub style_cell_visits: usize,
@@ -48,7 +47,7 @@ pub struct XlsxExportStats {
 impl XlsxExportStats {
     /// Sum of the measured source-cell pass events and coordinate lookups.
     pub fn source_cell_visits(&self) -> usize {
-        self.native_snapshot_cell_visits
+        self.model_budget_cell_visits
             + self.coordinate_cell_visits
             + self.shared_string_cell_visits
             + self.style_cell_visits
@@ -80,9 +79,11 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     {
         return Err("Workbook exceeds the drawing-count budget".into());
     }
-    let mut zip = PackageWriter::new(wb)?;
+    wb.validate_sheet_names()?;
+    crate::ooxml_import::model_budget(wb)?;
+    let mut zip = PackageWriter::new();
     let mut stats = XlsxExportStats {
-        native_snapshot_cell_visits: wb.sheets.iter().map(|sheet| sheet.cells.len()).sum(),
+        model_budget_cell_visits: wb.sheets.iter().map(|s| s.cells.len()).sum(),
         ..Default::default()
     };
     if wb
@@ -134,7 +135,7 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     let chart_count: usize = wb.sheets.iter().map(|sheet| sheet.charts.len()).sum();
 
     // Build the shared strings table across all sheets.
-    let (shared_strings, ss_index) = build_shared_strings(wb, &mut stats);
+    let (string_count, ss_index) = build_shared_strings(wb, &mut stats);
     let styles = styles::Styles::new(wb, &mut stats);
 
     // [Content_Types].xml
@@ -144,7 +145,6 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/customXml/syntra-workbook.json" ContentType="application/json"/>
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
   <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#,
@@ -184,10 +184,11 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
 
     // xl/workbook.xml
     zip.start_file("xl/workbook.xml")?;
-    let mut wbxml = String::from(
+    let mut wbxml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets>"#,
+<workbookPr date1904="{}"/><sheets>"#,
+        u8::from(wb.metadata.date1904),
     );
     for (i, sheet) in wb.sheets.iter().enumerate() {
         wbxml.push_str(&format!(
@@ -259,11 +260,16 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     let mut ssxml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{}" uniqueCount="{}">"#,
-        shared_strings.len(),
-        shared_strings.len()
+        string_count,
+        ss_index.len()
     );
-    for s in &shared_strings {
-        ssxml.push_str(&format!("<si><t>{}</t></si>", escape_xml(s)));
+    for s in ss_index.keys() {
+        let preserve = if s.trim() != *s {
+            r#" xml:space="preserve""#
+        } else {
+            ""
+        };
+        ssxml.push_str(&format!("<si><t{preserve}>{}</t></si>", escape_xml(s)));
     }
     ssxml.push_str("</sst>");
     write!(zip, "{}", ssxml).map_err(|e| e.to_string())?;
@@ -395,41 +401,39 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
                 .map_err(|e| e.to_string())?;
         }
     }
-    let bytes = zip.finish("customXml/syntra-workbook.json")?;
+    let bytes = zip.finish()?;
     Ok((bytes, stats))
 }
 
 /// Build a shared strings table from all text cell values across all sheets.
 ///
-/// Returns the ordered list of unique strings and a lookup map from string to
-/// its index in the table.
-fn build_shared_strings(
-    wb: &Workbook,
+/// Return the total reference count and stable zero-based indices by string.
+fn build_shared_strings<'a>(
+    wb: &'a Workbook,
     stats: &mut XlsxExportStats,
-) -> (Vec<String>, HashMap<String, usize>) {
-    let mut strings: Vec<String> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-
-    for sheet in &wb.sheets {
-        for cell in sheet.cells.values() {
-            stats.shared_string_cell_visits += 1;
-            if let CellValue::Text(ref s) = cell.value
-                && !index.contains_key(s)
-            {
-                let idx = strings.len();
-                strings.push(s.clone());
-                index.insert(s.clone(), idx);
-            }
+) -> (usize, BTreeMap<&'a str, usize>) {
+    // Only plain text cells reference the shared table. Formula caches are inline.
+    let mut strings = BTreeMap::new();
+    let mut count = 0;
+    for cell in wb.sheets.iter().flat_map(|s| s.cells.values()) {
+        stats.shared_string_cell_visits += 1;
+        if let CellValue::Text(s) = &cell.value
+            && cell.formula.is_none()
+        {
+            count += 1;
+            strings.insert(s.as_str(), 0);
         }
     }
-
-    (strings, index)
+    for (i, index) in strings.values_mut().enumerate() {
+        *index = i;
+    }
+    (count, strings)
 }
 
 /// Generate the XML content for a single worksheet.
 fn sheet_to_xml(
     sheet: &Sheet,
-    ss_index: &HashMap<String, usize>,
+    ss_index: &BTreeMap<&str, usize>,
     styles: &styles::Styles,
     differential_offset: usize,
     drawing_number: Option<usize>,
@@ -552,7 +556,7 @@ fn sheet_to_xml(
                     }
                     // Text — reference shared string
                     (CellValue::Text(s), None) => {
-                        if let Some(idx) = ss_index.get(s) {
+                        if let Some(idx) = ss_index.get(s.as_str()) {
                             xml.push_str(&format!(
                                 "<c r=\"{}\" t=\"s\"><v>{}</v></c>",
                                 cell_ref, idx
@@ -610,18 +614,31 @@ fn sheet_to_xml(
         }
         xml.push_str("</mergeCells>");
     }
-    for (index, conditional) in sheet.conditional_formats.iter().enumerate() {
+    // Calc drops duplicate conditionalFormatting blocks with the same sqref.
+    // Keep dxf indices workbook-wide but rank rules per worksheet.
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (index, conditional) in sheet.conditional_formats.iter().enumerate().rev() {
         let range = format!(
             "{}:{}",
             conditional.range_start.to_a1(),
             conditional.range_end.to_a1()
         );
-        let (rule_type, operator, formulas) = conditional_rule_xml(&conditional.rule);
-        xml.push_str(&format!(
-            "<conditionalFormatting sqref=\"{range}\"><cfRule type=\"{rule_type}\" dxfId=\"{}\" priority=\"{}\"{operator}>{formulas}</cfRule></conditionalFormatting>",
-            differential_offset + index,
-            differential_offset + index + 1
-        ));
+        groups
+            .entry(range)
+            .or_default()
+            .push((index, &conditional.rule));
+    }
+    for (range, rules) in groups {
+        xml.push_str(&format!(r#"<conditionalFormatting sqref="{range}">"#));
+        for (index, rule) in rules {
+            let (rule_type, operator, formulas) = conditional_rule_xml(rule);
+            xml.push_str(&format!(
+                r#"<cfRule type="{rule_type}" dxfId="{}" priority="{}"{operator}>{formulas}</cfRule>"#,
+                differential_offset + index,
+                sheet.conditional_formats.len() - index
+            ));
+        }
+        xml.push_str("</conditionalFormatting>");
     }
     if !sheet.data_validations.is_empty() {
         xml.push_str(&format!(
@@ -749,7 +766,7 @@ fn data_validation_xml(validation: &syntra_doc_engine::calc::DataValidation) -> 
             None,
         ),
         ValidationRule::DateBetween(low, high) => {
-            ("date", "between", low.clone(), Some(high.clone()))
+            ("date", "between", low.to_string(), Some(high.to_string()))
         }
         ValidationRule::TextLengthBetween(low, high) => (
             "textLength",
@@ -757,7 +774,12 @@ fn data_validation_xml(validation: &syntra_doc_engine::calc::DataValidation) -> 
             low.to_string(),
             Some(high.to_string()),
         ),
-        ValidationRule::CustomFormula(formula) => ("custom", "between", formula.clone(), None),
+        ValidationRule::CustomFormula(formula) => (
+            "custom",
+            "between",
+            formula.trim_start_matches('=').to_owned(),
+            None,
+        ),
     };
     let mut xml = format!(
         "<dataValidation type=\"{kind}\" operator=\"{operator}\" allowBlank=\"1\" showInputMessage=\"1\" showErrorMessage=\"1\" sqref=\"{range}\""
@@ -1024,16 +1046,6 @@ fn escape_xml(s: &str) -> String {
 /// Parse a `.xlsx` byte vector into a [`Workbook`].
 pub fn xlsx_to_workbook(bytes: &[u8]) -> Result<Workbook, String> {
     crate::ooxml::validate(bytes)?;
-    let native_paths = [
-        "customXml/syntra-workbook.json",
-        "customXml/\x63ontrix-workbook.json",
-    ];
-    if let Some(model) = crate::native_package::read(bytes, &native_paths)
-        && let Ok(mut workbook) = serde_json::from_value::<Workbook>(model)
-    {
-        workbook.metadata.xlsx_import_revision = 2;
-        return Ok(workbook);
-    }
     external_import::preflight_shared_strings(bytes)?;
     let cursor = Cursor::new(bytes.to_vec());
     let mut xlsx: Xlsx<_> = Xlsx::new(cursor).map_err(|e| e.to_string())?;
@@ -1098,6 +1110,7 @@ pub fn xlsx_to_workbook(bytes: &[u8]) -> Result<Workbook, String> {
         wb.sheets.push(Sheet::new("Sheet1".to_string()));
     }
 
+    wb.validate_sheet_names()?;
     external_import::enrich(bytes, &mut wb)?;
     wb.metadata.xlsx_import_revision = 2;
     crate::ooxml_import::model_budget(&wb)?;
@@ -1111,7 +1124,7 @@ fn data_to_cell_value(data: &Data) -> Option<CellValue> {
         Data::Float(f) => Some(CellValue::Number(*f)),
         Data::Int(i) => Some(CellValue::Number(*i as f64)),
         Data::Bool(b) => Some(CellValue::Boolean(*b)),
-        Data::DateTime(dt) => Some(CellValue::Text(dt.to_string())),
+        Data::DateTime(dt) => Some(CellValue::Number(dt.as_f64())),
         Data::DateTimeIso(s) => Some(CellValue::Date(s.clone())),
         Data::DurationIso(s) => Some(CellValue::Text(s.clone())),
         Data::Error(e) => Some(CellValue::Error(e.to_string())),
@@ -1130,7 +1143,7 @@ mod tests {
     use zip::ZipArchive;
 
     #[test]
-    fn legacy_native_pivot_cache_recovers_materialized_rows_on_load() {
+    fn standard_pivot_roundtrip_recovers_materialized_rows() {
         let mut book = Workbook::new("Saved".into());
         let source = &mut book.sheets[0];
         source.set_cell(0, 0, CellValue::Text("Region".into()));
@@ -1150,18 +1163,11 @@ mod tests {
         book.pivot_tables.push(pivot);
         book.sheets.push(target);
 
-        let path = "customXml/syntra-workbook.json";
-        let mut model = serde_json::json!(&book);
-        model["pivot_tables"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("output_rows");
-        let bytes = PackageWriter::new(&model).unwrap().finish(path).unwrap();
+        let bytes = workbook_to_xlsx(&book).unwrap();
         let mut restored = xlsx_to_workbook(&bytes).unwrap();
-        assert_eq!(restored.id, book.id);
         assert_eq!(restored.pivot_tables[0].output_rows, 1);
         restored.sheets[0].set_cell(1, 1, CellValue::Number(12.));
-        restored.refresh_pivot(book.pivot_tables[0].id).unwrap();
+        restored.refresh_pivot(restored.pivot_tables[0].id).unwrap();
         assert!(matches!(
             restored.sheets[1].get_cell(1, 1).unwrap().value,
             CellValue::Number(12.)
@@ -1352,8 +1358,8 @@ mod tests {
         wb.sheets[0].set_cell(0, 0, CellValue::Text("same".into()));
         wb.sheets[0].set_cell(1, 0, CellValue::Text("same".into()));
         wb.sheets[0].set_cell(2, 0, CellValue::Text("different".into()));
-        let (strings, index) = build_shared_strings(&wb, &mut XlsxExportStats::default());
-        assert_eq!(strings.len(), 2);
+        let (count, index) = build_shared_strings(&wb, &mut XlsxExportStats::default());
+        assert_eq!(count, 3);
         assert_eq!(index.len(), 2);
         assert!(index.contains_key("same"));
         assert!(index.contains_key("different"));

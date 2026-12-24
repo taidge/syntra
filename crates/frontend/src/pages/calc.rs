@@ -4,8 +4,7 @@ use crate::collab_client::ConnectionState;
 #[cfg(target_arch = "wasm32")]
 use crate::collab_client::{CollabMessage, connect_with_reconnect};
 use crate::state::{
-    AuthState, DocumentSave, EditorDocument, api_get, export_document, record_file_open,
-    save_document,
+    AuthState, DocumentSave, EditorDocument, api_get, record_file_open, save_document,
 };
 use gloo_timers::callback::Timeout;
 use glory::prelude::*;
@@ -17,22 +16,6 @@ use std::rc::Rc;
 use syntra_doc_engine::calc::{
     AxisEdit, CellValue, ConditionalRule, MergedRange as ModelMergedRange, SheetAxis,
 };
-
-#[derive(Deserialize)]
-struct WorkbookLite {
-    #[serde(default)]
-    sheets: Vec<SheetLite>,
-}
-
-#[derive(Deserialize)]
-struct SheetLite {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    cells: serde_json::Value,
-    #[serde(default)]
-    merged_cells: Vec<ModelMergedRange>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 struct MergedRange {
@@ -139,32 +122,11 @@ fn merged_column_overlaps(
 
 #[cfg(test)]
 fn workbook_cells(value: &serde_json::Value) -> HashMap<(usize, u32, u32), serde_json::Value> {
-    workbook_cell_entries(value)
-        .map(|(key, cell)| (key, cell.clone()))
+    grid::Native::from_doc(value.clone())
+        .records
+        .iter()
+        .map(|(k, v)| (k, (**v).clone()))
         .collect()
-}
-
-fn workbook_cell_entries(
-    value: &serde_json::Value,
-) -> impl Iterator<Item = (CellKey, &serde_json::Value)> {
-    value
-        .get("sheets")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .flat_map(|(sheet_index, sheet)| {
-            sheet["cells"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(move |pair| {
-                    let pair = pair.as_array().filter(|pair| pair.len() == 2)?;
-                    let row = pair[0]["row"].as_u64().unwrap_or(0) as u32;
-                    let col = pair[0]["col"].as_u64().unwrap_or(0) as u32;
-                    Some(((sheet_index, row, col), &pair[1]))
-                })
-        })
 }
 
 fn append_array_entry(object: &mut serde_json::Value, key: &str, entry: serde_json::Value) -> bool {
@@ -182,7 +144,10 @@ fn append_array_entry(object: &mut serde_json::Value, key: &str, entry: serde_js
     true
 }
 
-fn resolve_named_range(content: &serde_json::Value, name: &str) -> Option<(usize, MergedRange)> {
+fn resolve_named_range(
+    content: &impl for<'a> std::ops::Index<&'a str, Output = serde_json::Value>,
+    name: &str,
+) -> Option<(usize, MergedRange)> {
     let range = content["named_ranges"].as_array()?.iter().find(|range| {
         range["invalid_reference"] != true
             && range["name"]
@@ -209,16 +174,14 @@ fn resolve_named_range(content: &serde_json::Value, name: &str) -> Option<(usize
 }
 
 fn conditional_style_for(
-    content: &serde_json::Value,
+    content: &grid::Native,
     sheet: usize,
     row: u32,
     col: u32,
     value: &CellValue,
 ) -> Option<CellStyle> {
     let rules = content
-        .get("sheets")?
-        .as_array()?
-        .get(sheet)?
+        .fields(sheet)
         .get("conditional_formats")?
         .as_array()?;
     rules.iter().rev().find_map(|rule| {
@@ -276,87 +239,6 @@ fn merge_conditional_style(mut base: CellStyle, differential: CellStyle) -> Cell
     base
 }
 
-fn validation_error_for(
-    content: &serde_json::Value,
-    sheet: usize,
-    row: u32,
-    col: u32,
-    raw_value: &str,
-) -> Option<String> {
-    let validations = content
-        .get("sheets")?
-        .as_array()?
-        .get(sheet)?
-        .get("data_validations")?
-        .as_array()?;
-    for validation in validations {
-        let start = validation.get("range_start")?;
-        let end = validation.get("range_end")?;
-        if row < start.get("row")?.as_u64()? as u32
-            || row > end.get("row")?.as_u64()? as u32
-            || col < start.get("col")?.as_u64()? as u32
-            || col > end.get("col")?.as_u64()? as u32
-        {
-            continue;
-        }
-        let rule = validation.get("rule")?;
-        let accepted = if let Some(options) = rule.get("List").and_then(|v| v.as_array()) {
-            options
-                .iter()
-                .any(|value| value.as_str() == Some(raw_value))
-        } else if let Some(bounds) = rule.get("WholeNumberBetween").and_then(|v| v.as_array()) {
-            raw_value.parse::<i64>().ok().is_some_and(|value| {
-                bounds.len() == 2
-                    && value >= bounds[0].as_i64().unwrap_or(i64::MAX)
-                    && value <= bounds[1].as_i64().unwrap_or(i64::MIN)
-            })
-        } else if let Some(bounds) = rule.get("DecimalBetween").and_then(|v| v.as_array()) {
-            raw_value.parse::<f64>().ok().is_some_and(|value| {
-                bounds.len() == 2
-                    && value >= bounds[0].as_f64().unwrap_or(f64::INFINITY)
-                    && value <= bounds[1].as_f64().unwrap_or(f64::NEG_INFINITY)
-            })
-        } else {
-            true
-        };
-        if !accepted {
-            return Some(
-                validation
-                    .get("error_message")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("Cell value violates data validation")
-                    .to_string(),
-            );
-        }
-    }
-    None
-}
-
-fn delete_sheet_from_merged(merged: &mut HashMap<usize, Vec<MergedRange>>, sheet: usize) {
-    let old = std::mem::take(merged);
-    for (index, ranges) in old {
-        if index == sheet {
-            continue;
-        }
-        merged.insert(if index > sheet { index - 1 } else { index }, ranges);
-    }
-}
-
-fn swap_sheets_in_merged(
-    merged: &mut HashMap<usize, Vec<MergedRange>>,
-    first: usize,
-    second: usize,
-) {
-    let first_ranges = merged.remove(&first);
-    let second_ranges = merged.remove(&second);
-    if let Some(ranges) = first_ranges {
-        merged.insert(second, ranges);
-    }
-    if let Some(ranges) = second_ranges {
-        merged.insert(first, ranges);
-    }
-}
-
 fn parse_cell_ref(s: &str) -> Option<(u32, u32)> {
     let cell = syntra_doc_engine::CellRef::from_a1(s)?;
     (cell.row < NUM_ROWS && cell.col < NUM_COLS).then_some((cell.row, cell.col))
@@ -392,40 +274,21 @@ struct CellStyle {
     font_size: String,
 }
 
-#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
+mod grid;
+use grid::{Grid, GridValue};
+#[derive(Clone, PartialEq)]
 struct CalcSnapshot {
-    #[serde(with = "cell_map")]
-    cells: HashMap<(usize, u32, u32), String>,
-    #[serde(with = "cell_map")]
-    styles: HashMap<(usize, u32, u32), CellStyle>,
+    cells: Grid<String>,
+    styles: Grid<CellStyle>,
     merged_cells: HashMap<usize, Vec<MergedRange>>,
     sheets: Vec<String>,
-}
-
-// History uses arrays of pairs because JSON object keys cannot be tuples.
-mod cell_map {
-    use super::{CellKey, HashMap};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer, T: Serialize>(
-        map: &HashMap<CellKey, T>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(map)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-        deserializer: D,
-    ) -> Result<HashMap<CellKey, T>, D::Error> {
-        Vec::<(CellKey, T)>::deserialize(deserializer).map(|pairs| pairs.into_iter().collect())
-    }
 }
 
 type CellKey = (usize, u32, u32);
 type HydratedWorkbook = (
     Vec<String>,
-    HashMap<CellKey, String>,
-    HashMap<CellKey, CellStyle>,
+    Grid<String>,
+    Grid<CellStyle>,
     HashMap<usize, Vec<MergedRange>>,
 );
 fn current_selection_cells(
@@ -452,10 +315,6 @@ fn current_selection_cells(
         }
     }
     out
-}
-
-fn format_number(value: &str, fmt: &str) -> String {
-    syntra_doc_engine::calc::format_display_value(value, fmt).text
 }
 
 fn style_to_json(style: &CellStyle) -> Option<serde_json::Value> {
@@ -654,96 +513,51 @@ fn string_field(v: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-fn hydrate_workbook(content: &serde_json::Value) -> HydratedWorkbook {
-    let wb: WorkbookLite = match serde_json::from_value(content.clone()) {
-        Ok(w) => w,
-        Err(_) => {
-            return (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        }
-    };
+fn sheet_ids(content: &serde_json::Value) -> Vec<uuid::Uuid> {
+    let mut seen = std::collections::HashSet::new();
+    content["sheets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|sheet| {
+            uuid::Uuid::deserialize(&sheet["id"])
+                .ok()
+                .filter(|id| seen.insert(*id))
+                .unwrap_or_else(uuid::Uuid::new_v4)
+        })
+        .collect()
+}
+fn hydrate_workbook(content: &grid::Native) -> HydratedWorkbook {
     let mut names = Vec::new();
-    let mut cells = HashMap::new();
-    let mut styles = HashMap::new();
+    let ids = content.records.ids().to_vec();
+    let mut cells = Grid::with_ids(ids.clone());
+    let mut styles = Grid::with_ids(ids);
     let mut merged_cells = HashMap::new();
-    for (sheet_idx, sheet) in wb.sheets.iter().enumerate() {
-        names.push(sheet.name.clone());
-        let ranges = sanitize_merged_ranges(sheet.merged_cells.iter().map(MergedRange::from));
+    for (index, sheet) in content["sheets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        names.push(sheet["name"].as_str().unwrap_or_default().to_owned());
+        let ranges = sanitize_merged_ranges(
+            content.fields(index)["merged_cells"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| ModelMergedRange::deserialize(v).ok())
+                .map(|range| MergedRange::from(&range)),
+        );
         if !ranges.is_empty() {
-            merged_cells.insert(sheet_idx, ranges);
+            merged_cells.insert(index, ranges);
         }
-        // `cells` may be either a HashMap object {"row,col": Cell} OR
-        // a JSON object whose keys are JSON-encoded CellRef. Serde JSON
-        // serializes HashMap<CellRef, Cell> as an array of [CellRef, Cell]
-        // pairs because CellRef is not a string. Handle both shapes.
-        if let Some(arr) = sheet.cells.as_array() {
-            for pair in arr {
-                let Some(pair_arr) = pair.as_array() else {
-                    continue;
-                };
-                if pair_arr.len() != 2 {
-                    continue;
-                }
-                let cref = &pair_arr[0];
-                let cell = &pair_arr[1];
-                let row = cref.get("row").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                let col = cref.get("col").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                let value = cell.get("value");
-                let formula = cell
-                    .get("formula")
-                    .and_then(|f| f.as_str())
-                    .map(|s| s.to_string());
-                let display = if let Some(f) = formula {
-                    if f.starts_with('=') {
-                        f
-                    } else {
-                        format!("={f}")
-                    }
-                } else if let Some(v) = value {
-                    cell_value_to_string(v)
-                } else {
-                    String::new()
-                };
-                cells.insert((sheet_idx, row, col), display);
-                if let Some(style_json) = cell.get("format").or_else(|| cell.get("style")) {
-                    let style = style_from_json(style_json);
-                    if style != CellStyle::default() {
-                        styles.insert((sheet_idx, row, col), style);
-                    }
-                }
-            }
-        } else if let Some(obj) = sheet.cells.as_object() {
-            for (k, cell) in obj {
-                let (row, col) = if let Ok(cref) = serde_json::from_str::<serde_json::Value>(k) {
-                    (
-                        cref.get("row").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-                        cref.get("col").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-                    )
-                } else {
-                    continue;
-                };
-                let value = cell.get("value");
-                let formula = cell
-                    .get("formula")
-                    .and_then(|f| f.as_str())
-                    .map(|s| s.to_string());
-                let display = if let Some(f) = formula {
-                    if f.starts_with('=') {
-                        f
-                    } else {
-                        format!("={f}")
-                    }
-                } else if let Some(v) = value {
-                    cell_value_to_string(v)
-                } else {
-                    String::new()
-                };
-                cells.insert((sheet_idx, row, col), display);
-                if let Some(style_json) = cell.get("format").or_else(|| cell.get("style")) {
-                    let style = style_from_json(style_json);
-                    if style != CellStyle::default() {
-                        styles.insert((sheet_idx, row, col), style);
-                    }
-                }
+    }
+    for (key, cell) in content.records.iter() {
+        cells.insert(key, glory_calc::cell_input_text(cell));
+        if let Some(format) = cell.get("format").or_else(|| cell.get("style")) {
+            let style = style_from_json(format);
+            if style != CellStyle::default() {
+                styles.insert(key, style);
             }
         }
     }
@@ -964,7 +778,7 @@ mod eval_tests {
             }]
         });
 
-        let (_, _, _, merged) = hydrate_workbook(&content);
+        let (_, _, _, merged) = hydrate_workbook(&super::grid::Native::from_doc(content));
         assert_eq!(
             merged.get(&0),
             Some(&vec![MergedRange {
@@ -1013,7 +827,10 @@ mod eval_tests {
         let workbook: syntra_doc_engine::Workbook = serde_json::from_value(content).unwrap();
         assert!(workbook.sheets[0].get_cell(0, 0).unwrap().format.bold);
         let roundtrip = serde_json::to_value(workbook).unwrap();
-        assert_eq!(hydrate_workbook(&roundtrip).1[&(0, 1, 0)], "42");
+        assert_eq!(
+            hydrate_workbook(&super::grid::Native::from_doc(roundtrip)).1[&(0, 1, 0)],
+            "42"
+        );
     }
 
     #[test]

@@ -26,7 +26,9 @@ mod writer_font_metrics;
 
 const MAX_EMBEDDED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
-pub const DOCX_IMPORT_REVISION: u8 = 5;
+#[path = "docx_sections.rs"]
+mod sections;
+pub const DOCX_IMPORT_REVISION: u8 = 6;
 const HYPERLINK_RELATIONSHIP: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 
@@ -211,11 +213,9 @@ pub fn writer_to_docx(doc: &WriterDocument) -> Result<Vec<u8>, String> {
   <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
   <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>"#,
     );
-    if !doc.professional.header.is_empty() {
-        content_types.push_str("\n  <Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>");
-    }
-    if !doc.professional.footer.is_empty() || doc.professional.page_numbers {
-        content_types.push_str("\n  <Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>");
+    let plan = sections::Plan::new(doc)?;
+    for part in &plan.parts {
+        content_types.push_str(&format!(r#"<Override PartName="/word/{}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.{}+xml"/>"#,part.name,part.kind));
     }
     if !doc.professional.footnotes.is_empty() {
         content_types.push_str("\n  <Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/>");
@@ -261,11 +261,8 @@ pub fn writer_to_docx(doc: &WriterDocument) -> Result<Vec<u8>, String> {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
   <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>"#,
     );
-    if !doc.professional.header.is_empty() {
-        document_relationships.push_str("<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>");
-    }
-    if !doc.professional.footer.is_empty() || doc.professional.page_numbers {
-        document_relationships.push_str("<Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>");
+    for part in &plan.parts {
+        document_relationships.push_str(&format!(r#"<Relationship Id="{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{}" Target="{}"/>"#,part.id,part.kind,part.name));
     }
     if !doc.professional.footnotes.is_empty() {
         document_relationships.push_str("<Relationship Id=\"rId6\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes\" Target=\"footnotes.xml\"/>");
@@ -289,29 +286,11 @@ pub fn writer_to_docx(doc: &WriterDocument) -> Result<Vec<u8>, String> {
     document_relationships.push_str("</Relationships>");
     write!(zip, "{document_relationships}").map_err(|e| e.to_string())?;
 
-    if !doc.professional.header.is_empty() {
-        zip.start_file("word/header1.xml", options)
+    for part in &plan.parts {
+        zip.start_file(format!("word/{}", part.name), options)
             .map_err(|e| e.to_string())?;
-        write!(
-            zip,
-            "{}",
-            header_xml(&doc.professional.header, doc.professional.header_alignment)
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if !doc.professional.footer.is_empty() || doc.professional.page_numbers {
-        zip.start_file("word/footer1.xml", options)
+        zip.write_all(part.xml.as_bytes())
             .map_err(|e| e.to_string())?;
-        write!(
-            zip,
-            "{}",
-            footer_xml(
-                &doc.professional.footer,
-                doc.professional.page_numbers,
-                doc.professional.footer_alignment
-            )
-        )
-        .map_err(|e| e.to_string())?;
     }
     if !doc.professional.footnotes.is_empty() {
         zip.start_file("word/footnotes.xml", options)
@@ -411,7 +390,10 @@ pub fn writer_to_docx(doc: &WriterDocument) -> Result<Vec<u8>, String> {
     writer.write_blocks(
         &doc.body,
         |index| revisions.get(&index),
-        |index, xml| append_professional_markers(doc, index, xml),
+        |index, xml| {
+            append_professional_markers(doc, index, xml);
+            plan.after(index, xml)
+        },
         &mut xml,
     );
 
@@ -431,7 +413,7 @@ pub fn writer_to_docx(doc: &WriterDocument) -> Result<Vec<u8>, String> {
         }
     }
 
-    xml.push_str(&section_properties_xml(doc));
+    xml.push_str(&plan.last);
 
     xml.push_str("</w:body></w:document>");
     write!(zip, "{}", xml).map_err(|e| e.to_string())?;
@@ -447,27 +429,6 @@ fn furniture_alignment(alignment: Alignment) -> &'static str {
         Alignment::Justify => "both",
         Alignment::Left => "left",
     }
-}
-
-fn header_xml(text: &str, alignment: Option<Alignment>) -> String {
-    let alignment = furniture_alignment(alignment.unwrap_or(Alignment::Left));
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="{alignment}"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p></w:hdr>"#,
-        escape_xml(text)
-    )
-}
-
-fn footer_xml(text: &str, page_numbers: bool, alignment: Option<Alignment>) -> String {
-    let alignment = furniture_alignment(alignment.unwrap_or(Alignment::Center));
-    let mut xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="{alignment}"/></w:pPr><w:r><w:t xml:space="preserve">{}</w:t></w:r>"#,
-        escape_xml(text)
-    );
-    if page_numbers {
-        xml.push_str("<w:r><w:tab/><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>");
-    }
-    xml.push_str("</w:p></w:ftr>");
-    xml
 }
 
 fn notes_xml(notes: &[syntra_doc_engine::writer::DocumentNote], endnotes: bool) -> String {
@@ -517,61 +478,6 @@ fn append_professional_markers(doc: &WriterDocument, block_index: usize, xml: &m
             ));
         }
     }
-    for section in &doc.professional.sections {
-        if section.start_block == block_index + 1 {
-            xml.push_str("<w:p><w:pPr>");
-            xml.push_str(&section_properties_for(
-                &section.page_settings,
-                section.header.as_deref(),
-                section.footer.as_deref(),
-                doc,
-            ));
-            xml.push_str("</w:pPr></w:p>");
-        }
-    }
-}
-
-fn section_properties_xml(doc: &WriterDocument) -> String {
-    section_properties_for(&doc.page_settings, None, None, doc)
-}
-
-fn section_properties_for(
-    settings: &syntra_doc_engine::writer::PageSettings,
-    section_header: Option<&str>,
-    section_footer: Option<&str>,
-    doc: &WriterDocument,
-) -> String {
-    let twips = |millimetres: f32| (millimetres.max(0.0) * 56.692_913) as u32;
-    let mut xml = String::from("<w:sectPr>");
-    if !doc.professional.header.is_empty() || section_header.is_some_and(|value| !value.is_empty())
-    {
-        xml.push_str("<w:headerReference w:type=\"default\" r:id=\"rId4\"/>");
-    }
-    if !doc.professional.footer.is_empty()
-        || doc.professional.page_numbers
-        || section_footer.is_some_and(|value| !value.is_empty())
-    {
-        xml.push_str("<w:footerReference w:type=\"default\" r:id=\"rId5\"/>");
-    }
-    xml.push_str(&format!(
-        "<w:pgSz w:w=\"{}\" w:h=\"{}\"{} /><w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/>",
-        twips(settings.width_mm),
-        twips(settings.height_mm),
-        if matches!(settings.orientation, syntra_doc_engine::writer::Orientation::Landscape) {
-            " w:orient=\"landscape\""
-        } else {
-            ""
-        },
-        twips(settings.margin_top),
-        twips(settings.margin_right),
-        twips(settings.margin_bottom),
-        twips(settings.margin_left),
-    ));
-    if doc.professional.different_first_page {
-        xml.push_str("<w:titlePg/>");
-    }
-    xml.push_str("</w:sectPr>");
-    xml
 }
 
 fn numbering_xml() -> String {
@@ -1484,43 +1390,41 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
     crate::ooxml::validate(bytes)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("zip open: {e}"))?;
 
-    let title = read_core_title(&mut archive).unwrap_or_else(|| "Imported Document".to_string());
-
-    let numbering = match archive.by_name("word/numbering.xml") {
-        Ok(mut file) => {
-            let mut xml = String::new();
-            crate::ooxml::bounded(&mut file)
-                .read_to_string(&mut xml)
-                .map_err(|e| format!("read numbering.xml: {e}"))?;
-            parse_numbering(&xml)?
-        }
-        Err(_) => NumberingDefinitions::default(),
-    };
-    let imported_images = load_imported_images(&mut archive)?;
-    let imported_hyperlinks = load_imported_hyperlinks(&mut archive)?;
-    let footnotes = read_notes(&mut archive, "word/footnotes.xml", false)?;
-    let endnotes = read_notes(&mut archive, "word/endnotes.xml", true)?;
-
-    let mut document_xml = String::new();
-    crate::ooxml::bounded(
-        archive
-            .by_name("word/document.xml")
-            .map_err(|e| format!("missing word/document.xml: {e}"))?,
+    let root = crate::ooxml_import::relationships(&mut archive, "")?;
+    let title = read_core_title(
+        &mut archive,
+        &sections::path(&root, "core-properties", "docProps/core.xml")?,
     )
-    .read_to_string(&mut document_xml)
-    .map_err(|e| format!("read document.xml: {e}"))?;
-
-    let (header_xml, footer_xml, warnings) = default_page_furniture(&mut archive, &document_xml)?;
-    let styles_xml = read_part_xml(&mut archive, "word/styles.xml").unwrap_or_default();
-    let theme_xml = read_part_xml(&mut archive, "word/theme/theme1.xml").unwrap_or_default();
+    .unwrap_or_else(|| "Imported Document".into());
+    let main = sections::path(&root, "officeDocument", "word/document.xml")?;
+    let document_xml = sections::read(&mut archive, &main)?;
+    let links = crate::ooxml_import::relationships(&mut archive, &main)?;
+    let imported_images = load_imported_images(&mut archive, &links)?;
+    let imported_hyperlinks = links
+        .iter()
+        .filter(|(_, r)| r.external && r.kind.ends_with("/hyperlink") && safe_hyperlink(&r.target))
+        .map(|(id, r)| (id.clone(), r.target.clone()))
+        .collect();
+    let mut optional = |kind: &str, default: &str| -> Result<String, String> {
+        let path = sections::path(&links, kind, "")?;
+        if path.is_empty() {
+            return Ok(read_part_xml(&mut archive, default).unwrap_or_default());
+        }
+        sections::read(&mut archive, &path)
+    };
+    let numbering_xml = optional("numbering", "word/numbering.xml")?;
+    let numbering = if numbering_xml.is_empty() {
+        NumberingDefinitions::default()
+    } else {
+        parse_numbering(&numbering_xml)?
+    };
+    let styles_xml = optional("styles", "word/styles.xml")?;
+    let theme_xml = optional("theme", "word/theme/theme1.xml")?;
+    let settings_xml = optional("settings", "word/settings.xml")?;
+    let footnotes = read_notes(&optional("footnotes", "word/footnotes.xml")?, false)?;
+    let endnotes = read_notes(&optional("endnotes", "word/endnotes.xml")?, true)?;
     let mut context = ImportContext {
-        styles: ImportStyles::parse(
-            &styles_xml,
-            ThemeFonts::parse(
-                &theme_xml,
-                &read_part_xml(&mut archive, "word/settings.xml").unwrap_or_default(),
-            )?,
-        )?,
+        styles: ImportStyles::parse(&styles_xml, ThemeFonts::parse(&theme_xml, &settings_xml)?)?,
         grid_line_pitch_pt: parse_grid_line_pitch(&document_xml)?,
         ..Default::default()
     };
@@ -1532,7 +1436,13 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
         &mut context,
     )?;
     let mut doc = WriterDocument::new(title);
-    doc.metadata.import_warnings = warnings;
+    sections::apply(
+        &mut doc,
+        &mut archive,
+        &links,
+        context.section_ends,
+        &settings_xml,
+    )?;
     doc.body = blocks;
     context.revisions.apply(&mut doc, &document_xml);
     doc.professional.docx_import_revision = DOCX_IMPORT_REVISION;
@@ -1555,83 +1465,11 @@ pub fn docx_to_writer(bytes: &[u8]) -> Result<WriterDocument, String> {
     }
     doc.professional.font_metrics = writer_font_metrics::used_metrics(&doc.body);
     doc.professional.paragraph_formats = context.formats;
-    doc.professional.header = xml_visible_text(&header_xml);
-    doc.professional.footer = xml_visible_text(&footer_xml);
-    doc.professional.header_alignment = part_alignment(&header_xml);
-    doc.professional.footer_alignment = part_alignment(&footer_xml);
-    doc.professional.page_numbers = has_page_field(&footer_xml);
     doc.professional.table_of_contents = document_xml.contains("> TOC ");
     doc.professional.footnotes = footnotes;
     doc.professional.endnotes = endnotes;
-    if let Some(settings) = parse_page_settings(&document_xml) {
-        doc.page_settings = settings;
-    }
     crate::ooxml_import::model_budget(&doc)?;
     Ok(doc)
-}
-
-fn default_page_furniture(
-    archive: &mut crate::ooxml_import::Archive<'_>,
-    document: &str,
-) -> Result<(String, String, Vec<String>), String> {
-    let mut reader = Reader::from_str(document);
-    let mut in_section = false;
-    let mut sections = 0;
-    let mut extra_furniture = false;
-    let (mut header, mut footer) = (None, None);
-    loop {
-        match reader.read_event().map_err(|e| e.to_string())? {
-            Event::Start(e) if e.local_name().as_ref() == b"sectPr" => in_section = true,
-            Event::End(e) if e.local_name().as_ref() == b"sectPr" => {
-                in_section = false;
-                sections += 1;
-            }
-            Event::Empty(e) if e.local_name().as_ref() == b"sectPr" => sections += 1,
-            Event::Start(e) | Event::Empty(e) if in_section => {
-                let slot = match e.local_name().as_ref() {
-                    b"headerReference" => &mut header,
-                    b"footerReference" => &mut footer,
-                    _ => continue,
-                };
-                if attr_val(&e, b"type").as_deref() != Some("default") {
-                    extra_furniture = true;
-                } else if sections == 0 {
-                    *slot = attr_val(&e, b"r:id");
-                } else if *slot != attr_val(&e, b"r:id") {
-                    extra_furniture = true;
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    let mut warnings = Vec::new();
-    if extra_furniture {
-        warnings.push("Writer displays the first section's default header and footer. Other section, first-page or even-page variants remain in the original DOCX.".into());
-    }
-    if header.is_none() && footer.is_none() {
-        return Ok((String::new(), String::new(), warnings));
-    }
-    let relationships =
-        crate::ooxml_import::relationships_matching(archive, "word/document.xml", |kind| {
-            matches!(kind.rsplit('/').next(), Some("header" | "footer"))
-        })?;
-    let mut read = |id: Option<String>, kind: &str| -> String {
-        let Some(id) = id else {
-            return String::new();
-        };
-        relationships
-            .get(&id)
-            .filter(|rel| !rel.external && rel.kind.rsplit('/').next() == Some(kind))
-            .and_then(|rel| read_part_xml(archive, &rel.target))
-            .unwrap_or_else(|| {
-                warnings.push(format!(
-                    "Writer could not read the default {kind} from the DOCX package."
-                ));
-                String::new()
-            })
-    };
-    Ok((read(header, "header"), read(footer, "footer"), warnings))
 }
 
 fn read_part_xml<R: Read + std::io::Seek>(
@@ -1659,40 +1497,6 @@ fn part_alignment(xml: &str) -> Option<Alignment> {
             _ => {}
         }
     }
-}
-
-fn load_imported_hyperlinks<R: Read + std::io::Seek>(
-    archive: &mut ZipArchive<R>,
-) -> Result<HashMap<String, String>, String> {
-    let Some(xml) = read_part_xml(archive, "word/_rels/document.xml.rels") else {
-        return Ok(HashMap::new());
-    };
-    let relationships = crate::ooxml_import::parse(&xml)?;
-    let mut seen = HashSet::new();
-    let mut links = HashMap::new();
-    for relationship in relationships
-        .children
-        .iter()
-        .filter(|r| r.name == "Relationship")
-    {
-        let Some(id) = relationship.attr("Id") else {
-            continue;
-        };
-        if !seen.insert(id) {
-            return Err("Duplicate DOCX relationship Id".into());
-        }
-        let kind = relationship.attr("Type").unwrap_or_default();
-        if (kind == HYPERLINK_RELATIONSHIP
-            || kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink")
-            && relationship.attr("TargetMode") == Some("External")
-            && let Some(target) = relationship
-                .attr("Target")
-                .filter(|target| safe_hyperlink(target))
-        {
-            links.insert(id.to_owned(), target.to_owned());
-        }
-    }
-    Ok(links)
 }
 
 fn xml_visible_text(xml: &str) -> String {
@@ -1750,16 +1554,15 @@ fn has_page_field(xml: &str) -> bool {
     }
 }
 
-fn read_notes<R: Read + std::io::Seek>(
-    archive: &mut ZipArchive<R>,
-    name: &str,
+fn read_notes(
+    xml: &str,
     endnotes: bool,
 ) -> Result<Vec<syntra_doc_engine::writer::DocumentNote>, String> {
-    let Some(xml) = read_part_xml(archive, name) else {
-        return Ok(Vec::new());
-    };
+    if xml.is_empty() {
+        return Ok(vec![]);
+    }
     let item_name: &[u8] = if endnotes { b"endnote" } else { b"footnote" };
-    let mut reader = Reader::from_str(&xml);
+    let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut current_id = None;
@@ -1843,54 +1646,15 @@ fn parse_page_settings(xml: &str) -> Option<syntra_doc_engine::writer::PageSetti
 
 fn load_imported_images<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
+    links: &sections::Links,
 ) -> Result<HashMap<String, String>, String> {
-    let mut relationships_xml = String::new();
-    let Ok(mut relationships_file) = archive.by_name("word/_rels/document.xml.rels") else {
-        return Ok(HashMap::new());
-    };
-    crate::ooxml::bounded(&mut relationships_file)
-        .read_to_string(&mut relationships_xml)
-        .map_err(|e| format!("read document relationships: {e}"))?;
-    drop(relationships_file);
-
-    let mut reader = Reader::from_str(&relationships_xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut targets = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e))
-                if e.local_name().as_ref() == b"Relationship" =>
-            {
-                let relationship_type = attr_val(&e, b"Type").unwrap_or_default();
-                if relationship_type.ends_with("/image")
-                    && let (Some(id), Some(target)) = (attr_val(&e, b"Id"), attr_val(&e, b"Target"))
-                {
-                    targets.push((id, target));
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(format!("parse document relationships: {e}")),
-            _ => {}
-        }
-        buf.clear();
-    }
-
     let mut images = HashMap::new();
     let mut total_bytes = 0usize;
-    for (relationship_id, target) in targets {
-        let target = target.replace('\\', "/");
-        if target.split('/').any(|part| part == "..") {
-            continue;
-        }
-        let archive_path = if target.starts_with('/') {
-            target.trim_start_matches('/').to_string()
-        } else {
-            format!("word/{target}")
-        };
-        if !archive_path.starts_with("word/media/") {
-            continue;
-        }
+    for (relationship_id, rel) in links
+        .iter()
+        .filter(|(_, r)| !r.external && r.kind.ends_with("/image"))
+    {
+        let archive_path = &rel.target;
         let extension = archive_path
             .rsplit_once('.')
             .map(|(_, extension)| extension.to_ascii_lowercase())
@@ -1901,7 +1665,7 @@ fn load_imported_images<R: Read + std::io::Seek>(
             "gif" => "image/gif",
             _ => continue,
         };
-        let Ok(mut file) = archive.by_name(&archive_path) else {
+        let Ok(mut file) = archive.by_name(archive_path) else {
             continue;
         };
         if file.size() > MAX_EMBEDDED_IMAGE_BYTES as u64 {
@@ -1916,7 +1680,7 @@ fn load_imported_images<R: Read + std::io::Seek>(
             break;
         }
         images.insert(
-            relationship_id,
+            relationship_id.clone(),
             format!("data:{mime};base64,{}", BASE64.encode(bytes)),
         );
     }
@@ -1925,8 +1689,9 @@ fn load_imported_images<R: Read + std::io::Seek>(
 
 fn read_core_title<R: std::io::Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
+    path: &str,
 ) -> Option<String> {
-    let mut file = archive.by_name("docProps/core.xml").ok()?;
+    let mut file = archive.by_name(path).ok()?;
     let mut s = String::new();
     crate::ooxml::bounded(&mut file)
         .read_to_string(&mut s)
@@ -2276,6 +2041,7 @@ fn read_run_properties(
 
 #[derive(Default)]
 struct ImportContext {
+    section_ends: Vec<(usize, String)>,
     revisions: import_revisions::ImportedRevisions,
     styles: ImportStyles,
     formats: Vec<ParagraphFormat>,
@@ -2774,7 +2540,9 @@ fn parse_body(
     let mut blocks = Vec::new();
     let mut pending_list = None;
     let mut in_body = false;
+    let mut final_props = None;
     loop {
+        let before = reader.buffer_position() as usize;
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = e.local_name();
@@ -2782,6 +2550,7 @@ fn parse_body(
                 if n == b"body" {
                     in_body = true;
                 } else if in_body && n == b"p" {
+                    let pos = reader.buffer_position() as usize;
                     append_paragraph(
                         parse_paragraph(&mut reader, images, links, context)?,
                         numbering,
@@ -2789,10 +2558,23 @@ fn parse_body(
                         &mut blocks,
                         context,
                     );
+                    let end = reader.buffer_position() as usize;
+                    if let Some(props) = sections::capture(
+                        xml[pos..end].rsplit_once('<').map_or("", |(body, _)| body),
+                    )? {
+                        flush_pending_list(&mut pending_list, &mut blocks);
+                        context.section_ends.push((blocks.len(), props));
+                    }
+                } else if in_body && n == b"sectPr" {
+                    reader.read_to_end(e.name()).map_err(|e| e.to_string())?;
+                    final_props = Some(xml[before..reader.buffer_position() as usize].to_owned());
                 } else if in_body && n == b"tbl" {
                     flush_pending_list(&mut pending_list, &mut blocks);
                     blocks.push(parse_table(&mut reader, numbering, images, links, context)?);
                 }
+            }
+            Ok(Event::Empty(e)) if in_body && e.local_name().as_ref() == b"sectPr" => {
+                final_props = Some(xml[before..reader.buffer_position() as usize].to_owned());
             }
             Ok(Event::Empty(e)) if in_body && e.local_name().as_ref() == b"p" => {
                 flush_pending_list(&mut pending_list, &mut blocks);
@@ -2806,6 +2588,12 @@ fn parse_body(
         buf.clear();
     }
     flush_pending_list(&mut pending_list, &mut blocks);
+    if final_props.is_some() || !context.section_ends.is_empty() {
+        context.section_ends.push((
+            blocks.len(),
+            final_props.unwrap_or_else(|| "<sectPr/>".into()),
+        ));
+    }
     Ok(blocks)
 }
 

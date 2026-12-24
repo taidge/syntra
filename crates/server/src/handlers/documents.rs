@@ -5,14 +5,14 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{DocumentType, NewDocument, NewFile};
+use crate::database::schema::documents::dsl as d;
+use crate::database::schema::files::dsl as f;
+use crate::database::schema::versions::dsl as v;
+use crate::error::AppError;
 use syntra_core::dto::{
     ApiResponse, CreateDocumentRequest, DocumentResponse, UpdateDocumentRequest,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{DocumentType, NewDocument, NewFile};
-use syntra_core::schema::documents::dsl as d;
-use syntra_core::schema::files::dsl as f;
-use syntra_core::schema::versions::dsl as v;
 use syntra_export::ExportFormat;
 
 use crate::handlers::access::{check_room_access, load_accessible_target_folder};
@@ -148,7 +148,7 @@ pub(super) async fn create_with_content(
         initial_content.unwrap_or_else(|| default_content(&body.document_type, &body.name));
     let content_str =
         match crate::services::persistence::serialize_document(&content).and_then(|raw| {
-            crate::services::persistence::validate_snapshot(body.document_type.as_str(), &raw)?;
+            crate::services::persistence::validate_snapshot(body.document_type, &raw)?;
             Ok(raw)
         }) {
             Ok(raw) => raw,
@@ -256,7 +256,7 @@ pub(super) async fn create_with_content(
                     &request_path,
                 )?;
                 if let Some(parent_id) = &new_file.parent_id {
-                    use syntra_core::models::File;
+                    use crate::database::models::File;
                     let parent =
                         diesel::RunQueryDsl::first::<File>(f::files.find(parent_id), conn)?;
                     if !parent.is_folder || parent.room_id != new_file.room_id {
@@ -408,7 +408,7 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
             created_val,
             updated_val,
         ))) => {
-            let doc_type = match DocumentType::from_stored(&doc_type_str) {
+            let doc_type = match crate::database::document_type(&doc_type_str) {
                 Ok(kind) => kind,
                 Err(error) => {
                     render_error(res, error);
@@ -566,7 +566,7 @@ pub async fn delete_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         .db
         .run(move |conn| {
             conn.immediate_transaction::<_, AppError, _>(|conn| {
-                use syntra_core::models::{Document, File};
+                use crate::database::models::{Document, File};
                 let document =
                     diesel::RunQueryDsl::first::<Document>(d::documents.find(&id), conn)?;
                 let file =
@@ -749,7 +749,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let (doc_type, content_opt, file_name, source_version) = match row {
         Ok(Some((stored_type, content, name, version))) => {
-            match DocumentType::from_stored(&stored_type) {
+            match crate::database::document_type(&stored_type) {
                 Ok(kind) => (kind, content, name, version),
                 Err(error) => {
                     render_error(res, error);
@@ -798,15 +798,33 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
     } else {
         Ok(content)
     };
+    let sheet_id = match req
+        .query::<String>("sheet_id")
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+    {
+        Ok(id) => id,
+        Err(_) => {
+            render_error(res, AppError::Validation("Invalid sheet_id".into()));
+            return;
+        }
+    };
     let exported = match prepared {
         Ok(content) => {
-            super::convert::export_content(content, doc_type, export_format, format_str).await
+            super::convert::export_content(content, doc_type, export_format, sheet_id).await
         }
         Err(error) => Err(error),
     };
 
     match exported {
         Ok(data) => {
+            if let Some(warning) = super::convert::csv_warning(&format_str, sheet_id.is_some()) {
+                res.headers_mut().insert(
+                    "x-syntra-warning",
+                    salvo::http::HeaderValue::from_static(warning),
+                );
+            }
             // Sanitize the name before it goes into the header to avoid header
             // injection (CR/LF/quote) and parse panics on odd characters.
             let safe_stem = StorageService::sanitize_file_name(&file_name);

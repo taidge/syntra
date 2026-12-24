@@ -4,8 +4,8 @@ mod common;
 use common::TestServer;
 use diesel::prelude::*;
 use serde_json::{Value, json};
-use syntra_core::models::NewPasswordResetToken;
-use syntra_core::schema::{
+use syntra_server::database::models::NewPasswordResetToken;
+use syntra_server::database::schema::{
     file_locks::dsl as fl, group_members::dsl as gm, password_reset_tokens::dsl as prt,
     room_members::dsl as rm, users::dsl as u,
 };
@@ -259,7 +259,7 @@ async fn unauthorized_room_and_group_delete_preserves_members_and_failure_rolls_
         .db
         .run(move |conn| {
             Ok::<_, diesel::result::Error>((
-                syntra_core::schema::groups::table
+                syntra_server::database::schema::groups::table
                     .find(&retained_group)
                     .count()
                     .get_result::<i64>(conn)?,
@@ -374,7 +374,7 @@ async fn invitation_details_do_not_disclose_other_users_capabilities() {
         let unchanged = server
             .db
             .run(move |conn| {
-                use syntra_core::schema::invitations::dsl as inv;
+                use syntra_server::database::schema::invitations::dsl as inv;
                 Ok::<_, diesel::result::Error>((
                     inv::invitations
                         .find(invitation_id)
@@ -1045,7 +1045,7 @@ async fn assign_tenant(server: &TestServer, user: &str, tenant: &str) {
 
 #[tokio::test]
 async fn tenant_memberships_shares_and_legacy_memberships_do_not_cross_namespaces() {
-    use syntra_core::models::{NewGroupMember, NewRoomMember};
+    use syntra_server::database::models::{NewGroupMember, NewRoomMember};
     let server = TestServer::new().await;
     let (platform, platform_user) = server
         .register("platform", "platform@test.com", "password123")
@@ -1199,7 +1199,7 @@ async fn tenant_memberships_shares_and_legacy_memberships_do_not_cross_namespace
 
 #[tokio::test]
 async fn accepted_invitation_inherits_issuer_tenant_and_inactive_tenant_revokes_wopi() {
-    use syntra_core::models::NewInvitation;
+    use syntra_server::database::models::NewInvitation;
     let server = TestServer::new().await;
     let (platform, platform_user) = server
         .register("tenantplatform", "tenantplatform@test.com", "password123")
@@ -1237,7 +1237,7 @@ async fn accepted_invitation_inherits_issuer_tenant_and_inactive_tenant_revokes_
     server
         .db
         .run(move |conn| {
-            diesel::insert_into(syntra_core::schema::invitations::table)
+            diesel::insert_into(syntra_server::database::schema::invitations::table)
                 .values(invitation)
                 .execute(conn)
         })
@@ -1490,4 +1490,39 @@ async fn reset_token_is_consumed_once_and_db_failure_rolls_back_credentials() {
         200
     );
     let _ = server.login("reset@test.com", winner).await;
+}
+
+#[tokio::test]
+async fn corrupt_user_role_blocks_existing_session_and_login() {
+    let server = TestServer::new().await;
+    let email = "corrupt-role@security.test";
+    let password = "Password!12345";
+    let (token, _) = server.register("badrole", email, password).await;
+    let changed = server
+        .db
+        .run(move |conn| {
+            diesel::update(u::users.filter(u::email.eq(email)))
+                .set(u::role.eq("unrecognized"))
+                .execute(conn)
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    let profile = server
+        .client
+        .get(server.url("/api/v1/auth/me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(profile.status(), 500);
+    let login = server
+        .client
+        .post(server.url("/api/v1/auth/login"))
+        .json(&json!({"email":email,"password":password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 500);
+    assert!(!login.text().await.unwrap().contains("unrecognized"));
 }

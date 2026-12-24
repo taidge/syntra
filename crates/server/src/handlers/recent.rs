@@ -1,11 +1,11 @@
+use crate::database::schema::recent_files::dsl as rf;
+use crate::error::AppError;
 use diesel::prelude::*;
 use diesel::sql_types::{Nullable, Text};
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 use serde::Serialize;
 use syntra_core::dto::{ApiResponse, RecentFileResponse};
-use syntra_core::error::AppError;
-use syntra_core::schema::recent_files::dsl as rf;
 use uuid::Uuid;
 
 use super::file_listing::{ListedFile, SELECT_METADATA, VISIBLE_TO_ACTOR};

@@ -4,8 +4,8 @@ mod common;
 use common::TestServer;
 use diesel::prelude::*;
 use serde_json::{Value, json};
-use syntra_core::models::{Document, File, FileLock, FileVersion, Share, Version};
-use syntra_core::schema::{
+use syntra_server::database::models::{Document, File, FileLock, FileVersion, Share, Version};
+use syntra_server::database::schema::{
     documents::dsl as d, file_locks::dsl as locks, file_versions::dsl as fv, files::dsl as f,
     shares::dsl as shares, versions::dsl as v,
 };
@@ -274,7 +274,7 @@ async fn canonical_room_acl_matrix_covers_rest_and_wopi_without_creator_bypass()
             for result in [read, write] {
                 match result {
                     Ok(()) if allowed => (),
-                    Err(syntra_core::error::AppError::Forbidden(_)) if !allowed => (),
+                    Err(syntra_server::error::AppError::Forbidden(_)) if !allowed => (),
                     other => panic!("user={id} required={required} allowed={allowed}: {other:?}"),
                 }
             }

@@ -3720,6 +3720,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "syntra-doc-engine",
  "tokio",
  "uuid",
 ]
@@ -3729,11 +3730,8 @@ name = "syntra-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "diesel",
- "horme",
  "serde",
  "serde_json",
- "thiserror",
  "uuid",
 ]
 
@@ -3744,6 +3742,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "syntra-core",
  "uuid",
 ]
 
@@ -3784,6 +3783,7 @@ dependencies = [
  "serde_json",
  "syntra-core",
  "syntra-doc-engine",
+ "syntra-export",
  "tracing",
  "uuid",
  "wasm-bindgen",

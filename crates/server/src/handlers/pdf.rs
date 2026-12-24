@@ -3,6 +3,11 @@
 use super::render_error;
 use std::sync::{Arc, LazyLock};
 
+use crate::database::models::{
+    DocumentType, File, FileVersion, NewDocument, NewFile, NewFileVersion,
+};
+use crate::database::schema::{documents::dsl as d, file_versions::dsl as fv, files::dsl as f};
+use crate::error::AppError;
 use chrono::Utc;
 use diesel::prelude::*;
 use horme::{OptionalExtension, RunQueryDsl};
@@ -10,9 +15,6 @@ use salvo::prelude::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use syntra_core::dto::ApiResponse;
-use syntra_core::error::AppError;
-use syntra_core::models::{DocumentType, File, FileVersion, NewDocument, NewFile, NewFileVersion};
-use syntra_core::schema::{documents::dsl as d, file_versions::dsl as fv, files::dsl as f};
 use syntra_export::pdf_import::{MAX_PDF_SOURCE_BYTES, PdfInfo};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
@@ -451,7 +453,7 @@ pub async fn convert_pdf(req: &mut Request, depot: &mut Depot, res: &mut Respons
         let warnings=imported.warnings;
         let page_count=imported.page_count;
         let content=serde_json::to_string(&imported.document).map_err(|error|AppError::Internal(error.to_string()))?;
-        persistence::validate_snapshot("writer",&content)?;
+        persistence::validate_snapshot(syntra_core::types::DocumentType::Writer,&content)?;
         let size=content.len() as i64;
         let owner=actor.parse().map_err(|_|AppError::Validation("Invalid file owner".into()))?;
         let quota_actor=actor.clone();

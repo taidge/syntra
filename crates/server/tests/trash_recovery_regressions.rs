@@ -10,7 +10,7 @@ async fn file_snapshot(server: &TestServer, id: &str) -> Value {
         .db
         .run(move |conn| {
             use diesel::prelude::*;
-            use syntra_core::{models::File, schema::files};
+            use syntra_server::{database::models::File, database::schema::files};
             files::table
                 .find(id)
                 .first::<File>(conn)

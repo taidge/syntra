@@ -5,14 +5,14 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{File, NewFile, NewUploadSession, UploadSession};
+use crate::database::schema::files::dsl as f;
+use crate::database::schema::upload_sessions::dsl as us;
+use crate::error::AppError;
 use syntra_core::dto::{
     ApiResponse, CreateUploadSessionRequest, FileResponse, MAX_UPLOAD_CHUNK_BYTES,
     MAX_UPLOAD_CHUNKS, UploadSessionResponse,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{File, NewFile, NewUploadSession, UploadSession};
-use syntra_core::schema::files::dsl as f;
-use syntra_core::schema::upload_sessions::dsl as us;
 
 use crate::middleware::auth::get_user_id;
 use crate::services::StorageBackend;

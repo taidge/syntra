@@ -1,4 +1,4 @@
-//! OOXML style table. Whole formats are deduplicated independently of native caches.
+//! OOXML style table. Deduplicate whole formats.
 use super::{XlsxExportStats, differential_format_xml, escape_xml};
 use std::collections::BTreeMap;
 use syntra_doc_engine::calc::{Border, BorderStyle, CellFormat, HAlign, VAlign, Workbook};

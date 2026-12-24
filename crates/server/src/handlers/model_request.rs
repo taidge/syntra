@@ -1,9 +1,9 @@
 use super::request_body::{RetainedBody, close_if_incomplete, exceeds_limit};
+use crate::error::AppError;
 use crate::state::AppState;
 use salvo::prelude::{Request, Response};
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
-use syntra_core::error::AppError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(super) const ENVELOPE_BYTES: usize = 64 * 1024;

@@ -5,15 +5,15 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{NewRoom, NewRoomMember, Room, RoomType};
+use crate::database::schema::room_members::dsl as rm;
+use crate::database::schema::rooms::dsl as r;
+use crate::database::schema::users::dsl as u;
+use crate::error::AppError;
 use syntra_core::dto::{
     AddRoomMemberRequest, ApiResponse, CreateRoomRequest, RoomMemberResponse, RoomResponse,
     UpdateRoomRequest,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{NewRoom, NewRoomMember, Room, RoomType};
-use syntra_core::schema::room_members::dsl as rm;
-use syntra_core::schema::rooms::dsl as r;
-use syntra_core::schema::users::dsl as u;
 
 use crate::middleware::auth::get_user_id;
 
@@ -64,12 +64,12 @@ async fn is_room_participant(
         > 0
 }
 
-fn room_model_to_response(row: Room, member_count: u32) -> RoomResponse {
+fn room_model_to_response(row: Room, member_count: u32, room_type: RoomType) -> RoomResponse {
     RoomResponse {
         id: row.id.parse().unwrap_or_default(),
         name: row.name,
         description: row.description,
-        room_type: RoomType::parse_lossy(&row.room_type),
+        room_type,
         owner_id: row.owner_id.parse().unwrap_or_default(),
         is_archived: row.is_archived,
         member_count,
@@ -239,7 +239,8 @@ pub async fn list_rooms(depot: &mut Depot, res: &mut Response) {
                     .get_result(&mut conn)
                     .await
                     .unwrap_or(0);
-                room_list.push(room_model_to_response(room, count as u32));
+                let kind = require_stored!(res, RoomType, &room.room_type, &room.id);
+                room_list.push(room_model_to_response(room, count as u32, kind));
             }
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(room_list)));
@@ -299,9 +300,11 @@ pub async fn get_room(req: &mut Request, depot: &mut Depot, res: &mut Response) 
                 .await
                 .unwrap_or(0);
             res.status_code(StatusCode::OK);
+            let kind = require_stored!(res, RoomType, &room.room_type, &room.id);
             res.render(Json(ApiResponse::ok(room_model_to_response(
                 room,
                 count as u32,
+                kind,
             ))));
         }
         Ok(None) => {

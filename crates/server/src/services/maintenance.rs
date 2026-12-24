@@ -3,9 +3,9 @@ use crate::database::telemetry::{
     TransactionStage, immediate_transaction as observed_immediate_transaction,
 };
 use crate::state::DbPool;
+use crate::{config::MaintenanceConfig, error::AppError};
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Integer, Text};
-use syntra_core::{config::MaintenanceConfig, error::AppError};
 use uuid::Uuid;
 
 const WRITE_LEASE_SECONDS: i64 = 120;
@@ -534,8 +534,8 @@ pub async fn retain_native_history_count_page(
                     conn,
                     TransactionStage::NativeHistoryRetention,
                     |conn| {
-                        use syntra_core::schema::documents::dsl as d;
-                        use syntra_core::schema::versions::dsl as v;
+                        use crate::database::schema::documents::dsl as d;
+                        use crate::database::schema::versions::dsl as v;
                         let current = d::documents
                             .find(&entity.id)
                             .select(d::version)
@@ -1614,7 +1614,8 @@ mod tests {
                 "test",
                 "secret",
                 &format!("http://{address}"),
-            ),
+            )
+            .without_proxy_for_tests(),
         ));
         storage.attach_database(db.clone()).unwrap();
         let (writer_storage, key) = (storage.clone(), path.clone());
@@ -1774,7 +1775,7 @@ mod tests {
             .await,
             1
         );
-        let config: syntra_core::config::AppConfig = toml::from_str(include_str!(concat!(
+        let config: crate::config::AppConfig = toml::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../config/default.toml"
         )))

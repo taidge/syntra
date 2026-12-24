@@ -94,6 +94,8 @@
 | PNG      | —      | —    | —      | 导出       |
 | SVG      | —      | —    | —      | 导出       |
 
+Calc 的 CSV 按钮导出当前工作表。直接导出时可调用 `POST /api/v1/documents/{id}/export/csv?sheet_id={uuid}`，后台转换在 `POST /api/v1/convert` 的 JSON 中传入 `file_id`、`target_format: "csv"` 和 `sheet_id`。省略工作表 ID 时仅导出第一张表，下载响应带 `X-Syntra-Warning`，任务详情带 `warning`。指定的工作表不存在时导出失败。CSV 只包含重算后的显示值，保留公式和多表结构请用 XLSX。
+
 ### PDF 支持
 
 - 上传 PDF 后可直接在文件列表打开，支持翻页、缩放、文字选择与查找。加密 PDF 可输入密码阅读，保持只读。
@@ -143,7 +145,7 @@
 syntra/
 ├── Cargo.toml                  # 工作空间根目录
 ├── crates/
-│   ├── core/                   # 共享类型、模型、DTO、配置
+│   ├── core/                   # 共享协议类型、错误响应、DTO
 │   ├── server/                 # Salvo 后端（REST API + WebSocket）
 │   ├── frontend/               # Glory + Sapid Web 前端
 │   ├── doc-engine/             # 文档模型（Writer、Calc、Slides、Whiteboard）
@@ -183,7 +185,7 @@ pwsh ./scripts/dev.ps1
 前端资源目录可用 -OutputDirectory 指定；这不改变编译缓存或临时目录。
 运行脚本前请安装与 Cargo.lock 相同版本的 wasm-bindgen-cli。打包会使用 Cargo 解析到的 Sapid 样式表。
 
-Office 导入导出使用标准格式解析；原生自定义部件的无损往返与外部文件兼容性分别验证。
+Office 导入导出使用标准 OOXML 部件，原生文档快照独立保存为 JSON。
 外部 DOCX 可保留显式分页、表格底色/列宽/单元格边距/垂直对齐/横向及纵向合并、行内图片所在段落的对齐、页眉页脚文字及页码，以及分开的西文/中文字体。主题字体按文档主题语言解析并优先于显式备用名称，默认文字语言可在标准导出中保留。导入段落和列表的间距在编辑器及 PDF 中结合可用字体度量绘制，未知字体沿用既有布局。标准 DOCX 导出写入这些已支持属性，不依赖原生自定义部件。
 
 外部 PPTX 可读取真实页序和页面尺寸、继承的占位符坐标与母版/版式装饰、文本运行段样式和安全超链接，以及带坐标的形状、组合、嵌入图片及其裁剪/旋转、原生表格的合并/边框/底色/对齐、支持的图表数据及标题/图例/坐标轴/数据标签、备注、转场和基础动画时序。编辑器与 PDF 导出共用图表绘制，模型可表达的内容写入标准 Office 部件。嵌入视频的媒体与位置会保留供导出；编辑画布显示视频占位符，不完整播放 PowerPoint 动画时间线。复杂段落排版、自定义路径、镜像、SmartArt/OLE 和不支持的视觉效果可能被近似或省略；导入时会显示具体警告，并保留原件下载。
@@ -387,6 +389,8 @@ cargo test -p syntra-doc-engine
 cargo test -p syntra-collab
 cargo test -p syntra-export
 ```
+
+在隔离 SQLite 库中运行 `cargo test --locked -p syntra-server --lib backlog_recovers_after_lease_outage -- --ignored --nocapture`，可复测一万条任务的队列恢复。写锁跨过 120 秒租约，两个工作者在解锁后执行真实领取与发布，转换结果由测试生成。耗时包括调度和数据库操作。管理端指标中，`syntra_conversion_oldest_pending_seconds` 为最老待领任务的年龄，`syntra_conversion_reclaims` 统计仍保留任务的重领总次数，`syntra_conversion_failures` 按来源、导出、存储和未知阶段区分失败。
 
 ### 代码检查与格式化
 

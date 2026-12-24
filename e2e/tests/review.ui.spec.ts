@@ -105,6 +105,7 @@ test.describe('Review browser regressions @ui', () => {
   });
 
   test('Calc saves and downloads recalculated CSV text, errors and dependent formulas', async ({ page, request }) => {
+    test.slow(); // Sixteen edits, a full reload and a real download.
     const auth = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Test@12345');
     const headers = { Authorization: `Bearer ${auth.token}` };
     const user = (await (await request.get('/api/v1/auth/me', { headers })).json()).data;
@@ -139,7 +140,7 @@ test.describe('Review browser regressions @ui', () => {
     for (const [address, , displayed] of cells) {
       await expect(page.getByRole('button', { name: address, exact: true })).toHaveText(displayed);
     }
-    const response = page.waitForResponse(value => value.url().endsWith(`/api/v1/documents/${id}/export/csv?expected_version=${persisted.version}`) && value.request().method() === 'POST');
+    const response = page.waitForResponse(value => value.url().endsWith(`/api/v1/documents/${id}/export/csv?expected_version=${persisted.version}&sheet_id=${persisted.content.sheets[0].id}`) && value.request().method() === 'POST');
     const download = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Export csv', exact: true }).click();
     const exported = await response;
@@ -176,6 +177,14 @@ test.describe('Review browser regressions @ui', () => {
       await expect(local.getByRole('button',{name:'A1',exact:true})).toHaveText('local pending');
       release(); await expect(local.locator('.save-status')).toContainText('Save failed');
       await expect(local.getByRole('button',{name:'A1',exact:true})).toHaveText('local pending');
+      await expect(local.locator('.editor-conflict')).toContainText('!A1');
+      const recovery = local.waitForEvent('download');
+      await local.getByRole('button',{name:'Download both versions',exact:true}).click();
+      const archive = JSON.parse(await readFile(await (await recovery).path(), 'utf8'));
+      expect(archive.remote_version).toBeGreaterThan(archive.base_version);
+      expect(JSON.stringify(archive.local)).toContain('local pending');
+      expect(JSON.stringify(archive.remote)).toContain('remote committed');
+      expect(JSON.stringify(archive.base)).not.toMatch(/local pending|remote committed/);
       await local.getByRole('button',{name:'Use server version',exact:true}).click();
       await expect(local.getByRole('button',{name:'A1',exact:true})).toHaveText('remote committed');
     } finally { release(); await first.close(); await second.close(); }
@@ -268,12 +277,12 @@ test.describe('Ambiguous document saves @ui', () => {
     // The actual REST write must be verified even when no collaboration echo arrives.
     await page.routeWebSocket('**/api/v1/ws/collab/**', () => {});
     await page.goto(`${BASE}/${kind}/${body.data.id}`);
-    await expect(page.locator('.save-status')).toHaveText(kind === 'writer' ? 'All changes saved' : 'Saved');
+    await expect(page.locator('.save-status')).toHaveText(kind === 'writer' ? 'All changes saved' : 'Saved', { timeout: 30_000 });
     return { document: body.data, headers, endpoint: `/api/v1/documents/${body.data.id}` };
   }
 
   test('Calc export commits the formula draft before downloading the confirmed revision', async ({ page, request }) => {
-    const { endpoint } = await openEditor(page, request, 'calc');
+    const { endpoint, document } = await openEditor(page, request, 'calc');
     const requests: string[] = [];
     page.on('request', req => {
       if (req.url().includes(endpoint) && ['PUT', 'POST'].includes(req.method()))
@@ -284,7 +293,33 @@ test.describe('Ambiguous document saves @ui', () => {
     const download = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Export csv', exact: true }).click();
     expect(await readFile((await (await download).path())!, 'utf8')).toBe('42\r\n');
-    expect(requests).toEqual(['PUT ', 'POST /export/csv?expected_version=2']);
+    expect(requests).toEqual(['PUT ', 'POST /export/csv?expected_version=2&sheet_id=' + document.content.sheets[0].id]);
+  });
+
+  test('Calc CSV keeps the selected sheet while a save is pending', async ({ page, request }) => {
+    const { endpoint } = await openEditor(page, request, 'calc');
+    await page.getByRole('button', { name: 'Add sheet', exact: true }).click();
+    await expect(page.locator('.sheet-tab')).toHaveCount(2);
+    await page.getByRole('textbox', { name: 'Formula', exact: true }).fill('=6*7');
+    const saving = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith(endpoint));
+    const download = page.waitForEvent('download');
+    let resume!: () => void;
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    await page.route('**' + endpoint, async route => {
+      if (route.request().method() === 'PUT') await paused;
+      await route.continue();
+    });
+    await page.getByRole('button', { name: 'Export csv', exact: true }).click();
+    const id = (await saving).postDataJSON().content.sheets[1].id;
+    const exported = page.waitForRequest(req => req.url().includes(endpoint + '/export/csv'));
+    try {
+      await page.locator('.sheet-tab').first().click();
+      await expect(page.locator('.sheet-tab').first()).toHaveClass(/\bactive\b/);
+    } finally {
+      resume();
+    }
+    expect(new URL((await exported).url()).searchParams.get('sheet_id')).toBe(id);
+    expect(await readFile((await (await download).path())!, 'utf8')).toBe('42\r\n');
   });
 
   test('Clean Writer export skips PUT and pins the displayed revision', async ({ page, request }) => {

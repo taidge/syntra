@@ -7,7 +7,22 @@ use diesel::{
 };
 use sha2::{Digest, Sha256};
 
-const BATCHES: &[&str] = &[include_str!("baseline.sql")];
+const BATCHES: &[&str] = &[
+    include_str!("baseline.sql"),
+    "
+ALTER TABLE conversion_jobs ADD COLUMN attempt TEXT;
+ALTER TABLE conversion_jobs ADD COLUMN lease_until INTEGER;
+CREATE INDEX conversion_ready ON conversion_jobs(status,lease_until,created_at);
+",
+    "ALTER TABLE conversion_jobs ADD COLUMN sheet_id TEXT;",
+    "
+ALTER TABLE conversion_jobs ADD COLUMN reclaims INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversion_jobs ADD COLUMN failure_stage TEXT;
+DROP INDEX conversion_ready;
+CREATE INDEX conversion_fifo ON conversion_jobs(created_at,id)
+    WHERE status IN ('pending','processing');
+",
+];
 
 #[derive(diesel::QueryableByName, PartialEq)]
 struct Definition {

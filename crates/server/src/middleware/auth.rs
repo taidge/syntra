@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::database::schema::api_keys::dsl as ak;
+use crate::error::AppError;
 use chrono::Utc;
 use diesel::prelude::*;
 use diesel::sql_types::{Integer, Nullable, Text};
@@ -8,12 +10,10 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use syntra_core::error::AppError;
-use syntra_core::schema::api_keys::dsl as ak;
 
+use crate::database::schema::sessions::dsl as s;
+use crate::database::schema::users::dsl as u;
 use crate::state::AppState;
-use syntra_core::schema::sessions::dsl as s;
-use syntra_core::schema::users::dsl as u;
 
 /// JWT claims embedded in every access token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,7 +56,7 @@ pub async fn validate_credential(
     state: &AppState,
     credential: &AuthenticatedCredential,
     path: &str,
-) -> Result<(), syntra_core::error::AppError> {
+) -> Result<(), crate::error::AppError> {
     validate_credential_for_request(state, credential, &salvo::http::Method::GET, path).await
 }
 
@@ -68,7 +68,7 @@ pub async fn validate_credential_for_request(
     credential: &AuthenticatedCredential,
     method: &salvo::http::Method,
     path: &str,
-) -> Result<(), syntra_core::error::AppError> {
+) -> Result<(), crate::error::AppError> {
     let (credential, method, path) = (credential.clone(), method.clone(), path.to_owned());
     state
         .db
@@ -88,8 +88,8 @@ pub fn validate_credential_in_transaction(
     credential: &AuthenticatedCredential,
     method: &salvo::http::Method,
     path: &str,
-) -> Result<(), syntra_core::error::AppError> {
-    use syntra_core::error::AppError;
+) -> Result<(), crate::error::AppError> {
+    use crate::error::AppError;
     if credential
         .expires_at
         .is_some_and(|expiry| expiry <= Utc::now())
@@ -118,6 +118,7 @@ pub fn validate_credential_in_transaction(
         if row.0 == "disabled" || row.2.as_deref().is_some_and(expired) {
             return Err(AppError::Auth("API key expired or account disabled".into()));
         }
+        crate::handlers::stored::<syntra_core::types::UserRole>(&row.0, &credential.user_id)?;
         // Mutation handlers retain the original URI. Match the initial HTTP
         // authentication's decoded, non-empty route segments on every recheck.
         let path =
@@ -142,6 +143,7 @@ pub fn validate_credential_in_transaction(
         if role == "disabled" || expired(&expiry) {
             return Err(AppError::Auth("Session has been revoked or expired".into()));
         }
+        crate::handlers::stored::<syntra_core::types::UserRole>(&role, &credential.user_id)?;
     }
     crate::services::tenancy::user_tenant(conn, &credential.user_id)?;
     Ok(())
@@ -389,6 +391,7 @@ fn read_request_identity(
         .filter(|identity| identity.role != "disabled")
         .ok_or_else(|| AppError::Auth(invalid_message.into()))?;
 
+    crate::handlers::stored::<syntra_core::types::UserRole>(&identity.role, &identity.user_id)?;
     let expires_at = match credential {
         RequestCredential::Session(claims) => i64::try_from(claims.exp)
             .ok()

@@ -1,9 +1,9 @@
 use horme::prelude::*;
 use std::result::Result;
 
-use syntra_core::error::AppError;
-use syntra_core::models::PasswordPolicy;
-use syntra_core::schema::password_policies::dsl as pp;
+use crate::database::models::PasswordPolicy;
+use crate::database::schema::password_policies::dsl as pp;
+use crate::error::AppError;
 
 pub struct PasswordService;
 

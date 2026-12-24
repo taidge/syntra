@@ -5,13 +5,13 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{NewFileTag, NewTag, Tag};
+use crate::database::schema::file_tags::dsl as ft;
+use crate::database::schema::tags::dsl as t;
+use crate::error::AppError;
 use syntra_core::dto::{
     ApiResponse, CreateTagRequest, TagFileRequest, TagResponse, UpdateTagRequest,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{NewFileTag, NewTag, Tag};
-use syntra_core::schema::file_tags::dsl as ft;
-use syntra_core::schema::tags::dsl as t;
 
 use crate::handlers::access::load_accessible_file;
 use crate::middleware::auth::get_user_id;

@@ -5,10 +5,10 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{Invitation, NewInvitation, UserRole};
+use crate::database::schema::invitations::dsl as inv;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, CreateInvitationRequest, InvitationResponse};
-use syntra_core::error::AppError;
-use syntra_core::models::{Invitation, NewInvitation, UserRole};
-use syntra_core::schema::invitations::dsl as inv;
 
 use crate::middleware::auth::{get_user_id, get_user_role};
 use crate::services::password::PasswordService;
@@ -17,11 +17,11 @@ use crate::services::password::PasswordService;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn invitation_to_response(row: Invitation) -> InvitationResponse {
+fn invitation_to_response(row: Invitation, role: UserRole) -> InvitationResponse {
     InvitationResponse {
         id: row.id.parse().unwrap_or_default(),
         email: row.email,
-        role: UserRole::parse_lossy(&row.role),
+        role,
         invited_by: row.invited_by.parse().unwrap_or_default(),
         token: row.token,
         message: row.message,
@@ -43,7 +43,7 @@ fn consume_invitation(
     expected: &Invitation,
     existing_user: Option<&str>,
 ) -> Result<Option<String>, AppError> {
-    use syntra_core::schema::users::dsl as u;
+    use crate::database::schema::users::dsl as u;
 
     let current = diesel::OptionalExtension::optional(diesel::RunQueryDsl::first::<Invitation>(
         inv::invitations
@@ -270,8 +270,11 @@ pub async fn list_invitations(depot: &mut Depot, res: &mut Response) {
 
     match result {
         Ok(rows) => {
-            let invitation_list: Vec<InvitationResponse> =
-                rows.into_iter().map(invitation_to_response).collect();
+            let mut invitation_list = Vec::with_capacity(rows.len());
+            for row in rows {
+                let role = require_stored!(res, UserRole, &row.role, &row.id);
+                invitation_list.push(invitation_to_response(row, role));
+            }
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(invitation_list)));
         }
@@ -319,7 +322,8 @@ pub async fn get_invitation(req: &mut Request, depot: &mut Depot, res: &mut Resp
     match query.first::<Invitation>(&mut conn).await.optional() {
         Ok(Some(row)) => {
             res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(invitation_to_response(row))));
+            let role = require_stored!(res, UserRole, &row.role, &row.id);
+            res.render(Json(ApiResponse::ok(invitation_to_response(row, role))));
         }
         Ok(None) => {
             res.status_code(StatusCode::NOT_FOUND);
@@ -484,9 +488,9 @@ pub async fn accept_invitation_with_depot(
         res.render(Json(ApiResponse::<()>::err(error.to_response())));
         return;
     }
-    let issuer_role = syntra_core::schema::users::table
+    let issuer_role = crate::database::schema::users::table
         .find(&invitation.invited_by)
-        .select(syntra_core::schema::users::role)
+        .select(crate::database::schema::users::role)
         .first::<String>(&mut conn)
         .await;
     if !matches!(issuer_role.as_deref(), Ok("admin")) {
@@ -514,7 +518,7 @@ pub async fn accept_invitation_with_depot(
     }
 
     // Check if a user with this email already exists.
-    use syntra_core::schema::users::dsl as u_dsl;
+    use crate::database::schema::users::dsl as u_dsl;
 
     let existing_user: Option<String> = match u_dsl::users
         .filter(u_dsl::email.eq(&body.email))
@@ -607,14 +611,16 @@ pub async fn accept_invitation_with_depot(
     let now = Utc::now();
     let default_quota = (state.config.storage.default_quota_mb as i64) * 1024 * 1024;
 
-    let new_user = syntra_core::models::NewUser {
+    let new_user = crate::database::models::NewUser {
         id: user_id.to_string(),
         username: body.username.clone(),
         email: body.email.clone(),
         password_hash,
         display_name: None,
         avatar_url: None,
-        role: invitation.role.clone(),
+        role: require_stored!(res, UserRole, &invitation.role, &invitation.id)
+            .as_str()
+            .into(),
         storage_used: 0,
         storage_quota: Some(default_quota),
         created_at: now.to_rfc3339(),

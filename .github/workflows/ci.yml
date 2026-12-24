@@ -18,6 +18,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --workspace --features syntra-frontend/ssr
+      - name: Keep database drivers out of shared and browser code
+        shell: bash
+        run: |
+          cargo tree --locked -p syntra-core --edges normal --prefix none > "$RUNNER_TEMP/api-deps"
+          cargo tree --locked -p syntra-frontend --target wasm32-unknown-unknown --edges normal --prefix none >> "$RUNNER_TEMP/api-deps"
+          if grep -E '^(diesel|diesel-async|horme|deadpool|libsqlite3-sys) ' "$RUNNER_TEMP/api-deps"; then
+            exit 1
+          fi
 
   fmt:
     name: Format
@@ -48,6 +56,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --workspace --features syntra-frontend/ssr
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5 python-pptx==1.0.2
+      - name: Independent OOXML readers and corruption controls
+        run: |
+          out="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/office-smoke"
+          echo "OFFICE_OUTPUT=$out" >> "$GITHUB_ENV"
+          cargo run --locked -p syntra-export --example office_fixture_smoke -- "$out"
+          SYNTRA_OFFICE_OUTPUT="$out" cargo test --locked -p syntra-frontend --features ssr --lib xlsx_axis_history -- --ignored
+          python crates/export/tests/verify_office_readers.py "$out"
+      - name: Verify Writer sections and revisions, Calc recalculation and Impress content
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress python3-uno
+          /usr/bin/python3 e2e/tests/check-writer-revisions-lo.py /usr/bin/soffice "$OFFICE_OUTPUT/tracked-standard.docx" smoke
+          /usr/bin/python3 e2e/tests/check-writer-revisions-lo.py /usr/bin/soffice "$OFFICE_OUTPUT/fields.csv" calc
+      - uses: actions/upload-artifact@v4
+        if: always() && env.OFFICE_OUTPUT != ''
+        with:
+          name: office-smoke
+          path: ${{ env.OFFICE_OUTPUT }}
 
   security:
     name: Security Audit
@@ -145,15 +177,23 @@ jobs:
         working-directory: e2e
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium firefox
       - name: Run API tests
         shell: pwsh
         run: ./scripts/test-e2e.ps1 -SkipBuild -Project api-tests
+      - name: Check Calc selection and CSV export in Firefox
+        shell: pwsh
+        run: ./scripts/test-e2e.ps1 -SkipBuild -Project firefox-smoke
       - name: Run browser tests
         shell: pwsh
         # Use the installed Chrome package for sandboxed server-side printing.
         # The Chromium snap launcher cannot reliably share the server's temp files.
         run: ./scripts/test-e2e.ps1 -SkipBuild -Project ui-tests -PdfBrowser google-chrome
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-first-run
+          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/playwright/first-run.json
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

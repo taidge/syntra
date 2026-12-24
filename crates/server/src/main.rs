@@ -8,7 +8,7 @@ use salvo::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 use syntra_collab::CollabManager;
-use syntra_core::config::AppConfig;
+use syntra_server::config::AppConfig;
 
 use syntra_server::{database, handlers, routes, services, state};
 
@@ -209,7 +209,7 @@ async fn main() -> anyhow::Result<()> {
             .context("Failed to initialize storage backend")?,
     );
     storage_backend.attach_database(db.clone())?;
-    handlers::convert::resume_pending_conversions(&db, storage_backend.clone()).await;
+    handlers::convert::start_conversion_workers(db.clone(), storage_backend.clone());
 
     // Ensure the database-specific backup directory exists.
     if services::database_backup::is_file_backed(&db_path) {
@@ -385,7 +385,7 @@ async fn main() -> anyhow::Result<()> {
                     let cutoff = (chrono::Utc::now() - chrono::Duration::days(cleanup_days as i64))
                         .to_rfc3339();
                     let mut conn = cleanup_db.clone();
-                    use syntra_core::schema::files::dsl as f;
+                    use syntra_server::database::schema::files::dsl as f;
                     match f::files
                         .filter(f::is_trashed.eq(true))
                         .filter(f::trashed_at.lt(&cutoff))
@@ -404,7 +404,7 @@ async fn main() -> anyhow::Result<()> {
                                 .await
                                 {
                                     Ok(count) => tracing::info!(count, "Expired trash removed"),
-                                    Err(syntra_core::error::AppError::NotFound(_)) => {}
+                                    Err(syntra_server::error::AppError::NotFound(_)) => {}
                                     Err(error) => {
                                         tracing::warn!(%error, file_id = %id, "Trash purge will retry")
                                     }

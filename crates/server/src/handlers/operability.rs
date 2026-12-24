@@ -22,7 +22,7 @@ fn openapi_document() -> serde_json::Value {
             "schemas": {
                 "ApiError":{"type":"object","properties":{"success":{"const":false},"error":{"type":"object"}}},
                 "Document":{"type":"object","required":["id","name","doc_type"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string"},"doc_type":{"enum":["writer","calc","slides","whiteboard"]},"content":{}}},
-                "ConversionJob":{"type":"object","properties":{"id":{"type":"string","format":"uuid"},"status":{"enum":["pending","processing","completed","failed","cancelled"]},"target_format":{"type":"string"}}}
+                "ConversionJob":{"type":"object","properties":{"id":{"type":"string","format":"uuid"},"status":{"enum":["pending","processing","completed","failed","cancelled"]},"target_format":{"type":"string"},"sheet_id":{"type":["string","null"],"format":"uuid"},"warning":{"type":["string","null"]}}}
             }
         },
         "security": [{"bearerAuth":[]}],
@@ -36,8 +36,15 @@ fn openapi_document() -> serde_json::Value {
             "/files/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"get":{"summary":"Get file","responses":{"200":{"description":"File"}}},"put":{"summary":"Update file","responses":{"200":{"description":"Updated"}}},"delete":{"summary":"Trash file","responses":{"200":{"description":"Trashed"}}}},
             "/documents":{"post":{"summary":"Create document","responses":{"201":{"description":"Created"}}}},
             "/documents/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"get":{"summary":"Get document","responses":{"200":{"description":"Document"}}},"put":{"summary":"Save document","responses":{"200":{"description":"Saved"}}}},
-            "/documents/{id}/export/{format}":{"post":{"summary":"Export document","responses":{"200":{"description":"Export payload"}}}},
-            "/convert":{"get":{"summary":"List durable conversion jobs","responses":{"200":{"description":"Jobs"}}},"post":{"summary":"Enqueue conversion","responses":{"201":{"description":"Queued"}}}},
+            "/documents/{id}/export/{format}":{"post":{"summary":"Export document",
+                "parameters":[{"name":"sheet_id","in":"query","description":"CSV worksheet ID. Defaults to the first worksheet.","schema":{"type":"string","format":"uuid"}}],
+                "responses":{"200":{"description":"Export payload","headers":{"X-Syntra-Warning":{"schema":{"type":"string"}}}}}}},
+            "/convert":{"get":{"summary":"List durable conversion jobs","responses":{"200":{"description":"Jobs"}}},"post":{"summary":"Enqueue conversion",
+                "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["file_id","target_format"],"properties":{
+                    "file_id":{"type":"string","format":"uuid"},"target_format":{"type":"string"},
+                    "sheet_id":{"type":"string","format":"uuid","description":"CSV only. Defaults to the first worksheet."}
+                }}}}},
+                "responses":{"201":{"description":"Queued"}}}},
             "/convert/{id}":{"get":{"summary":"Get conversion status","responses":{"200":{"description":"Job"}}}},
             "/convert/{id}/retry":{"post":{"summary":"Retry failed conversion","responses":{"202":{"description":"Requeued"}}}},
             "/webhooks":{"get":{"summary":"List webhooks (admin)","responses":{"200":{"description":"Webhooks"}}},"post":{"summary":"Create webhook (admin)","responses":{"201":{"description":"Created"}}}},

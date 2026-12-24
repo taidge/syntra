@@ -5,7 +5,7 @@ use common::TestServer;
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Text};
 use std::collections::HashSet;
-use syntra_core::config::MaintenanceConfig;
+use syntra_server::config::MaintenanceConfig;
 use syntra_server::services::{StorageBackend, maintenance, persistence, s3_storage::S3Storage};
 use uuid::Uuid;
 
@@ -68,7 +68,7 @@ async fn live_s3_maintenance() {
     assert!(pages > 1);
     assert_eq!(listed, own);
     let (objects, actor, file_id) = (paths.clone(), owner.clone(), file.clone());
-    server.db.run(move|conn|conn.immediate_transaction::<_,syntra_core::error::AppError,_>(|conn|{
+    server.db.run(move|conn|conn.immediate_transaction::<_,syntra_server::error::AppError,_>(|conn|{
         diesel::sql_query("UPDATE files SET path=?,thumbnail_path=? WHERE id=?").bind::<Text,_>(&objects[0]).bind::<Text,_>(&objects[5]).bind::<Text,_>(&file_id).execute(conn)?;
         diesel::sql_query("INSERT INTO file_versions(id,file_id,version_number,path,size,created_by,created_at) VALUES ('original',?,0,?,6,?,'2000-01-01T00:00:00Z')")
             .bind::<Text,_>(&file_id).bind::<Text,_>(&objects[1]).bind::<Text,_>(&actor).execute(conn)?;
@@ -129,7 +129,7 @@ async fn live_s3_maintenance() {
     let deleted = server
         .db
         .run(move |conn| {
-            Ok::<_, syntra_core::error::AppError>(
+            Ok::<_, syntra_server::error::AppError>(
                 diesel::sql_query(
                     "SELECT COUNT(*) AS value FROM blob_inventory WHERE path=? AND state='deleted'",
                 )
@@ -265,7 +265,7 @@ async fn live_s3_maintenance_shared_bucket_isolation() {
     let copy = owner.clone();
     // A restored backup can legitimately have exactly the same owner UUID.
     second.db.run(move|conn|{
-        diesel::sql_query("INSERT INTO users(id,username,email,password_hash) VALUES (?,'backup','backup@s3-isolation.test','test')").bind::<Text,_>(copy).execute(conn)?;Ok::<_,syntra_core::error::AppError>(())
+        diesel::sql_query("INSERT INTO users(id,username,email,password_hash) VALUES (?,'backup','backup@s3-isolation.test','test')").bind::<Text,_>(copy).execute(conn)?;Ok::<_,syntra_server::error::AppError>(())
     }).await.unwrap();
     let storage_a = remote();
     let storage_b = remote();
@@ -286,7 +286,7 @@ async fn live_s3_maintenance_shared_bucket_isolation() {
     second.db.run(move|conn|{
         diesel::sql_query("INSERT INTO files(id,name,path,size,owner_id) VALUES (?,'protected',?,14,?)").bind::<Text,_>(Uuid::new_v4().to_string()).bind::<Text,_>(referenced_key).bind::<Text,_>(actor).execute(conn)?;
         diesel::sql_query("INSERT INTO blob_inventory(path,state,first_seen,lease_until,token) VALUES (?,'writing',0,9223372036854775807,'active-writer')").bind::<Text,_>(active_key).execute(conn)?;
-        Ok::<_,syntra_core::error::AppError>(())
+        Ok::<_,syntra_server::error::AppError>(())
     }).await.unwrap();
     if let StorageBackend::S3(s3) = &storage_b {
         s3.put_object(&active, b"active write owned by backup", "text/plain")
@@ -334,7 +334,7 @@ async fn live_s3_maintenance_shared_bucket_isolation() {
     let adopted = first
         .db
         .run(move |conn| {
-            Ok::<_, syntra_core::error::AppError>(
+            Ok::<_, syntra_server::error::AppError>(
                 diesel::sql_query(
                     "SELECT COUNT(*) AS value FROM blob_inventory WHERE path IN (?,?)",
                 )
@@ -350,4 +350,74 @@ async fn live_s3_maintenance_shared_bucket_isolation() {
         adopted, 0,
         "LIST must never acquire another database's ownership"
     );
+}
+
+#[tokio::test]
+async fn csv_sheet_selection_matches_queued_download() {
+    use syntra_doc_engine::{CellValue, Workbook};
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("csvuser", "csv@maintenance.test", "Password!12345")
+        .await;
+    let (document, file, _) = server
+        .create_document(&token, "CSV test", "calc", None)
+        .await;
+    let mut book = Workbook::new("CSV test".into());
+    book.sheets[0].name = "Source".into();
+    book.sheets[0].set_cell(0, 0, CellValue::Number(7.0));
+    let other = book.add_sheet("Other".into());
+    let id = other.id;
+    other.set_formula(0, 0, "=Source!A1+1".into());
+    other.set_cell(0, 1, CellValue::Text("001,\"two\"\nthree".into()));
+    let saved = server
+        .client
+        .put(server.url(&format!("/api/v1/documents/{document}")))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"expected_version":1,"content":book}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "{}", saved.text().await.unwrap());
+    let export = |suffix: &str| {
+        server
+            .client
+            .post(server.url(&format!("/api/v1/documents/{document}/export/{suffix}")))
+            .bearer_auth(&token)
+    };
+    let first = export("csv").send().await.unwrap();
+    assert!(first.headers().contains_key("x-syntra-warning"));
+    assert_eq!(first.bytes().await.unwrap().as_ref(), b"7\r\n");
+    for bad in [
+        "csv?sheet_id=bad",
+        "csv?sheet_id=00000000-0000-0000-0000-000000000000",
+        &format!("xlsx?sheet_id={id}"),
+    ] {
+        assert_eq!(export(bad).send().await.unwrap().status(), 400);
+    }
+    let direct = export(&format!("csv?sheet_id={id}")).send().await.unwrap();
+    assert!(!direct.headers().contains_key("x-syntra-warning"));
+    let expected = direct.bytes().await.unwrap();
+    assert_eq!(expected.as_ref(), b"8,\"001,\"\"two\"\"\nthree\"\r\n");
+    let response = server
+        .client
+        .post(server.url("/api/v1/convert"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"file_id":file,"target_format":"csv","sheet_id":id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let body: serde_json::Value = response.json().await.unwrap();
+    let job = body["data"]["id"].as_str().unwrap();
+    let result = converted(&server, &token, job).await;
+    assert_eq!(result["sheet_id"], id.to_string());
+    assert!(result["warning"].is_null());
+    let queued = server
+        .client
+        .get(server.url(&format!("/api/v1/convert/{job}/download")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(queued.bytes().await.unwrap(), expected);
 }

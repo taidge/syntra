@@ -4,11 +4,11 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{File, FileVersion, NewFileVersion};
+use crate::database::schema::file_versions::dsl as fv;
+use crate::database::schema::files::dsl as f;
+use crate::error::AppError;
 use syntra_core::dto::ApiResponse;
-use syntra_core::error::AppError;
-use syntra_core::models::{File, FileVersion, NewFileVersion};
-use syntra_core::schema::file_versions::dsl as fv;
-use syntra_core::schema::files::dsl as f;
 
 use crate::middleware::auth::get_user_id;
 

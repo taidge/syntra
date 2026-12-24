@@ -8,7 +8,7 @@ license.workspace = true
 description = "Salvo-based backend server for syntra"
 
 [dependencies]
-syntra-core = { path = "../core", features = ["async-db"] }
+syntra-core = { path = "../core" }
 syntra-doc-engine = { path = "../doc-engine" }
 syntra-collab = { path = "../collab" }
 syntra-export = { path = "../export" }

@@ -1,6 +1,6 @@
 //! Access required for a file or room operation. Membership and directed grants
 //! are read separately. Neither source can promote a file grant to room rights.
-use syntra_core::error::AppError;
+use crate::error::AppError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AccessLevel {

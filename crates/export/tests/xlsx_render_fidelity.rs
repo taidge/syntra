@@ -39,21 +39,7 @@ fn external_dates_formats_and_drawing_anchors_survive_standard_round_trip() {
     assert_eq!(sheet.charts.len(), 1);
     assert!(sheet.charts[0].drawing.is_some());
     let encoded = xlsx::workbook_to_xlsx(&original).unwrap();
-    let mut source = ZipArchive::new(Cursor::new(encoded)).unwrap();
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..source.len() {
-        let mut part = source.by_index(index).unwrap();
-        let name = part.name().unwrap().into_owned();
-        if name.starts_with("customXml/") {
-            continue;
-        }
-        zip.start_file(name, SimpleFileOptions::default()).unwrap();
-        let mut data = Vec::new();
-        part.read_to_end(&mut data).unwrap();
-        zip.write_all(&data).unwrap();
-    }
-    let standard = zip.finish().unwrap().into_inner();
-    let restored = xlsx::xlsx_to_workbook(&standard).unwrap();
+    let restored = xlsx::xlsx_to_workbook(&encoded).unwrap();
     let restored = &restored.sheets[0];
     assert_eq!(restored.images.len(), 1);
     assert_eq!(restored.images[0].data_url, sheet.images[0].data_url);
@@ -294,4 +280,84 @@ fn excessive_drawing_placements_and_far_anchor_print_expansion_are_bounded() {
             .unwrap_err()
             .contains("drawing-count")
     );
+}
+
+#[test]
+fn date_system_and_numeric_formulas_survive_standard_roundtrip_and_print() {
+    use syntra_doc_engine::calc::{Workbook, format_cell_in_system};
+    for (date1904, expected) in [
+        (
+            false,
+            [
+                "1900-01-00",
+                "1900-01-01",
+                "1900-02-28",
+                "1900-02-29",
+                "1900-03-01",
+            ],
+        ),
+        (
+            true,
+            [
+                "1904-01-01",
+                "1904-01-02",
+                "1904-02-29",
+                "1904-03-01",
+                "1904-03-02",
+            ],
+        ),
+    ] {
+        let mut book = Workbook::new("dates".into());
+        book.metadata.date1904 = date1904;
+        let values = [0., 1., 59., 60., 61., 61. + 123. / 86_400_000.];
+        let sheet = &mut book.sheets[0];
+        for (i, value) in values.into_iter().enumerate() {
+            let row = i as u32;
+            sheet.set_cell(row, 0, CellValue::Number(value));
+            sheet.set_formula(row, 1, format!("=A{}+0", row + 1));
+            for col in 0..2 {
+                sheet
+                    .cells
+                    .get_mut(&syntra_doc_engine::calc::CellRef::new(row, col))
+                    .unwrap()
+                    .format
+                    .number_format = Some(
+                    if i == 5 {
+                        "yyyy-mm-dd hh:mm:ss.000"
+                    } else {
+                        "yyyy-mm-dd"
+                    }
+                    .into(),
+                );
+            }
+        }
+        book.recalculate();
+        let mut imported = xlsx::xlsx_to_workbook(&xlsx::workbook_to_xlsx(&book).unwrap()).unwrap();
+        assert_eq!(imported.metadata.date1904, date1904);
+        imported.recalculate();
+        let print =
+            syntra_export::pdf::document_to_print_html(&serde_json::json!(imported), "calc")
+                .unwrap();
+        for (i, value) in values.into_iter().enumerate() {
+            let text = if i == 5 {
+                format!("{} 00:00:00.123", expected[4])
+            } else {
+                expected[i].into()
+            };
+            for col in 0..2 {
+                let cell = imported.sheets[0].get_cell(i as u32, col).unwrap();
+                assert!(matches!(cell.value,CellValue::Number(n) if (value-n).abs()<1e-12));
+                assert_eq!(
+                    format_cell_in_system(
+                        &cell.value,
+                        cell.format.number_format.as_deref(),
+                        date1904
+                    )
+                    .text,
+                    text
+                );
+            }
+            assert!(print.html.contains(&text), "{text}");
+        }
+    }
 }

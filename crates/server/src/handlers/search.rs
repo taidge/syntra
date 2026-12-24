@@ -4,9 +4,9 @@ use diesel::sql_types::{BigInt, Nullable, Text};
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 
+use crate::database::models::DocumentType;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, SearchResponse, SearchResult};
-use syntra_core::error::AppError;
-use syntra_core::models::DocumentType;
 
 use crate::middleware::auth::get_user_id;
 
@@ -158,7 +158,8 @@ fn search_results(rows: Vec<Hit>) -> Result<Vec<SearchResult>, AppError> {
     for row in rows {
         // LEFT JOIN emits an empty page sentinel carrying only the total.
         let Some(id) = row.id else { continue };
-        let document_type = DocumentType::from_stored(row.doc_type.as_deref().unwrap_or_default())?;
+        let document_type =
+            crate::database::document_type(row.doc_type.as_deref().unwrap_or_default())?;
         let (Some(name), Some(snippet)) = (row.name, row.snippet) else {
             continue;
         };

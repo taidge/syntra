@@ -5,7 +5,7 @@ use horme::prelude::*;
 use salvo::conn::Acceptor;
 use salvo::prelude::*;
 use syntra_collab::CollabManager;
-use syntra_core::config::{
+use syntra_server::config::{
     AiConfig, AppConfig, AuthConfig, DatabaseConfig, RateLimitConfig, ServerConfig, StorageConfig,
     TrashConfig,
 };
@@ -333,7 +333,7 @@ impl TestServer {
     /// Promote a user to admin role directly via SQL.
     pub async fn make_admin(&self, user_id_val: &str) {
         let mut conn = self.db.clone();
-        use syntra_core::schema::users::dsl::*;
+        use syntra_server::database::schema::users::dsl::*;
         diesel::update(users.filter(id.eq(user_id_val)))
             .set(role.eq("admin"))
             .execute(&mut conn)
@@ -352,8 +352,8 @@ impl TestServer {
         let now = chrono::Utc::now().to_rfc3339();
         let mut conn = self.db.clone();
 
-        use syntra_core::models::NewNotification;
-        use syntra_core::schema::notifications::dsl::*;
+        use syntra_server::database::models::NewNotification;
+        use syntra_server::database::schema::notifications::dsl::*;
 
         let new_notif = NewNotification {
             id: notification_id.clone(),
@@ -386,7 +386,7 @@ pub struct OccupiedPool {
     pending: Vec<
         futures_util::future::BoxFuture<
             'static,
-            std::result::Result<(), syntra_core::error::AppError>,
+            std::result::Result<(), syntra_server::error::AppError>,
         >,
     >,
 }
@@ -430,15 +430,15 @@ impl OccupiedPool {
         let mut pending: Vec<
             futures_util::future::BoxFuture<
                 'static,
-                std::result::Result<(), syntra_core::error::AppError>,
+                std::result::Result<(), syntra_server::error::AppError>,
             >,
         > = Vec::new();
         for _ in 0..2 {
             let db = server.db.clone();
-            let mut request =
-                Box::pin(
-                    async move { db.run(|_| Ok::<_, syntra_core::error::AppError>(())).await },
-                );
+            let mut request = Box::pin(async move {
+                db.run(|_| Ok::<_, syntra_server::error::AppError>(()))
+                    .await
+            });
             assert!(
                 futures_util::poll!(request.as_mut()).is_pending(),
                 "each queued request is actually admitted and waiting for our held connections"

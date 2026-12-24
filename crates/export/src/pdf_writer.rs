@@ -48,6 +48,15 @@ pub(super) fn render(content: &Value) -> Result<PrintDocument, String> {
     sections.sort_by_key(|section| section.start_block);
     sections.dedup_by_key(|section| section.start_block);
     let mut section_index = 0;
+    let mut header = (
+        document.professional.header.as_str(),
+        document.professional.header_alignment,
+    );
+    let mut footer = (
+        document.professional.footer.as_str(),
+        document.professional.footer_alignment,
+        document.professional.page_numbers,
+    );
     body.push_str("<section class=\"writer-section\">");
     for (index, block) in document.body.iter().enumerate() {
         if let Some(section) = sections
@@ -55,20 +64,20 @@ pub(super) fn render(content: &Value) -> Result<PrintDocument, String> {
             .filter(|section| section.start_block == index)
         {
             let name = format!("writer_section_{section_index}");
+            if let Some(h) = &section.header {
+                header = (&h.text, h.alignment);
+            }
+            if let Some(f) = &section.footer {
+                footer = (&f.text, f.alignment, f.page_numbers);
+            }
             let (_, _, section_css) = page_css(
                 &name,
                 &section.page_settings,
-                section
-                    .header
-                    .as_deref()
-                    .unwrap_or(&document.professional.header),
-                section
-                    .footer
-                    .as_deref()
-                    .unwrap_or(&document.professional.footer),
-                document.professional.page_numbers,
-                document.professional.header_alignment,
-                document.professional.footer_alignment,
+                header.0,
+                footer.0,
+                footer.2,
+                header.1,
+                footer.1,
             )?;
             css.push_str(&section_css);
             body.push_str(&format!(

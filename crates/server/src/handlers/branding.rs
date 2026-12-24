@@ -5,10 +5,10 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{BrandingSettings, NewBrandingSettings};
+use crate::database::schema::branding_settings::dsl as bs;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, BrandingResponse, UpdateBrandingRequest};
-use syntra_core::error::AppError;
-use syntra_core::models::{BrandingSettings, NewBrandingSettings};
-use syntra_core::schema::branding_settings::dsl as bs;
 
 use crate::middleware::auth::{get_user_id, get_user_role};
 

@@ -1,4 +1,4 @@
-//! Read standard SpreadsheetML features independently of syntra native caches.
+//! Read standard SpreadsheetML features from workbook parts.
 use crate::ooxml_import::{self as xml, Archive, Node, warn};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,6 @@ struct Styles {
     digit_width: Option<f64>,
     differential: Vec<CellFormat>,
     colors: Vec<String>,
-    date_formats: BTreeSet<usize>,
     general_alignments: BTreeSet<usize>,
 }
 fn rgb(node: &Node, colors: &[String]) -> Option<String> {
@@ -222,41 +221,6 @@ fn builtin(id: u32) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn date_format(code: &str) -> bool {
-    let mut visible = String::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut bracket = false;
-    for c in code.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' || c == '_' || c == '*' {
-            escaped = true;
-            continue;
-        }
-        if c == '"' {
-            quoted = !quoted;
-            continue;
-        }
-        if quoted {
-            continue;
-        }
-        if c == '[' {
-            bracket = true;
-            continue;
-        }
-        if c == ']' {
-            bracket = false;
-            continue;
-        }
-        if !bracket {
-            visible.push(c.to_ascii_lowercase());
-        }
-    }
-    visible.chars().any(|c| matches!(c, 'y' | 'd' | 'h' | 's'))
-}
 fn styles(
     archive: &mut Archive<'_>,
     path: Option<&str>,
@@ -410,13 +374,6 @@ fn styles(
                     warnings,
                     "Elapsed-time formats are retained as numeric serials; the current Calc display may differ from Office duration formatting.",
                 );
-            } else if matches!(id, 14..=22 | 45 | 47)
-                || format
-                    .number_format
-                    .as_ref()
-                    .is_some_and(|code| date_format(code))
-            {
-                result.date_formats.insert(index);
             }
             if xf.child("protection").is_some() {
                 warn(
@@ -500,36 +457,7 @@ fn defined_range(name: &str, formula: &str, sheets: &[Sheet]) -> Option<NamedRan
         invalid_reference,
     })
 }
-fn date(serial: f64, date1904: bool) -> Option<String> {
-    if !serial.is_finite() || serial.abs() > 3_000_000.0 {
-        return None;
-    }
-    let base = chrono::NaiveDate::from_ymd_opt(
-        if date1904 { 1904 } else { 1899 },
-        if date1904 { 1 } else { 12 },
-        if date1904 {
-            1
-        } else if serial < 60.0 {
-            31
-        } else {
-            30
-        },
-    )?;
-    let value = base
-        .and_hms_opt(0, 0, 0)?
-        .checked_add_signed(chrono::Duration::seconds((serial * 86400.0).round() as i64))?;
-    Some(if serial.fract().abs() < 1e-9 {
-        value.date().to_string()
-    } else {
-        value.format("%Y-%m-%dT%H:%M:%S").to_string()
-    })
-}
-fn validation(
-    node: &Node,
-    first: &str,
-    second: Option<&str>,
-    date1904: bool,
-) -> Option<ValidationRule> {
+fn validation(node: &Node, first: &str, second: Option<&str>) -> Option<ValidationRule> {
     let between = node.attr("operator").unwrap_or("between") == "between";
     Some(match node.attr("type").unwrap_or("none") {
         "whole" if between => {
@@ -541,51 +469,35 @@ fn validation(
         "textLength" if between => {
             ValidationRule::TextLengthBetween(first.parse().ok()?, second?.parse().ok()?)
         }
-        "date" if between => ValidationRule::DateBetween(
-            date(first.parse().ok()?, date1904)?,
-            date(second?.parse().ok()?, date1904)?,
-        ),
-        "list" if first.starts_with('"') && first.ends_with('"') => ValidationRule::List(
-            first[1..first.len() - 1]
-                .split(',')
-                .map(str::to_owned)
-                .collect(),
-        ),
+        "date" if between => {
+            ValidationRule::DateBetween(first.parse().ok()?, second?.parse().ok()?)
+        }
+        "list" if first.len() >= 2 && first.starts_with('"') && first.ends_with('"') => {
+            ValidationRule::List(
+                first[1..first.len() - 1]
+                    .split(',')
+                    .map(|value| value.replace("\"\"", "\""))
+                    .collect(),
+            )
+        }
         "custom" => ValidationRule::CustomFormula(first.trim_start_matches('=').into()),
         _ => return None,
     })
 }
-fn annotations(
-    sheet: &mut Sheet,
-    root: &Node,
-    styles: &Styles,
-    date1904: bool,
-    warnings: &mut Vec<String>,
-) {
+fn annotations(sheet: &mut Sheet, root: &Node, styles: &Styles, warnings: &mut Vec<String>) {
     for node in root.descendants("dataValidation") {
         let first = node
             .child("formula1")
             .map(Node::all_text)
             .unwrap_or_default();
         let second = node.child("formula2").map(Node::all_text);
-        let Some(rule) = validation(
-            node,
-            first.trim(),
-            second.as_deref().map(str::trim),
-            date1904,
-        ) else {
+        let Some(rule) = validation(node, first.trim(), second.as_deref().map(str::trim)) else {
             warn(
                 warnings,
                 "A validation rule uses a range/list binding or operator outside the current model; original validation is retained in the upload.",
             );
             continue;
         };
-        if matches!(rule, ValidationRule::CustomFormula(_)) {
-            warn(
-                warnings,
-                "Custom validation formulas are preserved for Office export; this editor does not enforce those formulas.",
-            );
-        }
         for reference in node.attr("sqref").unwrap_or_default().split_whitespace() {
             if let Some((range_start, range_end)) = range(reference) {
                 sheet.data_validations.push(DataValidation {
@@ -603,6 +515,7 @@ fn annotations(
             }
         }
     }
+    let mut rules = Vec::new();
     for conditional in root.descendants("conditionalFormatting") {
         for node in conditional.children.iter().filter(|n| n.name == "cfRule") {
             let formulas: Vec<_> = node
@@ -646,22 +559,35 @@ fn annotations(
                 .and_then(|i| styles.differential.get(i))
                 .cloned()
                 .unwrap_or_default();
+            let priority = node
+                .attr("priority")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|p| *p > 0)
+                .unwrap_or(u32::MAX);
             for reference in conditional
                 .attr("sqref")
                 .unwrap_or_default()
                 .split_whitespace()
             {
                 if let Some((range_start, range_end)) = range(reference) {
-                    sheet.conditional_formats.push(ConditionalFormat {
-                        range_start,
-                        range_end,
-                        rule: rule.clone(),
-                        format: format.clone(),
-                    });
+                    rules.push((
+                        std::cmp::Reverse(priority),
+                        ConditionalFormat {
+                            range_start,
+                            range_end,
+                            rule: rule.clone(),
+                            format: format.clone(),
+                        },
+                    ));
                 }
             }
         }
     }
+    // Calc resolves from the end. OOXML gives smaller numbers precedence.
+    rules.sort_by_key(|(priority, _)| *priority);
+    sheet
+        .conditional_formats
+        .extend(rules.into_iter().map(|(_, rule)| rule));
 }
 fn chart(
     archive: &mut Archive<'_>,
@@ -1160,7 +1086,7 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
         theme_path,
         &mut workbook.metadata.import_warnings,
     )?;
-    let date1904 = root
+    workbook.metadata.date1904 = root
         .child("workbookPr")
         .and_then(|n| n.flag("date1904"))
         .unwrap_or(false);
@@ -1303,14 +1229,6 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
                     "A cell references a missing style; default formatting was used.",
                 );
             }
-            if styles.date_formats.contains(&index)
-                && let Some(serial) = cell
-                    .child("v")
-                    .and_then(|n| n.all_text().parse::<f64>().ok())
-                && let Some(value) = date(serial, date1904)
-            {
-                stored.value = CellValue::Date(value);
-            }
             if styles.general_alignments.contains(&index) || styles.formats.get(index).is_none() {
                 if stored.formula.is_some() && matches!(stored.value, CellValue::Empty) {
                     uncached_alignment.push((sheet_index, reference));
@@ -1319,13 +1237,7 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
                 }
             }
         }
-        annotations(
-            sheet,
-            root,
-            &styles,
-            date1904,
-            &mut workbook.metadata.import_warnings,
-        );
+        annotations(sheet, root, &styles, &mut workbook.metadata.import_warnings);
         drawings(
             &mut archive,
             sheet,
@@ -1454,4 +1366,51 @@ pub(super) fn enrich(bytes: &[u8], workbook: &mut Workbook) -> Result<(), String
     }
     pivots(&mut archive, &root, &links, &sheets, workbook)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_orders_rules_across_noncontiguous_ranges() {
+        let root = xml::parse(r#"<worksheet>
+            <conditionalFormatting sqref="A1:A2 C1:C2">
+              <cfRule type="cellIs" operator="greaterThan" priority="2" dxfId="0"><formula>10</formula></cfRule>
+            </conditionalFormatting>
+            <conditionalFormatting sqref="A1:C2">
+              <cfRule type="cellIs" operator="greaterThan" priority="8" dxfId="1"><formula>0</formula></cfRule>
+            </conditionalFormatting>
+        </worksheet>"#).unwrap();
+        let mut sheet = Sheet::new("Data".into());
+        let styles = Styles {
+            differential: vec![
+                CellFormat {
+                    bold: true,
+                    ..Default::default()
+                },
+                CellFormat {
+                    italic: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        annotations(&mut sheet, &root, &styles, &mut Vec::new());
+        for col in 0..3 {
+            sheet.set_cell(0, col, CellValue::Number(25.));
+            let format = sheet.conditional_format_for(0, col).unwrap();
+            assert_eq!(format.bold, col != 1);
+            assert_eq!(format.italic, col == 1);
+        }
+    }
+
+    #[test]
+    fn list_quotes_are_unescaped_and_truncated_literals_are_rejected() {
+        let node = xml::parse(r#"<dataValidation type="list"/>"#).unwrap();
+        assert!(validation(&node, "\"", None).is_none());
+        assert!(
+            matches!(validation(&node,r#""A""B,C""#,None),Some(ValidationRule::List(values)) if values==["A\"B","C"])
+        );
+    }
 }

@@ -6,11 +6,11 @@ use salvo::prelude::*;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::database::models::{ConversionJob, DocumentType};
+use crate::database::schema::conversion_jobs::dsl as cj;
+use crate::database::schema::documents::dsl as d;
+use crate::error::AppError;
 use syntra_core::dto::ApiResponse;
-use syntra_core::error::AppError;
-use syntra_core::models::{ConversionJob, DocumentType, NewConversionJob};
-use syntra_core::schema::conversion_jobs::dsl as cj;
-use syntra_core::schema::documents::dsl as d;
 use syntra_export::ExportFormat;
 
 use crate::handlers::access::load_accessible_file;
@@ -72,16 +72,7 @@ where
         match query().await {
             Ok(value) => return Ok(value),
             Err(error) => {
-                let transient = match &error {
-                    horme::Error::Acquire(_) => true,
-                    horme::Error::Query(diesel::result::Error::QueryBuilderError(_)) => true,
-                    horme::Error::Query(diesel::result::Error::DatabaseError(_, info)) => {
-                        let message = info.message().to_ascii_lowercase();
-                        message.contains("locked") || message.contains("busy")
-                    }
-                    _ => false,
-                };
-                if !transient || attempt == 3 {
+                if !AppError::observed(&error).is_transient_database() || attempt == 3 {
                     return Err(error);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100 << attempt)).await;
@@ -91,92 +82,92 @@ where
     unreachable!()
 }
 
+#[derive(serde::Serialize)]
+struct JobResponse {
+    #[serde(flatten)]
+    job: ConversionJob,
+    warning: Option<&'static str>,
+}
+impl From<ConversionJob> for JobResponse {
+    fn from(job: ConversionJob) -> Self {
+        let warning = csv_warning(&job.target_format, job.sheet_id.is_some());
+        Self { job, warning }
+    }
+}
+
+pub(super) fn csv_warning(format: &str, selected: bool) -> Option<&'static str> {
+    (!selected && ExportFormat::from_extension(format) == Some(ExportFormat::Csv))
+        .then_some("CSV exports only the first worksheet. Use sheet_id to select another.")
+}
+
 pub(super) async fn export_content(
     content_str: String,
     doc_type: DocumentType,
     export_format: ExportFormat,
-    target_format: String,
+    sheet_id: Option<Uuid>,
 ) -> Result<Vec<u8>, String> {
+    if sheet_id.is_some() && export_format != ExportFormat::Csv {
+        return Err("sheet_id is only valid for CSV".into());
+    }
+    if export_format == ExportFormat::Json {
+        return Ok(content_str.into_bytes());
+    }
     run_export_worker(&EXPORT_WORKERS, move || {
-        let content: serde_json::Value = serde_json::from_str(&content_str).unwrap_or_default();
-
-        // Perform the export based on doc type and format.
-        match (&doc_type, &export_format) {
-            (_, ExportFormat::Pdf) => {
-                let printable =
-                    syntra_export::pdf::document_to_print_html(&content, doc_type.as_str())?;
-                crate::services::pdf_renderer::render(&printable.html)
-            }
-            (DocumentType::Writer, ExportFormat::Html) => {
-                match serde_json::from_value::<syntra_doc_engine::WriterDocument>(content) {
-                    Ok(doc) => {
-                        let html = syntra_export::html::writer_to_html(&doc);
-                        Ok(html.into_bytes())
-                    }
-                    Err(e) => Err(format!("Failed to parse writer document: {e}")),
-                }
-            }
-            (DocumentType::Writer, ExportFormat::Markdown) => {
-                match serde_json::from_value::<syntra_doc_engine::WriterDocument>(content) {
-                    Ok(doc) => {
-                        let md = syntra_export::markdown::writer_to_markdown(&doc);
-                        Ok(md.into_bytes())
-                    }
-                    Err(e) => Err(format!("Failed to parse writer document: {e}")),
-                }
-            }
-            (DocumentType::Writer, ExportFormat::PlainText) => {
-                serde_json::from_value::<syntra_doc_engine::WriterDocument>(content)
-                    .map(|document| document.to_plain_text().into_bytes())
-                    .map_err(|error| format!("Failed to parse writer document: {error}"))
-            }
-            (DocumentType::Calc, ExportFormat::Csv) => {
-                match serde_json::from_value::<syntra_doc_engine::Workbook>(content) {
-                    Ok(mut wb) => {
-                        wb.recalculate();
-                        if let Some(sheet) = wb.sheets.first() {
-                            let csv = syntra_export::csv::sheet_to_csv(sheet)?;
-                            Ok(csv.into_bytes())
-                        } else {
-                            Ok(Vec::new())
-                        }
-                    }
-                    Err(e) => Err(format!("Failed to parse workbook: {e}")),
-                }
-            }
-            (DocumentType::Writer, ExportFormat::Docx) => {
-                match serde_json::from_value::<syntra_doc_engine::WriterDocument>(content) {
-                    Ok(doc) => syntra_export::docx::writer_to_docx(&doc),
-                    Err(e) => Err(format!("Failed to parse writer document: {e}")),
-                }
-            }
-            (DocumentType::Calc, ExportFormat::Xlsx) => {
-                match serde_json::from_value::<syntra_doc_engine::Workbook>(content) {
-                    Ok(mut wb) => {
-                        wb.recalculate();
-                        syntra_export::xlsx::workbook_to_xlsx(&wb)
-                    }
-                    Err(e) => Err(format!("Failed to parse workbook: {e}")),
-                }
-            }
-            (DocumentType::Slides, ExportFormat::Pptx) => {
-                match serde_json::from_value::<syntra_doc_engine::Presentation>(content) {
-                    Ok(pres) => syntra_export::pptx::presentation_to_pptx(&pres),
-                    Err(e) => Err(format!("Failed to parse presentation: {e}")),
-                }
-            }
-            (_, ExportFormat::Json) => Ok(content_str.into_bytes()),
-            (
-                DocumentType::Writer
-                | DocumentType::Calc
-                | DocumentType::Slides
-                | DocumentType::Whiteboard,
-                _,
-            ) => Err(format!(
+        use ExportFormat::*;
+        let unsupported = || {
+            format!(
                 "Export format '{}' not supported for document type '{}'",
-                target_format,
+                export_format.extension(),
                 doc_type.as_str()
-            )),
+            )
+        };
+        if export_format == Pdf {
+            let content = serde_json::from_str(&content_str)
+                .map_err(|e| format!("Invalid print snapshot: {e}"))?;
+            let printable =
+                syntra_export::pdf::document_to_print_html(&content, doc_type.as_str())?;
+            return crate::services::pdf_renderer::render(&printable.html);
+        }
+        match doc_type {
+            DocumentType::Writer => {
+                let doc: syntra_doc_engine::WriterDocument = serde_json::from_str(&content_str)
+                    .map_err(|e| format!("Failed to parse writer document: {e}"))?;
+                match export_format {
+                    Docx => syntra_export::docx::writer_to_docx(&doc),
+                    Html => Ok(syntra_export::html::writer_to_html(&doc).into_bytes()),
+                    Markdown => Ok(syntra_export::markdown::writer_to_markdown(&doc).into_bytes()),
+                    PlainText => Ok(doc.to_plain_text().into_bytes()),
+                    _ => Err(unsupported()),
+                }
+            }
+            DocumentType::Calc if matches!(export_format, Csv | Xlsx) => {
+                let mut book: syntra_doc_engine::Workbook = serde_json::from_str(&content_str)
+                    .map_err(|e| format!("Failed to parse workbook: {e}"))?;
+                book.recalculate();
+                if export_format == Xlsx {
+                    return syntra_export::xlsx::workbook_to_xlsx(&book);
+                }
+                let sheet = match sheet_id {
+                    Some(id) => {
+                        let mut matches = book.sheets.iter().filter(|sheet| sheet.id == id);
+                        let selected = matches.next().ok_or("CSV worksheet not found")?;
+                        if matches.next().is_some() {
+                            return Err("Ambiguous CSV worksheet ID".into());
+                        }
+                        selected
+                    }
+                    None => book.sheets.first().ok_or("CSV requires a worksheet")?,
+                };
+                syntra_export::csv::sheet_to_csv(sheet)
+                    .map(String::into_bytes)
+                    .map_err(|error| error.to_string())
+            }
+            DocumentType::Slides if export_format == Pptx => {
+                let slides = serde_json::from_str(&content_str)
+                    .map_err(|e| format!("Failed to parse presentation: {e}"))?;
+                syntra_export::pptx::presentation_to_pptx(&slides)
+            }
+            _ => Err(unsupported()),
         }
     })
     .await?
@@ -199,7 +190,7 @@ mod conversion_worker_tests {
             serde_json::to_string(&book).unwrap(),
             DocumentType::Calc,
             ExportFormat::Csv,
-            "csv".into(),
+            None,
         )
         .await
         .unwrap();
@@ -244,7 +235,7 @@ mod conversion_worker_tests {
             content.clone(),
             DocumentType::Writer,
             ExportFormat::Html,
-            "html".into(),
+            None,
         )
         .await
         .unwrap();
@@ -253,39 +244,40 @@ mod conversion_worker_tests {
                 .unwrap()
                 .contains("Off-thread conversion content")
         );
-        let package = export_content(
-            content,
-            DocumentType::Writer,
-            ExportFormat::Docx,
-            "docx".into(),
-        )
-        .await
-        .unwrap();
+        let package = export_content(content, DocumentType::Writer, ExportFormat::Docx, None)
+            .await
+            .unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package)).unwrap();
         assert!(archive.by_name("word/document.xml").is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn worker_keeps_invalid_document_failure_and_json_bytes() {
-        let invalid = export_content(
-            "{}".into(),
-            DocumentType::Writer,
-            ExportFormat::Docx,
-            "docx".into(),
-        )
-        .await
-        .unwrap_err();
+        let invalid = export_content("{}".into(), DocumentType::Writer, ExportFormat::Docx, None)
+            .await
+            .unwrap_err();
         assert!(invalid.starts_with("Failed to parse writer document:"));
-        let source = " {\"preserve\":true} ";
-        assert_eq!(
+        let malformed = export_content("{".into(), DocumentType::Writer, ExportFormat::Pdf, None)
+            .await
+            .unwrap_err();
+        assert!(malformed.starts_with("Invalid print snapshot:"));
+        let mut empty = syntra_doc_engine::Workbook::new("Empty".into());
+        empty.sheets.clear();
+        assert!(
             export_content(
-                source.into(),
+                serde_json::to_string(&empty).unwrap(),
                 DocumentType::Calc,
-                ExportFormat::Json,
-                "json".into()
+                ExportFormat::Csv,
+                None
             )
             .await
-            .unwrap(),
+            .is_err()
+        );
+        let source = " {\"preserve\":true} ";
+        assert_eq!(
+            export_content(source.into(), DocumentType::Calc, ExportFormat::Json, None)
+                .await
+                .unwrap(),
             source.as_bytes()
         );
     }
@@ -299,7 +291,6 @@ async fn export_pdf_source(
     source_file_id: &str,
     user: &str,
     format: ExportFormat,
-    target: &str,
 ) -> Result<Vec<u8>, String> {
     let file = load_accessible_file(&mut conn.clone(), source_file_id, user, "viewer")
         .await
@@ -334,57 +325,77 @@ async fn export_pdf_source(
     })
     .await??;
     let content = serde_json::to_string(&imported.document).map_err(|error| error.to_string())?;
-    export_content(content, DocumentType::Writer, format, target.into()).await
+    export_content(content, DocumentType::Writer, format, None).await
 }
 
-/// Attempt to convert a document and update the conversion job record.
+#[derive(diesel::QueryableByName)]
+struct Job {
+    #[diesel(sql_type=diesel::sql_types::Text)]
+    id: String,
+    #[diesel(sql_type=diesel::sql_types::Text)]
+    source_file_id: String,
+    #[diesel(sql_type=diesel::sql_types::Text)]
+    user_id: String,
+    #[diesel(sql_type=diesel::sql_types::Text)]
+    target_format: String,
+    #[diesel(sql_type=diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    sheet_id: Option<String>,
+    #[diesel(sql_type=diesel::sql_types::Text)]
+    attempt: String,
+}
+
+// SQLite serializes this statement across processes. No startup reset or
+// read-then-write claim. A crash before publication leaves only a timed lease.
+async fn claim(conn: &mut crate::state::DbPool) -> horme::Result<Option<Job>> {
+    diesel::sql_query(
+        "UPDATE conversion_jobs
+        SET status='processing', attempt=?, lease_until=unixepoch()+120,
+            reclaims=reclaims+(status='processing')
+        WHERE id=(SELECT id FROM conversion_jobs INDEXED BY conversion_fifo
+            WHERE status IN ('pending','processing')
+            AND (status='pending' OR coalesce(lease_until,0)<=unixepoch())
+            ORDER BY created_at,id LIMIT 1)
+        RETURNING id,source_file_id,user_id,target_format,sheet_id,attempt",
+    )
+    .bind::<diesel::sql_types::Text, _>(Uuid::new_v4().to_string())
+    .get_result::<Job>(conn)
+    .await
+    .optional()
+}
+
+enum Failure {
+    Source(String),
+    Export(String),
+    Storage(String),
+}
+impl Failure {
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::Source(_) => "source",
+            Self::Export(_) => "export",
+            Self::Storage(_) => "storage",
+        }
+    }
+    fn message(&self) -> &str {
+        match self {
+            Self::Source(s) | Self::Export(s) | Self::Storage(s) => s,
+        }
+    }
+}
+
 async fn perform_conversion(
     conn: &mut crate::state::DbPool,
-    job_id: &str,
-    source_file_id: &str,
-    target_format: &str,
+    job: &Job,
     storage: &StorageBackend,
-) {
-    let author = cj::conversion_jobs
-        .filter(cj::id.eq(job_id))
-        .select(cj::user_id)
-        .first::<String>(conn)
-        .await;
-    let (permitted, source_user) = match author {
-        Ok(author) => (
-            require_source_access(conn, source_file_id, &author).await,
-            author,
-        ),
-        Err(error) => (Err(AppError::database(error)), String::new()),
-    };
-    if let Err(error) = permitted {
-        let _ = diesel::update(cj::conversion_jobs.filter(cj::id.eq(job_id)))
-            .set((
-                cj::status.eq("failed"),
-                cj::error_message.eq(Some(error.to_string())),
-                cj::completed_at.eq(Some(Utc::now().to_rfc3339())),
-            ))
-            .execute(conn)
-            .await;
-        return;
-    }
-    // Resolve the export format.
-    let export_format = match ExportFormat::from_extension(target_format) {
-        Some(fmt) => fmt,
-        None => {
-            let _ = diesel::update(cj::conversion_jobs.filter(cj::id.eq(job_id)))
-                .set((
-                    cj::status.eq("failed"),
-                    cj::error_message
-                        .eq(Some(format!("Unsupported target format: {target_format}"))),
-                    cj::completed_at.eq(Some(Utc::now().to_rfc3339())),
-                ))
-                .execute(conn)
-                .await;
-            return;
-        }
-    };
-
+) -> Result<String, Failure> {
+    let source_file_id = job.source_file_id.as_str();
+    let target_format = job.target_format.as_str();
+    let source_user = &job.user_id;
+    require_source_access(conn, source_file_id, source_user)
+        .await
+        .map_err(|e| Failure::Source(e.to_string()))?;
+    let export_format = ExportFormat::from_extension(target_format)
+        .ok_or_else(|| Failure::Export(format!("Unsupported target format: {target_format}")))?;
     // Read the source document content via the documents table.
     let database = conn.clone();
     let doc_row = retry_database(|| {
@@ -401,7 +412,7 @@ async fn perform_conversion(
     .optional()
     .map_err(AppError::from)
     .and_then(|row| {
-        row.map(|(kind, content)| DocumentType::from_stored(&kind).map(|kind| (kind, content)))
+        row.map(|(kind, content)| crate::database::document_type(&kind).map(|kind| (kind, content)))
             .transpose()
     });
 
@@ -412,7 +423,7 @@ async fn perform_conversion(
                 crate::services::pdf_resources::prepare_document(
                     conn,
                     storage,
-                    &source_user,
+                    source_user,
                     content,
                 )
                 .await
@@ -421,152 +432,302 @@ async fn perform_conversion(
             };
             match prepared {
                 Ok(content) => {
-                    export_content(content, kind, export_format, target_format.to_owned()).await
+                    export_content(
+                        content,
+                        kind,
+                        export_format,
+                        job.sheet_id
+                            .as_deref()
+                            .map(Uuid::parse_str)
+                            .transpose()
+                            .map_err(|_| Failure::Export("Invalid stored sheet_id".into()))?,
+                    )
+                    .await
                 }
                 Err(error) => Err(error),
             }
         }
         Ok(None) => {
-            export_pdf_source(
-                conn,
-                storage,
-                source_file_id,
-                &source_user,
-                export_format,
-                target_format,
-            )
-            .await
+            export_pdf_source(conn, storage, source_file_id, source_user, export_format).await
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => return Err(Failure::Source(error.to_string())),
     };
 
-    match exported {
-        Ok(data) => {
-            let output_filename = format!("{}.{}", job_id, export_format.extension());
-            let output_relative = format!("conversions/{}/{output_filename}", Uuid::new_v4());
-
-            if let Err(e) = storage
-                .write_file(&output_relative, &data, "application/octet-stream")
-                .await
-            {
-                let _ = diesel::update(cj::conversion_jobs.filter(cj::id.eq(job_id)))
-                    .set((
-                        cj::status.eq("failed"),
-                        cj::error_message.eq(Some(format!("Failed to write output file: {e}"))),
-                        cj::completed_at.eq(Some(Utc::now().to_rfc3339())),
-                    ))
-                    .execute(conn)
-                    .await;
-                return;
-            }
-
-            let output_path = output_relative.as_str();
-            let completed = retry_database(|| {
-                let mut conn = database.clone();
-                async move {
-                    diesel::update(cj::conversion_jobs.filter(cj::id.eq(job_id)))
-                        .set((
-                            cj::status.eq("completed"),
-                            cj::output_path.eq(Some(output_path)),
-                            cj::completed_at.eq(Some(Utc::now().to_rfc3339())),
-                        ))
-                        .execute(&mut conn)
-                        .await
-                }
-            })
-            .await;
-            match completed {
-                Ok(_) => tracing::info!("Conversion job {job_id} completed: {output_relative}"),
-                Err(error) => {
-                    tracing::error!(%job_id, %error, "Could not persist conversion result; durable job remains resumable")
-                }
-            }
-        }
-        Err(msg) => {
-            let _ = diesel::update(cj::conversion_jobs.filter(cj::id.eq(job_id)))
-                .set((
-                    cj::status.eq("failed"),
-                    cj::error_message.eq(Some(&msg)),
-                    cj::completed_at.eq(Some(Utc::now().to_rfc3339())),
-                ))
-                .execute(conn)
-                .await;
-
-            tracing::warn!("Conversion job {job_id} failed: {msg}");
-        }
-    }
+    let data = exported.map_err(Failure::Export)?;
+    let path = format!(
+        "conversions/{}/{}.{}",
+        job.attempt,
+        job.id,
+        export_format.extension()
+    );
+    storage
+        .write_file(&path, &data, "application/octet-stream")
+        .await
+        .map_err(|e| Failure::Storage(format!("Failed to write output file: {e}")))?;
+    Ok(path)
 }
 
-/// Enqueue a persisted conversion row for background execution. The database
-/// row is the durable queue: pending jobs can be resumed after a restart.
-pub fn enqueue_conversion(
-    pool: crate::state::DbPool,
-    storage: Arc<StorageBackend>,
-    job_id: String,
-    source_file_id: String,
-    target_format: String,
-) {
-    tokio::spawn(async move {
-        let Ok(mut conn) = pool.get() else {
-            tracing::error!(
-                job_id,
-                "conversion worker could not acquire a database connection"
-            );
-            return;
-        };
-        let claimed = retry_database(|| {
-            let mut conn = pool.clone();
-            let job_id = job_id.as_str();
-            async move {
-                diesel::update(
-                    cj::conversion_jobs
-                        .filter(cj::id.eq(job_id))
-                        .filter(cj::status.eq("pending")),
-                )
-                .set(cj::status.eq("processing"))
-                .execute(&mut conn)
-                .await
+async fn publish(
+    conn: &mut crate::state::DbPool,
+    job: &Job,
+    result: &Result<String, Failure>,
+) -> horme::Result<usize> {
+    diesel::update(
+        cj::conversion_jobs
+            .filter(cj::id.eq(&job.id))
+            .filter(cj::status.eq("processing"))
+            .filter(cj::attempt.eq(&job.attempt))
+            .filter(
+                cj::lease_until
+                    .gt(diesel::dsl::sql::<diesel::sql_types::BigInt>("unixepoch()").nullable()),
+            ),
+    )
+    .set((
+        cj::status.eq(if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        }),
+        cj::output_path.eq(result.as_ref().ok()),
+        cj::error_message.eq(result.as_ref().err().map(Failure::message)),
+        cj::failure_stage.eq(result.as_ref().err().map(Failure::stage)),
+        cj::completed_at.eq(Some(Utc::now().to_rfc3339())),
+        cj::attempt.eq(None::<String>),
+        cj::lease_until.eq(None::<i64>),
+    ))
+    .execute(conn)
+    .await
+}
+
+async fn renew(pool: &mut crate::state::DbPool, job: &Job) -> horme::Result<usize> {
+    diesel::sql_query("UPDATE conversion_jobs SET lease_until=unixepoch()+120 WHERE id=? AND status='processing' AND attempt=? AND lease_until>unixepoch()")
+                        .bind::<diesel::sql_types::Text,_>(&job.id).bind::<diesel::sql_types::Text,_>(&job.attempt)
+                        .execute(pool).await
+}
+
+async fn drain(mut pool: crate::state::DbPool, storage: Arc<StorageBackend>) -> horme::Result<()> {
+    while let Some(job) = claim(&mut pool).await? {
+        let mut worker = pool.clone();
+        let work = perform_conversion(&mut worker, &job, &storage);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => {
+                    // Never delete on an ambiguous database error. Reconciliation
+                    // handles abandoned attempt paths after the retention window.
+                    if publish(&mut pool, &job, &result).await? == 0
+                        && let Ok(path) = result
+                        && let Err(error) = storage.delete_file(&path).await
+                    {
+                        tracing::warn!(%path,%error,"Failed to remove superseded output");
+                    }
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                    let renewed = renew(&mut pool,&job).await?;
+                    if renewed == 0 { break; }
+                }
             }
-        })
-        .await;
-        let claimed = match claimed {
-            Ok(count) => count,
-            Err(error) => {
-                tracing::error!(%job_id, %error, "Could not claim durable conversion job");
-                return;
-            }
-        };
-        if claimed == 0 {
-            return;
         }
-        perform_conversion(
-            &mut conn,
-            &job_id,
-            &source_file_id,
-            &target_format,
-            &storage,
-        )
-        .await;
+    }
+    Ok(())
+}
+
+static SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(EXPORT_CONCURRENCY as usize);
+fn wake_worker(pool: crate::state::DbPool, storage: Arc<StorageBackend>) {
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _slot = slot;
+        if let Err(error) = drain(pool, storage).await {
+            tracing::error!(%error,"Conversion queue unavailable, retrying on next poll");
+        }
     });
 }
 
-/// Resume durable jobs left pending/processing by an interrupted process.
-pub async fn resume_pending_conversions(pool: &crate::state::DbPool, storage: Arc<StorageBackend>) {
-    let Ok(mut conn) = pool.get() else {
-        return;
-    };
-    let jobs = cj::conversion_jobs
-        .filter(cj::status.eq_any(["pending", "processing"]))
-        .select((cj::id, cj::source_file_id, cj::target_format))
-        .load::<(String, String, String)>(&mut conn)
-        .await
-        .unwrap_or_default();
-    for (id, source, target) in jobs {
-        let _ = diesel::update(cj::conversion_jobs.filter(cj::id.eq(&id)))
-            .set(cj::status.eq("pending"))
-            .execute(&mut conn)
-            .await;
-        enqueue_conversion(pool.clone(), storage.clone(), id, source, target);
+pub fn start_conversion_workers(pool: crate::state::DbPool, storage: Arc<StorageBackend>) {
+    tokio::spawn(async move {
+        loop {
+            for _ in 0..EXPORT_CONCURRENCY {
+                wake_worker(pool.clone(), storage.clone());
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod recovery;
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "holds a real SQLite write lock beyond the 120-second lease"]
+    async fn backlog_recovers_after_lease_outage() {
+        use super::super::monitoring::queue_stats;
+        use diesel::connection::SimpleConnection;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let mut pool = crate::database::Database::test_pool(&path, 4);
+        pool.run_startup_migrations(|db|{
+            crate::migrations::run(db)?;
+            db.batch_execute("INSERT INTO users(id,username,email,password_hash) VALUES ('u','u','u@example.org','unused');
+                INSERT INTO files(id,name,path,owner_id) VALUES ('f','file','','u');
+                WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<9999)
+                INSERT INTO conversion_jobs(id,user_id,source_file_id,target_format,created_at)
+                SELECT printf('%05d',n),'u','f','pdf','2020-01-01T00:00:00Z' FROM seq;
+                CREATE TABLE claims(seq INTEGER PRIMARY KEY, job TEXT UNIQUE);
+                CREATE TRIGGER track_claims AFTER UPDATE OF status ON conversion_jobs
+                WHEN new.status='processing' BEGIN INSERT INTO claims(job) VALUES(new.id); END;")?;
+            Ok(())
+        }).await.unwrap();
+        let stale = claim(&mut pool).await.unwrap().unwrap();
+        assert_eq!(stale.id, "00000");
+        assert_eq!(renew(&mut pool, &stale).await.unwrap(), 1);
+        let stats = queue_stats(&mut pool).await.unwrap();
+        assert_eq!((stats.pending, stats.processing), (9999, 1));
+        assert!(stats.oldest > 0);
+        let mut lock = diesel::SqliteConnection::establish(path.to_str().unwrap()).unwrap();
+        lock.batch_execute("DELETE FROM claims; BEGIN IMMEDIATE;")
+            .unwrap();
+        let start = Instant::now();
+        let mut failures = 0;
+        while start.elapsed() < Duration::from_secs(121) {
+            assert!(renew(&mut pool, &stale).await.is_err());
+            assert!(claim(&mut pool).await.is_err());
+            failures += 1;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        lock.batch_execute("ROLLBACK;").unwrap();
+        let recovered = Instant::now();
+        assert_eq!(renew(&mut pool, &stale).await.unwrap(), 0);
+        assert_eq!(
+            publish(&mut pool, &stale, &Ok("late".into()))
+                .await
+                .unwrap(),
+            0
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        let barrier = Arc::new(tokio::sync::Barrier::new(EXPORT_CONCURRENCY as usize));
+        for _ in 0..64 {
+            let Ok(slot) = SLOTS.try_acquire() else {
+                continue;
+            };
+            let mut db = pool.clone();
+            let ready = barrier.clone();
+            tasks.spawn(async move {
+                let _slot = slot;
+                let mut count = 0;
+                while let Some(job) = claim(&mut db).await.unwrap() {
+                    if count == 0 {
+                        ready.wait().await;
+                    }
+                    let result = match job.id.as_str() {
+                        "00000" => Err(Failure::Source("missing".into())),
+                        "00001" => Err(Failure::Export("bad".into())),
+                        "00002" => Err(Failure::Storage("full".into())),
+                        _ => Ok(format!("conversions/{}/output.pdf", job.id)),
+                    };
+                    assert_eq!(publish(&mut db, &job, &result).await.unwrap(), 1);
+                    count += 1;
+                }
+                count
+            });
+        }
+        assert_eq!(tasks.len(), EXPORT_CONCURRENCY as usize);
+        let counts = tokio::time::timeout(Duration::from_secs(180), tasks.join_all())
+            .await
+            .unwrap();
+        assert_eq!(counts.iter().sum::<usize>(), 10000);
+        assert!(counts.iter().all(|&n| n > 0));
+        let stats = queue_stats(&mut pool).await.unwrap();
+        assert_eq!(
+            (
+                stats.pending,
+                stats.processing,
+                stats.oldest,
+                stats.reclaims
+            ),
+            (0, 0, 0, 1)
+        );
+        assert_eq!(
+            (stats.failed, stats.source, stats.export, stats.storage),
+            (3, 1, 1, 1)
+        );
+        #[derive(diesel::QueryableByName)]
+        struct Check {
+            #[diesel(sql_type=diesel::sql_types::BigInt)]
+            bad: i64,
+        }
+        let check = diesel::RunQueryDsl::get_result::<Check>(
+            diesel::sql_query(
+                "SELECT count(*) AS bad FROM claims WHERE seq-1<>cast(job AS INTEGER)",
+            ),
+            &mut lock,
+        )
+        .unwrap();
+        assert_eq!(check.bad, 0);
+        eprintln!(
+            "blocked polls={failures}, workers={counts:?}, recovery={:?}",
+            recovered.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_current_attempt_can_publish_or_fail() {
+        use diesel::connection::SimpleConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.db");
+        let mut a = crate::database::Database::test_pool(&path, 2);
+        a.run_startup_migrations(|db|{
+            crate::migrations::run(db)?;
+            db.batch_execute("INSERT INTO users(id,username,email,password_hash) VALUES ('u','u','u@example.org','unused');
+            INSERT INTO files(id,name,path,owner_id) VALUES ('f','file','','u');
+            INSERT INTO conversion_jobs(id,user_id,source_file_id,target_format,created_at) VALUES ('j','u','f','pdf','now');")?;
+            Ok(())
+        }).await.unwrap();
+        let mut b = crate::database::Database::test_pool(&path, 2);
+        let (left, right) = tokio::join!(claim(&mut a), claim(&mut b));
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert_ne!(left.is_some(), right.is_some());
+        let stale = left.or(right).unwrap();
+        let orphan = dir.path().join(&stale.attempt);
+        std::fs::write(&orphan, b"unpublished").unwrap();
+        diesel::sql_query("UPDATE conversion_jobs SET lease_until=0")
+            .execute(&mut a)
+            .await
+            .unwrap();
+        assert_eq!(
+            publish(&mut a, &stale, &Err(Failure::Source("expired".into())))
+                .await
+                .unwrap(),
+            0
+        );
+        let current = claim(&mut b).await.unwrap().unwrap();
+        assert_ne!(current.attempt, stale.attempt);
+        assert_eq!(
+            publish(&mut b, &current, &Ok("winner".into()))
+                .await
+                .unwrap(),
+            1
+        );
+        for outcome in [
+            Ok(orphan.display().to_string()),
+            Err(Failure::Export("late failure".into())),
+        ] {
+            assert_eq!(publish(&mut a, &stale, &outcome).await.unwrap(), 0);
+        }
+        assert!(claim(&mut a).await.unwrap().is_none());
+        let row = cj::conversion_jobs
+            .select((cj::status, cj::output_path))
+            .first::<(String, Option<String>)>(&mut a)
+            .await
+            .unwrap();
+        assert_eq!(row, ("completed".into(), Some("winner".into())));
     }
 }
 
@@ -592,6 +753,7 @@ pub async fn create_conversion(req: &mut Request, depot: &mut Depot, res: &mut R
     struct CreateConversionRequest {
         file_id: String,
         target_format: String,
+        sheet_id: Option<Uuid>,
     }
 
     let body: CreateConversionRequest = match req.parse_json().await {
@@ -621,11 +783,21 @@ pub async fn create_conversion(req: &mut Request, depot: &mut Depot, res: &mut R
     let now = Utc::now();
     let job_id = Uuid::new_v4().to_string();
 
-    let new_job = NewConversionJob {
-        id: job_id.clone(),
-        user_id: uid.clone(),
-        source_file_id: body.file_id.clone(),
-        target_format: body.target_format.clone(),
+    if body.sheet_id.is_some()
+        && ExportFormat::from_extension(&body.target_format) != Some(ExportFormat::Csv)
+    {
+        super::render_error(
+            res,
+            AppError::Validation("sheet_id is only valid for CSV".into()),
+        );
+        return;
+    }
+    let new_job = ConversionJob {
+        id: job_id,
+        user_id: uid,
+        source_file_id: body.file_id,
+        target_format: body.target_format,
+        sheet_id: body.sheet_id.map(|id| id.to_string()),
         status: "pending".to_string(),
         output_path: None,
         error_message: None,
@@ -643,26 +815,10 @@ pub async fn create_conversion(req: &mut Request, depot: &mut Depot, res: &mut R
     }
 
     drop(conn);
-    enqueue_conversion(
-        state.db.clone(),
-        state.storage.clone(),
-        job_id.clone(),
-        body.file_id.clone(),
-        body.target_format.clone(),
-    );
+    wake_worker(state.db.clone(), state.storage.clone());
 
     res.status_code(StatusCode::CREATED);
-    res.render(Json(ApiResponse::ok(serde_json::json!({
-        "id": job_id,
-        "user_id": uid,
-        "source_file_id": body.file_id,
-        "target_format": body.target_format,
-        "status": "pending",
-        "output_path": null,
-        "error_message": null,
-        "created_at": now.to_rfc3339(),
-        "completed_at": null,
-    }))));
+    res.render(Json(ApiResponse::ok(JobResponse::from(new_job))));
 }
 
 // ---------------------------------------------------------------------------
@@ -690,6 +846,7 @@ pub async fn retry_conversion(req: &mut Request, depot: &mut Depot, res: &mut Re
     let job = cj::conversion_jobs
         .filter(cj::id.eq(&job_id))
         .filter(cj::user_id.eq(&uid))
+        .select(ConversionJob::as_select())
         .first::<ConversionJob>(&mut conn)
         .await
         .optional();
@@ -721,6 +878,7 @@ pub async fn retry_conversion(req: &mut Request, depot: &mut Depot, res: &mut Re
         cj::status.eq("pending"),
         cj::output_path.eq(None::<String>),
         cj::error_message.eq(None::<String>),
+        cj::failure_stage.eq(None::<String>),
         cj::completed_at.eq(None::<String>),
     ))
     .execute(&mut conn)
@@ -740,13 +898,7 @@ pub async fn retry_conversion(req: &mut Request, depot: &mut Depot, res: &mut Re
         }
     }
     drop(conn);
-    enqueue_conversion(
-        state.db.clone(),
-        state.storage.clone(),
-        job.id.clone(),
-        job.source_file_id,
-        job.target_format,
-    );
+    wake_worker(state.db.clone(), state.storage.clone());
     res.status_code(StatusCode::ACCEPTED);
     res.render(Json(ApiResponse::ok(
         serde_json::json!({"id":job.id,"status":"pending"}),
@@ -784,6 +936,7 @@ pub async fn get_conversion(req: &mut Request, depot: &mut Depot, res: &mut Resp
     match cj::conversion_jobs
         .filter(cj::id.eq(&job_id_param))
         .filter(cj::user_id.eq(&uid))
+        .select(ConversionJob::as_select())
         .first::<ConversionJob>(&mut conn)
         .await
         .optional()
@@ -795,17 +948,7 @@ pub async fn get_conversion(req: &mut Request, depot: &mut Depot, res: &mut Resp
             }
 
             res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(serde_json::json!({
-                "id": job.id,
-                "user_id": job.user_id,
-                "source_file_id": job.source_file_id,
-                "target_format": job.target_format,
-                "status": job.status,
-                "output_path": job.output_path,
-                "error_message": job.error_message,
-                "created_at": job.created_at,
-                "completed_at": job.completed_at,
-            }))));
+            res.render(Json(ApiResponse::ok(JobResponse::from(job))));
         }
         Ok(None) => {
             res.status_code(StatusCode::NOT_FOUND);
@@ -850,6 +993,7 @@ pub async fn download_conversion(req: &mut Request, depot: &mut Depot, res: &mut
     let job = match cj::conversion_jobs
         .filter(cj::id.eq(&job_id_param))
         .filter(cj::user_id.eq(&uid))
+        .select(ConversionJob::as_select())
         .first::<ConversionJob>(&mut conn)
         .await
         .optional()
@@ -905,6 +1049,12 @@ pub async fn download_conversion(req: &mut Request, depot: &mut Depot, res: &mut
         }
     };
 
+    if let Some(warning) = csv_warning(&job.target_format, job.sheet_id.is_some()) {
+        res.headers_mut().insert(
+            "x-syntra-warning",
+            salvo::http::HeaderValue::from_static(warning),
+        );
+    }
     // `target_format` is user-supplied; sanitize before placing it in a header
     // to prevent header injection / parse panics.
     let file_name = StorageService::sanitize_file_name(&format!("converted.{}", job.target_format));
@@ -953,6 +1103,7 @@ pub async fn list_conversions(req: &mut Request, depot: &mut Depot, res: &mut Re
         .order(cj::created_at.desc())
         .limit(limit_val)
         .offset(offset_val)
+        .select(ConversionJob::as_select())
         .load::<ConversionJob>(&mut conn)
         .await
     {
@@ -960,7 +1111,7 @@ pub async fn list_conversions(req: &mut Request, depot: &mut Depot, res: &mut Re
             let mut accessible = Vec::new();
             for job in rows {
                 match require_source_access(&mut conn, &job.source_file_id, &uid).await {
-                    Ok(()) => accessible.push(job),
+                    Ok(()) => accessible.push(JobResponse::from(job)),
                     Err(AppError::Forbidden(_) | AppError::NotFound(_)) => {}
                     Err(error) => {
                         render_source_error(res, error);
@@ -968,24 +1119,8 @@ pub async fn list_conversions(req: &mut Request, depot: &mut Depot, res: &mut Re
                     }
                 }
             }
-            let jobs: Vec<serde_json::Value> = accessible
-                .into_iter()
-                .map(|job| {
-                    serde_json::json!({
-                        "id": job.id,
-                        "user_id": job.user_id,
-                        "source_file_id": job.source_file_id,
-                        "target_format": job.target_format,
-                        "status": job.status,
-                        "output_path": job.output_path,
-                        "error_message": job.error_message,
-                        "created_at": job.created_at,
-                        "completed_at": job.completed_at,
-                    })
-                })
-                .collect();
             res.status_code(StatusCode::OK);
-            res.render(Json(ApiResponse::ok(jobs)));
+            res.render(Json(ApiResponse::ok(accessible)));
         }
         Err(e) => {
             super::render_error(res, AppError::database(e));
@@ -1005,7 +1140,7 @@ mod review_conversion_regressions {
             serde_json::to_string(&book).unwrap(),
             DocumentType::Calc,
             ExportFormat::Csv,
-            "csv".into(),
+            None,
         )
         .await
         .unwrap();
@@ -1035,7 +1170,7 @@ mod review_conversion_regressions {
             cell.value = CellValue::Text("stale cache must not escape".into());
         }
         let content = serde_json::to_string(&book).unwrap();
-        let bytes = export_content(content, DocumentType::Calc, ExportFormat::Csv, "csv".into())
+        let bytes = export_content(content, DocumentType::Calc, ExportFormat::Csv, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1053,15 +1188,10 @@ mod review_conversion_regressions {
         );
         let content = serde_json::to_string(&book).unwrap();
         assert!(
-            export_content(
-                content.clone(),
-                DocumentType::Calc,
-                ExportFormat::Csv,
-                "csv".into()
-            )
-            .await
-            .unwrap_err()
-            .contains("budget")
+            export_content(content.clone(), DocumentType::Calc, ExportFormat::Csv, None)
+                .await
+                .unwrap_err()
+                .contains("budget")
         );
         let all_slots = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1072,14 +1202,9 @@ mod review_conversion_regressions {
         .unwrap();
         drop(all_slots);
         assert!(
-            export_content(
-                content,
-                DocumentType::Calc,
-                ExportFormat::Xlsx,
-                "xlsx".into()
-            )
-            .await
-            .is_ok()
+            export_content(content, DocumentType::Calc, ExportFormat::Xlsx, None)
+                .await
+                .is_ok()
         );
     }
 }
@@ -1099,7 +1224,7 @@ mod imported_download_export_regressions {
             serde_json::to_string(&workbook).unwrap(),
             DocumentType::Calc,
             ExportFormat::Xlsx,
-            "xlsx".into(),
+            None,
         )
         .await
         .unwrap();
@@ -1132,7 +1257,7 @@ mod imported_download_export_regressions {
             serde_json::to_string(&slides).unwrap(),
             DocumentType::Slides,
             ExportFormat::Pptx,
-            "pptx".into(),
+            None,
         )
         .await
         .unwrap();
@@ -1155,7 +1280,7 @@ mod imported_download_export_regressions {
             serde_json::to_string(&imported).unwrap(),
             DocumentType::Writer,
             ExportFormat::Docx,
-            "docx".into(),
+            None,
         )
         .await
         .unwrap();

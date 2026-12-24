@@ -54,7 +54,7 @@ async fn database_backpressure_preserves_sessions_and_recovers() {
 use common::TestServer;
 use salvo::conn::Acceptor;
 use salvo::prelude::*;
-use syntra_core::config::AiConfig;
+use syntra_server::config::AiConfig;
 use syntra_server::handlers::totp::current_totp_code;
 
 #[handler]
@@ -1473,7 +1473,7 @@ async fn test_ai_assistant_calls_provider_sanitizes_output_and_audits() {
     assert_eq!(body["data"]["answer"], "safe answer");
 
     use horme::prelude::*;
-    use syntra_core::schema::activity_logs::dsl as logs;
+    use syntra_server::database::schema::activity_logs::dsl as logs;
     let mut connection = server.db.clone();
     let details: String = logs::activity_logs
         .filter(logs::user_id.eq(user_id))
@@ -1798,7 +1798,7 @@ async fn test_admin_activity_log() {
 #[tokio::test]
 async fn test_admin_backup_is_consistent_and_restore_is_staged() {
     use diesel::prelude::*;
-    use syntra_core::schema::users::dsl as users;
+    use syntra_server::database::schema::users::dsl as users;
 
     let server = TestServer::new().await;
     let (_, reg_body) = server
@@ -2778,9 +2778,9 @@ async fn test_accept_invitation_creates_hashed_user_and_allows_login() {
 #[tokio::test]
 async fn test_room_member_can_access_room_files_and_upload_inherits_room_id() {
     use horme::prelude::*;
-    use syntra_core::models::{NewFile, NewRoomMember};
-    use syntra_core::schema::files::dsl as f;
-    use syntra_core::schema::room_members::dsl as rm;
+    use syntra_server::database::models::{NewFile, NewRoomMember};
+    use syntra_server::database::schema::files::dsl as f;
+    use syntra_server::database::schema::room_members::dsl as rm;
 
     let server = TestServer::new().await;
     let (owner_token, owner_body) = server
@@ -2920,9 +2920,9 @@ async fn test_room_member_can_access_room_files_and_upload_inherits_room_id() {
 #[tokio::test]
 async fn test_room_member_can_create_room_root_folder_and_upload_root_file() {
     use horme::prelude::*;
-    use syntra_core::models::NewRoomMember;
-    use syntra_core::schema::files::dsl as f;
-    use syntra_core::schema::room_members::dsl as rm;
+    use syntra_server::database::models::NewRoomMember;
+    use syntra_server::database::schema::files::dsl as f;
+    use syntra_server::database::schema::room_members::dsl as rm;
 
     let server = TestServer::new().await;
     let (owner_token, _) = server
@@ -3066,9 +3066,9 @@ async fn test_room_member_can_create_room_root_folder_and_upload_root_file() {
 #[tokio::test]
 async fn test_document_creation_requires_parent_access_and_supports_room_root() {
     use horme::prelude::*;
-    use syntra_core::models::NewRoomMember;
-    use syntra_core::schema::files::dsl as f;
-    use syntra_core::schema::room_members::dsl as rm;
+    use syntra_server::database::models::NewRoomMember;
+    use syntra_server::database::schema::files::dsl as f;
+    use syntra_server::database::schema::room_members::dsl as rm;
 
     let server = TestServer::new().await;
     let (owner_token, _) = server
@@ -4236,7 +4236,7 @@ async fn test_totp_enabled_login_requires_valid_second_factor() {
         .to_string();
     {
         use horme::prelude::*;
-        use syntra_core::schema::totp_secrets::dsl as ts;
+        use syntra_server::database::schema::totp_secrets::dsl as ts;
 
         let mut conn = server.db.clone();
         let stored: String = ts::totp_secrets
@@ -4656,7 +4656,10 @@ async fn test_openapi_and_prometheus_metrics() {
     assert_eq!(response.status(), 200);
     let metrics = response.text().await.unwrap();
     assert!(metrics.contains("# TYPE syntra_uptime_seconds gauge"));
-    assert!(metrics.contains("syntra_conversion_jobs"));
+    assert!(metrics.contains("syntra_conversion_jobs{status=\"processing\"} 0"));
+    assert!(metrics.contains("syntra_conversion_oldest_pending_seconds 0"));
+    assert!(metrics.contains("syntra_conversion_reclaims 0"));
+    assert!(metrics.contains("syntra_conversion_failures{stage=\"export\"} 0"));
     assert!(metrics.contains("# TYPE syntra_database_admitted_operations gauge"));
     assert!(metrics.contains("# TYPE syntra_database_checkouts_total counter"));
     let checkouts = metrics

@@ -2,14 +2,14 @@ use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 
+use crate::database::schema::documents::dsl as d;
+use crate::database::schema::files::dsl as f;
+use crate::database::schema::user_presence::dsl as up;
+use crate::database::schema::users::dsl as u;
+use crate::database::schema::webhook_deliveries::dsl as wd;
+use crate::error::AppError;
+use syntra_core::ErrorResponse;
 use syntra_core::dto::ApiResponse;
-use syntra_core::error::{AppError, ErrorResponse};
-use syntra_core::schema::conversion_jobs::dsl as cj;
-use syntra_core::schema::documents::dsl as d;
-use syntra_core::schema::files::dsl as f;
-use syntra_core::schema::user_presence::dsl as up;
-use syntra_core::schema::users::dsl as u;
-use syntra_core::schema::webhook_deliveries::dsl as wd;
 
 use crate::middleware::auth::get_user_role;
 
@@ -204,6 +204,42 @@ pub async fn get_document_stats(depot: &mut Depot, res: &mut Response) {
     }
 }
 
+#[derive(diesel::QueryableByName)]
+pub(super) struct QueueStats {
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub pending: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub processing: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub failed: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub oldest: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub reclaims: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub source: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub export: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub storage: i64,
+    #[diesel(sql_type=diesel::sql_types::BigInt)]
+    pub unknown: i64,
+}
+// One consistent read. Never use unbounded job text or user data as metric labels.
+pub(super) async fn queue_stats(conn: &mut crate::state::DbPool) -> horme::Result<QueueStats> {
+    diesel::sql_query("SELECT
+        count(*) FILTER (WHERE status='pending') pending,
+        count(*) FILTER (WHERE status='processing') processing,
+        count(*) FILTER (WHERE status='failed') failed,
+        max(0,coalesce(unixepoch()-unixepoch(min(created_at) FILTER (WHERE status='pending')),0)) oldest,
+        coalesce(sum(reclaims),0) reclaims,
+        count(*) FILTER (WHERE status='failed' AND failure_stage='source') source,
+        count(*) FILTER (WHERE status='failed' AND failure_stage='export') export,
+        count(*) FILTER (WHERE status='failed' AND failure_stage='storage') storage,
+        count(*) FILTER (WHERE status='failed' AND coalesce(failure_stage,'') NOT IN ('source','export','storage')) unknown
+        FROM conversion_jobs").get_result(conn).await
+}
+
 /// Prometheus text exposition for scraping by standard monitoring stacks.
 #[handler]
 pub async fn prometheus_metrics(depot: &mut Depot, res: &mut Response) {
@@ -231,20 +267,17 @@ pub async fn prometheus_metrics(depot: &mut Depot, res: &mut Response) {
             .get_result::<i64>(&mut conn),
         res
     );
-    let pending = count_or_unavailable!(
-        cj::conversion_jobs
-            .filter(cj::status.eq_any(["pending", "processing"]))
-            .count()
-            .get_result::<i64>(&mut conn),
-        res
-    );
-    let failed = count_or_unavailable!(
-        cj::conversion_jobs
-            .filter(cj::status.eq("failed"))
-            .count()
-            .get_result::<i64>(&mut conn),
-        res
-    );
+    let QueueStats {
+        pending,
+        processing,
+        failed,
+        oldest,
+        reclaims,
+        source,
+        export,
+        storage,
+        unknown,
+    } = count_or_unavailable!(queue_stats(&mut conn), res);
     let webhook_failed = count_or_unavailable!(
         wd::webhook_deliveries
             .filter(wd::success.eq(false))
@@ -264,6 +297,10 @@ pub async fn prometheus_metrics(depot: &mut Depot, res: &mut Response) {
 # HELP syntra_documents_total Stored documents\n# TYPE syntra_documents_total gauge\nsyntra_documents_total {documents}\n\
 # HELP syntra_active_presence Active collaborative presence records\n# TYPE syntra_active_presence gauge\nsyntra_active_presence {active}\n\
 # HELP syntra_conversion_jobs Durable conversion jobs by status\n# TYPE syntra_conversion_jobs gauge\nsyntra_conversion_jobs{{status=\"pending\"}} {pending}\nsyntra_conversion_jobs{{status=\"failed\"}} {failed}\n\
+syntra_conversion_jobs{{status=\"processing\"}} {processing}\n\
+# TYPE syntra_conversion_oldest_pending_seconds gauge\nsyntra_conversion_oldest_pending_seconds {oldest}\n\
+# HELP syntra_conversion_reclaims Number of lease reclaims across retained jobs\n# TYPE syntra_conversion_reclaims gauge\nsyntra_conversion_reclaims {reclaims}\n\
+# TYPE syntra_conversion_failures gauge\nsyntra_conversion_failures{{stage=\"source\"}} {source}\nsyntra_conversion_failures{{stage=\"export\"}} {export}\nsyntra_conversion_failures{{stage=\"storage\"}} {storage}\nsyntra_conversion_failures{{stage=\"unknown\"}} {unknown}\n\
 # HELP syntra_webhook_deliveries_failed Failed webhook deliveries available for retry\n# TYPE syntra_webhook_deliveries_failed gauge\nsyntra_webhook_deliveries_failed {webhook_failed}\n\
 # HELP syntra_database_connections Current SQLite pool connections\n# TYPE syntra_database_connections gauge\nsyntra_database_connections {db_connections}\n\
 # HELP syntra_database_idle_connections SQLite connections available for a query lease\n# TYPE syntra_database_idle_connections gauge\nsyntra_database_idle_connections {db_idle}\n\

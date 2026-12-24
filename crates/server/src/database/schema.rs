@@ -464,11 +464,16 @@ diesel::table! {
         user_id -> Text,
         source_file_id -> Text,
         target_format -> Text,
+        sheet_id -> Nullable<Text>,
         status -> Text,
         output_path -> Nullable<Text>,
         error_message -> Nullable<Text>,
         created_at -> Text,
         completed_at -> Nullable<Text>,
+        attempt -> Nullable<Text>,
+        lease_until -> Nullable<BigInt>,
+        reclaims -> BigInt,
+        failure_stage -> Nullable<Text>,
     }
 }
 

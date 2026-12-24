@@ -6,12 +6,12 @@ use diesel::prelude::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 use syntra_collab::{OpType, Operation};
-use syntra_core::{
-    models::NewWebhook,
-    schema::{versions as v, webhook_deliveries as wd, webhooks},
-};
 use syntra_doc_engine::writer::writer_content_with_text;
 use syntra_server::services::collaboration;
+use syntra_server::{
+    database::models::NewWebhook,
+    database::schema::{versions as v, webhook_deliveries as wd, webhooks},
+};
 use uuid::Uuid;
 
 async fn subscribe(server: &TestServer, actor: &str) {

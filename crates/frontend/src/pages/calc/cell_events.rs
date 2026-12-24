@@ -162,13 +162,13 @@ pub(super) fn install(scope: &Scope, ed: Editor, save: Rc<dyn Fn()>) {
                         }
                         let cells = ed.selected();
                         ed.finish_edit(true);
-                        ed.book.revise(|b| {
-                            b.checkpoint();
-                            for (r, c) in cells {
-                                b.snapshot.cells.remove(&(ed.sheet.get(), r, c));
-                            }
-                        });
-                        ed.formula.revise(String::clear);
+                        let mut result = Ok(());
+                        ed.book
+                            .revise(|b| result = b.clear_cells(ed.sheet.get(), cells, false));
+                        match result {
+                            Ok(()) => ed.formula.revise(String::clear),
+                            Err(error) => ed.status.revise(|v| *v = error),
+                        }
                     }
                     _ => {
                         if name.chars().count() == 1 && ed.editing.get().is_some() {

@@ -8,6 +8,7 @@ license.workspace = true
 description = "Document processing engine for syntra"
 
 [dependencies]
+syntra-core = { path = "../core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

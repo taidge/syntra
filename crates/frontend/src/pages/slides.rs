@@ -202,10 +202,12 @@ fn add_default_animation(content: &mut serde_json::Value, slide: usize) -> bool 
     let Some(animations) = animations.as_array_mut() else {
         return false;
     };
-    animations.push(serde_json::json!({
-        "target_id":target, "effect":"Fade", "trigger":"OnClick",
-        "duration_ms":500, "delay_ms":0, "order":animations.len() as u32 + 1
-    }));
+    let Ok(id) = serde_json::from_value(target) else {
+        return false;
+    };
+    animations.push(serde_json::json!(
+        syntra_doc_engine::slides::Animation::fade(id, animations.len() as u32 + 1)
+    ));
     true
 }
 
@@ -1121,8 +1123,15 @@ fn collect_slide_objects(elements: &[Value], prefix: &str, result: &mut Vec<(Str
                 .unwrap_or_else(|| index.to_string())
         );
         if element["type"] == "Table" {
-            let cells = syntra_doc_engine::slides::table_render_cells(element);
-            collect_slide_objects(&cells, &key, result);
+            if let Err(error) = syntra_doc_engine::slides::render_table(element, |cell| {
+                result.push((
+                    format!("{key}-{}", cell["id"].as_str().unwrap_or_default()),
+                    cell,
+                ));
+                Ok(())
+            }) {
+                result.push((key, text_box(element["id"].clone(), &error, false)));
+            }
         } else if element["type"] == "Group" {
             collect_slide_objects(
                 element["elements"]
@@ -1142,6 +1151,14 @@ fn collect_slide_objects(elements: &[Value], prefix: &str, result: &mut Vec<(Str
 mod external_render_tests {
     use super::*;
     use base64::Engine;
+    #[test]
+    fn malformed_table_is_visible_with_the_shared_diagnostic() {
+        let table = json!({"type":"Table","id":"broken","cells":[]});
+        let error = syntra_doc_engine::slides::render_table(&table, |_| Ok(())).unwrap_err();
+        let mut result = vec![];
+        collect_slide_objects(&[table], "test", &mut result);
+        assert_eq!(result[0].1["content"][0]["text"], error);
+    }
     fn decode(source: String) -> String {
         String::from_utf8(
             base64::engine::general_purpose::STANDARD

@@ -1,6 +1,6 @@
-pub use crate::types::{DocumentType, NotificationType, RoomType, SharePermission, UserRole};
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
+pub use syntra_core::types::{DocumentType, NotificationType, RoomType, SharePermission, UserRole};
 
 // ---------------------------------------------------------------------------
 // User
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// A registered user of the syntra platform.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::users)]
+#[diesel(table_name = crate::database::schema::users)]
 pub struct User {
     pub id: String,
     pub username: String,
@@ -28,7 +28,7 @@ pub struct User {
 
 /// For inserting a new user.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::users)]
+#[diesel(table_name = crate::database::schema::users)]
 pub struct NewUser {
     pub id: String,
     pub username: String,
@@ -50,7 +50,7 @@ pub struct NewUser {
 
 /// A file or folder stored in the virtual filesystem.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable, QueryableByName)]
-#[diesel(table_name = crate::schema::files)]
+#[diesel(table_name = crate::database::schema::files)]
 pub struct File {
     pub id: String,
     pub name: String,
@@ -73,7 +73,7 @@ pub struct File {
 
 /// For inserting a new file.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::files)]
+#[diesel(table_name = crate::database::schema::files)]
 pub struct NewFile {
     pub id: String,
     pub name: String,
@@ -98,7 +98,7 @@ pub struct NewFile {
 
 /// A rich document backed by a JSON content tree.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::documents)]
+#[diesel(table_name = crate::database::schema::documents)]
 pub struct Document {
     pub id: String,
     /// The [`File`] entry that represents this document on disk
@@ -113,7 +113,7 @@ pub struct Document {
 
 /// For inserting a new document.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::documents)]
+#[diesel(table_name = crate::database::schema::documents)]
 pub struct NewDocument {
     pub id: String,
     pub file_id: String,
@@ -130,7 +130,7 @@ pub struct NewDocument {
 
 /// An immutable snapshot of a document at a specific point in time.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::versions)]
+#[diesel(table_name = crate::database::schema::versions)]
 pub struct Version {
     pub id: String,
     pub document_id: String,
@@ -144,7 +144,7 @@ pub struct Version {
 
 /// For inserting a new version.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::versions)]
+#[diesel(table_name = crate::database::schema::versions)]
 pub struct NewVersion {
     pub id: String,
     pub document_id: String,
@@ -162,7 +162,7 @@ pub struct NewVersion {
 /// A share record that grants access to a file (or folder) for another user
 /// or via a public link.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::shares)]
+#[diesel(table_name = crate::database::schema::shares)]
 pub struct Share {
     pub id: String,
     pub file_id: String,
@@ -180,7 +180,7 @@ pub struct Share {
 
 /// For inserting a new share.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::shares)]
+#[diesel(table_name = crate::database::schema::shares)]
 pub struct NewShare {
     pub id: String,
     pub file_id: String,
@@ -200,7 +200,7 @@ pub struct NewShare {
 
 /// A comment (or reply) attached to a document.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::comments)]
+#[diesel(table_name = crate::database::schema::comments)]
 pub struct Comment {
     pub id: String,
     pub document_id: String,
@@ -217,7 +217,7 @@ pub struct Comment {
 
 /// For inserting a new comment.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::comments)]
+#[diesel(table_name = crate::database::schema::comments)]
 pub struct NewComment {
     pub id: String,
     pub document_id: String,
@@ -236,7 +236,7 @@ pub struct NewComment {
 
 /// An in-app notification for a user.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::notifications)]
+#[diesel(table_name = crate::database::schema::notifications)]
 pub struct Notification {
     pub id: String,
     pub user_id: String,
@@ -251,7 +251,7 @@ pub struct Notification {
 
 /// For inserting a new notification.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::notifications)]
+#[diesel(table_name = crate::database::schema::notifications)]
 pub struct NewNotification {
     pub id: String,
     pub user_id: String,
@@ -269,7 +269,7 @@ pub struct NewNotification {
 
 /// An audit log entry recording a user action.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::activity_logs)]
+#[diesel(table_name = crate::database::schema::activity_logs)]
 pub struct ActivityLog {
     pub id: String,
     pub user_id: String,
@@ -287,7 +287,7 @@ pub struct ActivityLog {
 
 /// For inserting a new activity log entry.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::activity_logs)]
+#[diesel(table_name = crate::database::schema::activity_logs)]
 pub struct NewActivityLog {
     pub id: String,
     pub user_id: String,
@@ -305,7 +305,7 @@ pub struct NewActivityLog {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::rooms)]
+#[diesel(table_name = crate::database::schema::rooms)]
 pub struct Room {
     pub id: String,
     pub name: String,
@@ -323,7 +323,7 @@ pub struct Room {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::rooms)]
+#[diesel(table_name = crate::database::schema::rooms)]
 pub struct NewRoom {
     pub id: String,
     pub name: String,
@@ -341,7 +341,7 @@ pub struct NewRoom {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::room_members)]
+#[diesel(table_name = crate::database::schema::room_members)]
 pub struct RoomMember {
     pub id: String,
     pub room_id: String,
@@ -351,7 +351,7 @@ pub struct RoomMember {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::room_members)]
+#[diesel(table_name = crate::database::schema::room_members)]
 pub struct NewRoomMember {
     pub id: String,
     pub room_id: String,
@@ -365,7 +365,7 @@ pub struct NewRoomMember {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::groups)]
+#[diesel(table_name = crate::database::schema::groups)]
 pub struct Group {
     pub id: String,
     pub name: String,
@@ -376,7 +376,7 @@ pub struct Group {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::groups)]
+#[diesel(table_name = crate::database::schema::groups)]
 pub struct NewGroup {
     pub id: String,
     pub name: String,
@@ -387,7 +387,7 @@ pub struct NewGroup {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::group_members)]
+#[diesel(table_name = crate::database::schema::group_members)]
 pub struct GroupMember {
     pub id: String,
     pub group_id: String,
@@ -396,7 +396,7 @@ pub struct GroupMember {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::group_members)]
+#[diesel(table_name = crate::database::schema::group_members)]
 pub struct NewGroupMember {
     pub id: String,
     pub group_id: String,
@@ -409,7 +409,7 @@ pub struct NewGroupMember {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::tags)]
+#[diesel(table_name = crate::database::schema::tags)]
 pub struct Tag {
     pub id: String,
     pub name: String,
@@ -419,7 +419,7 @@ pub struct Tag {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::tags)]
+#[diesel(table_name = crate::database::schema::tags)]
 pub struct NewTag {
     pub id: String,
     pub name: String,
@@ -429,7 +429,7 @@ pub struct NewTag {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::file_tags)]
+#[diesel(table_name = crate::database::schema::file_tags)]
 pub struct FileTag {
     pub id: String,
     pub file_id: String,
@@ -438,7 +438,7 @@ pub struct FileTag {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::file_tags)]
+#[diesel(table_name = crate::database::schema::file_tags)]
 pub struct NewFileTag {
     pub id: String,
     pub file_id: String,
@@ -451,7 +451,7 @@ pub struct NewFileTag {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::favorites)]
+#[diesel(table_name = crate::database::schema::favorites)]
 pub struct Favorite {
     pub id: String,
     pub user_id: String,
@@ -460,7 +460,7 @@ pub struct Favorite {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::favorites)]
+#[diesel(table_name = crate::database::schema::favorites)]
 pub struct NewFavorite {
     pub id: String,
     pub user_id: String,
@@ -473,7 +473,7 @@ pub struct NewFavorite {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::recent_files)]
+#[diesel(table_name = crate::database::schema::recent_files)]
 pub struct RecentFile {
     pub id: String,
     pub user_id: String,
@@ -482,7 +482,7 @@ pub struct RecentFile {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::recent_files)]
+#[diesel(table_name = crate::database::schema::recent_files)]
 pub struct NewRecentFile {
     pub id: String,
     pub user_id: String,
@@ -495,7 +495,7 @@ pub struct NewRecentFile {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::sessions)]
+#[diesel(table_name = crate::database::schema::sessions)]
 pub struct Session {
     pub id: String,
     pub user_id: String,
@@ -509,7 +509,7 @@ pub struct Session {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::sessions)]
+#[diesel(table_name = crate::database::schema::sessions)]
 pub struct NewSession {
     pub id: String,
     pub user_id: String,
@@ -527,7 +527,7 @@ pub struct NewSession {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::totp_secrets)]
+#[diesel(table_name = crate::database::schema::totp_secrets)]
 pub struct TotpSecret {
     pub id: String,
     pub user_id: String,
@@ -539,7 +539,7 @@ pub struct TotpSecret {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::totp_secrets)]
+#[diesel(table_name = crate::database::schema::totp_secrets)]
 pub struct NewTotpSecret {
     pub id: String,
     pub user_id: String,
@@ -555,7 +555,7 @@ pub struct NewTotpSecret {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::password_policies)]
+#[diesel(table_name = crate::database::schema::password_policies)]
 pub struct PasswordPolicy {
     pub id: String,
     pub min_length: i32,
@@ -569,7 +569,7 @@ pub struct PasswordPolicy {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::password_policies)]
+#[diesel(table_name = crate::database::schema::password_policies)]
 pub struct NewPasswordPolicy {
     pub id: String,
     pub min_length: i32,
@@ -587,7 +587,7 @@ pub struct NewPasswordPolicy {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::ip_restrictions)]
+#[diesel(table_name = crate::database::schema::ip_restrictions)]
 pub struct IpRestriction {
     pub id: String,
     pub ip_range: String,
@@ -598,7 +598,7 @@ pub struct IpRestriction {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::ip_restrictions)]
+#[diesel(table_name = crate::database::schema::ip_restrictions)]
 pub struct NewIpRestriction {
     pub id: String,
     pub ip_range: String,
@@ -613,7 +613,7 @@ pub struct NewIpRestriction {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::webhooks)]
+#[diesel(table_name = crate::database::schema::webhooks)]
 pub struct Webhook {
     pub id: String,
     pub name: String,
@@ -627,7 +627,7 @@ pub struct Webhook {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::webhooks)]
+#[diesel(table_name = crate::database::schema::webhooks)]
 pub struct NewWebhook {
     pub id: String,
     pub name: String,
@@ -641,7 +641,7 @@ pub struct NewWebhook {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::webhook_deliveries)]
+#[diesel(table_name = crate::database::schema::webhook_deliveries)]
 pub struct WebhookDelivery {
     pub id: String,
     pub webhook_id: String,
@@ -654,7 +654,7 @@ pub struct WebhookDelivery {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::webhook_deliveries)]
+#[diesel(table_name = crate::database::schema::webhook_deliveries)]
 pub struct NewWebhookDelivery {
     pub id: String,
     pub webhook_id: String,
@@ -671,7 +671,7 @@ pub struct NewWebhookDelivery {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::branding_settings)]
+#[diesel(table_name = crate::database::schema::branding_settings)]
 pub struct BrandingSettings {
     pub id: String,
     pub logo_url: Option<String>,
@@ -684,7 +684,7 @@ pub struct BrandingSettings {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::branding_settings)]
+#[diesel(table_name = crate::database::schema::branding_settings)]
 pub struct NewBrandingSettings {
     pub id: String,
     pub logo_url: Option<String>,
@@ -701,7 +701,7 @@ pub struct NewBrandingSettings {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::smtp_settings)]
+#[diesel(table_name = crate::database::schema::smtp_settings)]
 pub struct SmtpSettings {
     pub id: String,
     pub host: String,
@@ -716,7 +716,7 @@ pub struct SmtpSettings {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::smtp_settings)]
+#[diesel(table_name = crate::database::schema::smtp_settings)]
 pub struct NewSmtpSettings {
     pub id: String,
     pub host: String,
@@ -735,7 +735,7 @@ pub struct NewSmtpSettings {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::templates)]
+#[diesel(table_name = crate::database::schema::templates)]
 pub struct Template {
     pub id: String,
     pub name: String,
@@ -750,7 +750,7 @@ pub struct Template {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::templates)]
+#[diesel(table_name = crate::database::schema::templates)]
 pub struct NewTemplate {
     pub id: String,
     pub name: String,
@@ -769,7 +769,7 @@ pub struct NewTemplate {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::invitations)]
+#[diesel(table_name = crate::database::schema::invitations)]
 pub struct Invitation {
     pub id: String,
     pub email: String,
@@ -784,7 +784,7 @@ pub struct Invitation {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::invitations)]
+#[diesel(table_name = crate::database::schema::invitations)]
 pub struct NewInvitation {
     pub id: String,
     pub email: String,
@@ -803,7 +803,7 @@ pub struct NewInvitation {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::upload_sessions)]
+#[diesel(table_name = crate::database::schema::upload_sessions)]
 pub struct UploadSession {
     pub id: String,
     pub user_id: String,
@@ -820,7 +820,7 @@ pub struct UploadSession {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::upload_sessions)]
+#[diesel(table_name = crate::database::schema::upload_sessions)]
 pub struct NewUploadSession {
     pub id: String,
     pub user_id: String,
@@ -841,7 +841,7 @@ pub struct NewUploadSession {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::file_locks)]
+#[diesel(table_name = crate::database::schema::file_locks)]
 pub struct FileLock {
     pub id: String,
     pub file_id: String,
@@ -853,7 +853,7 @@ pub struct FileLock {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::file_locks)]
+#[diesel(table_name = crate::database::schema::file_locks)]
 pub struct NewFileLock {
     pub id: String,
     pub file_id: String,
@@ -869,7 +869,7 @@ pub struct NewFileLock {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::user_presence)]
+#[diesel(table_name = crate::database::schema::user_presence)]
 pub struct UserPresence {
     pub id: String,
     pub document_id: String,
@@ -882,7 +882,7 @@ pub struct UserPresence {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::user_presence)]
+#[diesel(table_name = crate::database::schema::user_presence)]
 pub struct NewUserPresence {
     pub id: String,
     pub document_id: String,
@@ -899,7 +899,7 @@ pub struct NewUserPresence {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::user_settings)]
+#[diesel(table_name = crate::database::schema::user_settings)]
 pub struct UserSetting {
     pub id: String,
     pub user_id: String,
@@ -909,7 +909,7 @@ pub struct UserSetting {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::user_settings)]
+#[diesel(table_name = crate::database::schema::user_settings)]
 pub struct NewUserSetting {
     pub id: String,
     pub user_id: String,
@@ -923,7 +923,7 @@ pub struct NewUserSetting {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::watermark_settings)]
+#[diesel(table_name = crate::database::schema::watermark_settings)]
 pub struct WatermarkSettings {
     pub id: String,
     pub text: Option<String>,
@@ -936,7 +936,7 @@ pub struct WatermarkSettings {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::watermark_settings)]
+#[diesel(table_name = crate::database::schema::watermark_settings)]
 pub struct NewWatermarkSettings {
     pub id: String,
     pub text: Option<String>,
@@ -953,7 +953,7 @@ pub struct NewWatermarkSettings {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::client_logs)]
+#[diesel(table_name = crate::database::schema::client_logs)]
 pub struct ClientLog {
     pub id: String,
     pub user_id: Option<String>,
@@ -967,7 +967,7 @@ pub struct ClientLog {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::client_logs)]
+#[diesel(table_name = crate::database::schema::client_logs)]
 pub struct NewClientLog {
     pub id: String,
     pub user_id: Option<String>,
@@ -984,27 +984,14 @@ pub struct NewClientLog {
 // ConversionJob
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::conversion_jobs)]
+#[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable, Insertable)]
+#[diesel(table_name = crate::database::schema::conversion_jobs)]
 pub struct ConversionJob {
     pub id: String,
     pub user_id: String,
     pub source_file_id: String,
     pub target_format: String,
-    pub status: String,
-    pub output_path: Option<String>,
-    pub error_message: Option<String>,
-    pub created_at: String,
-    pub completed_at: Option<String>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::conversion_jobs)]
-pub struct NewConversionJob {
-    pub id: String,
-    pub user_id: String,
-    pub source_file_id: String,
-    pub target_format: String,
+    pub sheet_id: Option<String>,
     pub status: String,
     pub output_path: Option<String>,
     pub error_message: Option<String>,
@@ -1017,7 +1004,7 @@ pub struct NewConversionJob {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::password_reset_tokens)]
+#[diesel(table_name = crate::database::schema::password_reset_tokens)]
 pub struct PasswordResetToken {
     pub id: String,
     pub user_id: String,
@@ -1028,7 +1015,7 @@ pub struct PasswordResetToken {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::password_reset_tokens)]
+#[diesel(table_name = crate::database::schema::password_reset_tokens)]
 pub struct NewPasswordResetToken {
     pub id: String,
     pub user_id: String,
@@ -1043,7 +1030,7 @@ pub struct NewPasswordResetToken {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::notification_preferences)]
+#[diesel(table_name = crate::database::schema::notification_preferences)]
 pub struct NotificationPreference {
     pub id: String,
     pub user_id: String,
@@ -1052,7 +1039,7 @@ pub struct NotificationPreference {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::notification_preferences)]
+#[diesel(table_name = crate::database::schema::notification_preferences)]
 pub struct NewNotificationPreference {
     pub id: String,
     pub user_id: String,
@@ -1065,7 +1052,7 @@ pub struct NewNotificationPreference {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::operation_log)]
+#[diesel(table_name = crate::database::schema::operation_log)]
 pub struct OperationLogEntry {
     pub id: String,
     pub document_id: String,
@@ -1077,7 +1064,7 @@ pub struct OperationLogEntry {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::operation_log)]
+#[diesel(table_name = crate::database::schema::operation_log)]
 pub struct NewOperationLogEntry {
     pub id: String,
     pub document_id: String,
@@ -1093,7 +1080,7 @@ pub struct NewOperationLogEntry {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::api_keys)]
+#[diesel(table_name = crate::database::schema::api_keys)]
 pub struct ApiKey {
     pub id: String,
     pub user_id: String,
@@ -1108,7 +1095,7 @@ pub struct ApiKey {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::api_keys)]
+#[diesel(table_name = crate::database::schema::api_keys)]
 pub struct NewApiKey {
     pub id: String,
     pub user_id: String,
@@ -1127,7 +1114,7 @@ pub struct NewApiKey {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::login_attempts)]
+#[diesel(table_name = crate::database::schema::login_attempts)]
 pub struct LoginAttempt {
     pub id: String,
     pub ip_address: String,
@@ -1137,7 +1124,7 @@ pub struct LoginAttempt {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::login_attempts)]
+#[diesel(table_name = crate::database::schema::login_attempts)]
 pub struct NewLoginAttempt {
     pub id: String,
     pub ip_address: String,
@@ -1151,7 +1138,7 @@ pub struct NewLoginAttempt {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::file_versions)]
+#[diesel(table_name = crate::database::schema::file_versions)]
 pub struct FileVersion {
     pub id: String,
     pub file_id: String,
@@ -1163,7 +1150,7 @@ pub struct FileVersion {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::file_versions)]
+#[diesel(table_name = crate::database::schema::file_versions)]
 pub struct NewFileVersion {
     pub id: String,
     pub file_id: String,
@@ -1179,7 +1166,7 @@ pub struct NewFileVersion {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::file_properties)]
+#[diesel(table_name = crate::database::schema::file_properties)]
 pub struct FileProperty {
     pub id: String,
     pub file_id: String,
@@ -1188,7 +1175,7 @@ pub struct FileProperty {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::file_properties)]
+#[diesel(table_name = crate::database::schema::file_properties)]
 pub struct NewFileProperty {
     pub id: String,
     pub file_id: String,
@@ -1201,7 +1188,7 @@ pub struct NewFileProperty {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::file_read_status)]
+#[diesel(table_name = crate::database::schema::file_read_status)]
 pub struct FileReadStatus {
     pub id: String,
     pub user_id: String,
@@ -1210,7 +1197,7 @@ pub struct FileReadStatus {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::file_read_status)]
+#[diesel(table_name = crate::database::schema::file_read_status)]
 pub struct NewFileReadStatus {
     pub id: String,
     pub user_id: String,
@@ -1223,7 +1210,7 @@ pub struct NewFileReadStatus {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::document_signatures)]
+#[diesel(table_name = crate::database::schema::document_signatures)]
 pub struct DocumentSignature {
     pub id: String,
     pub document_id: String,
@@ -1235,7 +1222,7 @@ pub struct DocumentSignature {
 }
 
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::document_signatures)]
+#[diesel(table_name = crate::database::schema::document_signatures)]
 pub struct NewDocumentSignature {
     pub id: String,
     pub document_id: String,
@@ -1252,7 +1239,7 @@ pub struct NewDocumentSignature {
 
 /// A tenant in the multi-tenant system.
 #[derive(Debug, Clone, Serialize, Deserialize, Queryable, Selectable)]
-#[diesel(table_name = crate::schema::tenants)]
+#[diesel(table_name = crate::database::schema::tenants)]
 pub struct Tenant {
     pub id: String,
     pub name: String,
@@ -1269,7 +1256,7 @@ pub struct Tenant {
 
 /// For inserting a new tenant.
 #[derive(Debug, Insertable)]
-#[diesel(table_name = crate::schema::tenants)]
+#[diesel(table_name = crate::database::schema::tenants)]
 pub struct NewTenant {
     pub id: String,
     pub name: String,

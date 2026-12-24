@@ -4,13 +4,13 @@
 //! No SQL formatting, extra SQL, business IDs or allocation payloads are read.
 //! SQL callbacks copy into bounded slots; only the pool monitor emits logs.
 use super::memory;
+use crate::error::AppError;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed},
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use syntra_core::error::AppError;
 
 /// Intent is supplied by known call sites, never inferred from SQL text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,7 +732,7 @@ impl Drop for GcWorkerObservation {
 }
 
 pub(crate) fn database_cause(error: &AppError) -> &'static str {
-    use syntra_core::error::DatabaseCause::*;
+    use crate::database::diagnostics::DatabaseCause::*;
     let AppError::Database(failure) = error else {
         return "internal_failure";
     };
@@ -1342,14 +1342,16 @@ mod tests {
                 result.unwrap();
             }
         });
-        let storage =
-            crate::services::StorageBackend::S3(crate::services::s3_storage::S3Storage::new(
+        let storage = crate::services::StorageBackend::S3(
+            crate::services::s3_storage::S3Storage::new(
                 "private_bucket_sentinel",
                 "test",
                 "private_access_sentinel",
                 "private_secret_sentinel",
                 &endpoint,
-            ));
+            )
+            .without_proxy_for_tests(),
+        );
         let gc_db = database.clone();
         let worker = tokio::spawn(async move {
             crate::services::persistence::drain_storage_gc(&gc_db, &storage).await

@@ -163,7 +163,7 @@ fn sparse_xlsx_visits_only_occupied_cells_and_writes_real_styles() {
         assert_eq!(
             stats,
             XlsxExportStats {
-                native_snapshot_cell_visits: 1,
+                model_budget_cell_visits: 1,
                 coordinate_cell_visits: 1,
                 shared_string_cell_visits: 1,
                 style_cell_visits: 1,
@@ -211,7 +211,7 @@ fn xlsx_cell_counts_include_stored_empty_cells_and_all_sheets() {
     book.sheets.push(Sheet::new("Second".into()));
     book.sheets[1].set_cell(1_048_575, 16_383, CellValue::Text("edge".into()));
     let (bytes, stats) = workbook_to_xlsx_with_stats(&book).unwrap();
-    assert_eq!(stats.native_snapshot_cell_visits, 2);
+    assert_eq!(stats.model_budget_cell_visits, 2);
     assert_eq!(stats.coordinate_cell_visits, 2);
     assert_eq!(stats.shared_string_cell_visits, 2);
     assert_eq!(stats.style_cell_visits, 2);

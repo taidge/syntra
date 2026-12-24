@@ -6,11 +6,11 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{File, NewShare, SharePermission};
+use crate::database::schema::files::dsl as f;
+use crate::database::schema::shares::dsl as s;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, CreateShareRequest, ShareResponse};
-use syntra_core::error::AppError;
-use syntra_core::models::{File, NewShare, SharePermission};
-use syntra_core::schema::files::dsl as f;
-use syntra_core::schema::shares::dsl as s;
 
 use crate::handlers::access::authorize_namespace;
 use crate::middleware::auth::get_user_id;
@@ -154,7 +154,7 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
         return;
     }
     if let Some(group) = body.shared_with_group_id {
-        use syntra_core::schema::groups::dsl as g;
+        use crate::database::schema::groups::dsl as g;
         let owner = match g::groups
             .find(group.to_string())
             .select(g::created_by)
@@ -242,13 +242,13 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
             if let Some(target) = body.shared_with_user_id.map(|u| u.to_string())
                 && target != uid
             {
-                let from_username = syntra_core::schema::users::dsl::users
-                    .filter(syntra_core::schema::users::dsl::id.eq(&uid))
-                    .select(syntra_core::schema::users::dsl::username)
+                let from_username = crate::database::schema::users::dsl::users
+                    .filter(crate::database::schema::users::dsl::id.eq(&uid))
+                    .select(crate::database::schema::users::dsl::username)
                     .first::<String>(&mut conn)
                     .await
                     .unwrap_or_else(|_| "Someone".to_string());
-                use syntra_core::schema::documents::dsl as d;
+                use crate::database::schema::documents::dsl as d;
                 let document_id = d::documents
                     .filter(d::file_id.eq(&file.id))
                     .select(d::id)
@@ -364,7 +364,7 @@ pub async fn get_share(req: &mut Request, depot: &mut Depot, res: &mut Response)
                 file_id: fid.parse().unwrap_or_default(),
                 shared_by_user_id: sby.parse().unwrap_or_default(),
                 shared_with_user_id: sw.as_deref().and_then(|v| v.parse().ok()),
-                permission: SharePermission::parse_lossy(&perm),
+                permission: require_stored!(res, SharePermission, &perm, &sid),
                 public_token: pt,
                 expires_at: exp
                     .as_deref()
@@ -637,26 +637,24 @@ pub async fn list_file_shares(req: &mut Request, depot: &mut Depot, res: &mut Re
         .await
     {
         Ok(rows) => {
-            let share_list: Vec<ShareResponse> = rows
-                .into_iter()
-                .map(
-                    |(sid, fid, sby, sw, perm, pt, exp, cat, swg, pwh)| ShareResponse {
-                        id: sid.parse().unwrap_or_default(),
-                        file_id: fid.parse().unwrap_or_default(),
-                        shared_by_user_id: sby.parse().unwrap_or_default(),
-                        shared_with_user_id: sw.as_deref().and_then(|v| v.parse().ok()),
-                        permission: SharePermission::parse_lossy(&perm),
-                        public_token: pt,
-                        expires_at: exp
-                            .as_deref()
-                            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                            .map(|d| d.with_timezone(&Utc)),
-                        created_at: cat.parse().unwrap_or_else(|_| Utc::now()),
-                        shared_with_group_id: swg.as_deref().and_then(|v| v.parse().ok()),
-                        is_password_protected: pwh.is_some(),
-                    },
-                )
-                .collect();
+            let mut share_list = Vec::with_capacity(rows.len());
+            for (sid, fid, sby, sw, perm, pt, exp, cat, swg, pwh) in rows {
+                share_list.push(ShareResponse {
+                    id: sid.parse().unwrap_or_default(),
+                    file_id: fid.parse().unwrap_or_default(),
+                    shared_by_user_id: sby.parse().unwrap_or_default(),
+                    shared_with_user_id: sw.as_deref().and_then(|v| v.parse().ok()),
+                    permission: require_stored!(res, SharePermission, &perm, &sid),
+                    public_token: pt,
+                    expires_at: exp
+                        .as_deref()
+                        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                        .map(|d| d.with_timezone(&Utc)),
+                    created_at: cat.parse().unwrap_or_else(|_| Utc::now()),
+                    shared_with_group_id: swg.as_deref().and_then(|v| v.parse().ok()),
+                    is_password_protected: pwh.is_some(),
+                });
+            }
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(share_list)));
         }
@@ -726,6 +724,7 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
         }
     };
 
+    let permission = require_stored!(res, SharePermission, &permission, &file_id);
     // Reject expired shares.
     if expires_at.as_deref().is_some_and(|expiry| {
         chrono::DateTime::parse_from_rfc3339(expiry)
@@ -780,7 +779,7 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
     };
 
     // A public link must not outlive its creator's authority over room content.
-    let role = if permission == "admin" {
+    let role = if permission == SharePermission::Admin {
         "admin"
     } else {
         "editor"

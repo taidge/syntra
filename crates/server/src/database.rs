@@ -10,6 +10,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::{config::DatabaseConfig, error::AppError};
 use anyhow::Context;
 use deadpool::managed::{Object, Pool};
 use diesel::connection::{
@@ -23,10 +24,13 @@ use diesel_async::pooled_connection::{
 use diesel_async::sync_connection_wrapper::{SpawnBlocking, SyncConnectionWrapper};
 use futures_util::future::BoxFuture;
 use horme::GetConnection;
-use syntra_core::{config::DatabaseConfig, error::AppError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+pub mod diagnostics;
 mod memory;
+pub mod models;
+pub mod schema;
+
 mod search_excerpt;
 pub(crate) mod telemetry;
 mod worker;
@@ -46,6 +50,12 @@ use telemetry::{
 pub type DbConnection = SyncConnectionWrapper<SqliteConnection, SqliteRuntime>;
 
 type BoxError = Box<dyn StdError + Send + Sync>;
+
+pub fn document_type(value: &str) -> Result<syntra_core::types::DocumentType, AppError> {
+    value.parse().map_err(|error| {
+        AppError::database(error).with_database_context("Invalid stored document type")
+    })
+}
 
 fn failure(message: impl Into<String>) -> Error {
     Error::QueryBuilderError(Box::new(std::io::Error::other(message.into())))
@@ -130,7 +140,7 @@ impl Instrumentation for SqliteObservation {
             }
             InstrumentationEvent::FinishQuery { error, .. } => {
                 let elapsed = self.query_started.take().map(|started| started.elapsed());
-                let app_error = error.map(|error| AppError::database(error.to_string()));
+                let app_error = error.map(|error| AppError::observed(error));
                 let error_cause = app_error.as_ref().map(telemetry::database_cause);
                 observe_statement(|observation, operation| {
                     if let Some(elapsed) = elapsed {
@@ -302,14 +312,14 @@ impl SpawnBlocking for SqliteRuntime {
             let result = tokio::time::timeout(timeout, worker)
                 .await
                 .map_err(|_| -> BoxError {
-                    const TIMEOUT: &str = "database operation timed out; cleanup remains admitted";
+                    let timeout = diagnostics::DatabaseCause::OperationTimeout;
                     if let Some(observation) = observation {
-                        observation.record_pressure(&AppError::Database(TIMEOUT.into()));
+                        observation.record_pressure(&AppError::database(timeout));
                         if let Some(operation) = operation {
                             observation.record_operation_timeout(&operation);
                         }
                     }
-                    Box::new(std::io::Error::other(TIMEOUT))
+                    Box::new(diagnostics::WorkerTimeout)
                 })?;
             result.map_err(|error| -> BoxError { Box::new(error) })?
         })
@@ -807,12 +817,10 @@ impl Database {
         startup: Option<Arc<StartupCheckoutProgress>>,
     ) -> horme::Result<DatabaseLease> {
         self.0.telemetry.ensure_monitor();
-        let permit = self
-            .0
-            .admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| horme::Error::from(failure("database admission capacity exceeded")))?;
+        let permit =
+            self.0.admission.clone().try_acquire_owned().map_err(|_| {
+                horme::Error::Acquire(Box::new(diagnostics::DatabaseCause::Capacity))
+            })?;
         self.0.admitted.fetch_add(1, Ordering::Relaxed);
         let admission = Arc::new(Admission {
             _permit: permit,
@@ -840,7 +848,9 @@ impl Database {
         });
         tokio::time::timeout(timeout, checkout)
             .await
-            .map_err(|_| horme::Error::from(failure("database checkout timed out")))?
+            .map_err(|_| {
+                horme::Error::Acquire(Box::new(diagnostics::DatabaseCause::CheckoutTimeout))
+            })?
             .map_err(|error| {
                 horme::Error::from(failure(format!("database checkout task failed: {error}")))
             })?
@@ -870,7 +880,7 @@ impl GetConnection for Database {
                     .fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
-                observation.record_pressure(&AppError::database(error.to_string()));
+                observation.record_pressure(&AppError::observed(error));
             }
         }
         result

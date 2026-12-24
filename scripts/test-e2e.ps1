@@ -25,7 +25,7 @@ try {
     }
     if (-not (Test-Path -LiteralPath $binary)) { throw "Missing server: $binary" }
     $web = Join-Path $metadata.target_directory 'syntra-web'
-    if (-not (Test-Path -LiteralPath (Join-Path $web 'assets/syntra_frontend_bg.wasm'))) { throw 'Build browser assets before E2E' }
+    if ($Project -ne 'api-tests' -and -not (Test-Path -LiteralPath (Join-Path $web 'assets/syntra_frontend_bg.wasm'))) { throw 'Build browser assets before E2E' }
     $instance = Join-Path $metadata.target_directory ("e2e-instance-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $instance | Out-Null
     $instanceBinary = Join-Path $instance "syntra-server$extension"

@@ -3,10 +3,10 @@ use diesel::prelude::*;
 use horme::RunQueryDsl;
 use salvo::prelude::*;
 
+use crate::database::models::NotificationType;
+use crate::database::schema::notifications::dsl as n;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, NotificationResponse};
-use syntra_core::error::AppError;
-use syntra_core::models::NotificationType;
-use syntra_core::schema::notifications::dsl as n;
 
 use crate::middleware::auth::get_user_id;
 
@@ -61,20 +61,18 @@ pub async fn list_notifications(depot: &mut Depot, res: &mut Response) {
         .await
     {
         Ok(rows) => {
-            let notifs: Vec<NotificationResponse> = rows
-                .into_iter()
-                .map(
-                    |(nid, ntype, ntitle, nmsg, nlink, nread, ncat)| NotificationResponse {
-                        id: nid.parse().unwrap_or_default(),
-                        notification_type: NotificationType::parse_lossy(&ntype),
-                        title: ntitle,
-                        message: nmsg.unwrap_or_default(),
-                        link: nlink,
-                        is_read: nread,
-                        created_at: ncat.parse().unwrap_or_else(|_| Utc::now()),
-                    },
-                )
-                .collect();
+            let mut notifs = Vec::with_capacity(rows.len());
+            for (nid, ntype, ntitle, nmsg, nlink, nread, ncat) in rows {
+                notifs.push(NotificationResponse {
+                    id: nid.parse().unwrap_or_default(),
+                    notification_type: require_stored!(res, NotificationType, &ntype, &nid),
+                    title: ntitle,
+                    message: nmsg.unwrap_or_default(),
+                    link: nlink,
+                    is_read: nread,
+                    created_at: ncat.parse().unwrap_or_else(|_| Utc::now()),
+                });
+            }
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(notifs)));
         }

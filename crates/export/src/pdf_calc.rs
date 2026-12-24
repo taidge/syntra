@@ -204,13 +204,27 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
                     let source_row = merged.map_or(row, |r| r.start.row);
                     let cell = sheet.get_cell(source_row, column);
                     let mut format = sheet.effective_format(source_row, column);
-                    let display = cell
-                        .map(|c| format_cell_value(&c.value, c.format.number_format.as_deref()));
+                    let display = cell.map(|c| {
+                        format_cell_in_system(
+                            &c.value,
+                            c.format.number_format.as_deref(),
+                            workbook.metadata.date1904,
+                        )
+                    });
                     if let Some(color) = display.as_ref().and_then(|d| d.color.clone()) {
                         format.text_color = Some(color);
                     }
+                    let iso_display;
                     let (short_date, text) = match cell {
                         Some(c) if reader && c.format.localized_short_date => match &c.value {
+                            CellValue::Number(_) => {
+                                iso_display = format_cell_in_system(
+                                    &c.value,
+                                    Some("yyyy-mm-dd"),
+                                    workbook.metadata.date1904,
+                                );
+                                (" data-short-date", iso_display.text.as_str())
+                            }
                             CellValue::Date(iso) => {
                                 (" data-short-date", iso.split('T').next().unwrap_or(iso))
                             }
@@ -273,7 +287,7 @@ pub(super) fn render(content: &Value, reader: bool) -> Result<PrintDocument, Str
                     continue;
                 }
                 let y = y - page_top;
-                let data = chart_data(sheet, chart)?;
+                let data = chart_data(sheet, chart, workbook.metadata.date1904)?;
                 let value = serde_json::json!({"chart_type":chart.chart_type,"data":data,"title":chart.title});
                 body.push_str(&format!("<svg class=\"sheet-drawing sheet-chart\" aria-label=\"{}\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" style=\"left:{x}px;top:{y}px;width:{w}px;height:{h}px\"><rect class=\"worksheet-chart-background\" width=\"{w}\" height=\"{h}\" fill=\"#FFFFFF\"/>{}</svg>",escape(&chart.title),canvas::chart_svg(&value,0.,0.,w,h)?));
             }
@@ -347,11 +361,10 @@ fn cell_style(format: &CellFormat) -> String {
     result
 }
 
-fn display(cell: &Cell) -> String {
-    format_cell_value(&cell.value, cell.format.number_format.as_deref()).text
-}
-
-fn chart_data(sheet: &Sheet, chart: &SheetChart) -> Result<ChartData, String> {
+fn chart_data(sheet: &Sheet, chart: &SheetChart, date1904: bool) -> Result<ChartData, String> {
+    let display = |cell: &Cell| {
+        format_cell_in_system(&cell.value, cell.format.number_format.as_deref(), date1904).text
+    };
     let mut data = chart.cached_data.clone().unwrap_or_else(|| ChartData {
         presentation: None,
         labels: Vec::new(),
@@ -502,7 +515,7 @@ mod tests {
                 label_end: Some(CellRef::new(0, 0)),
             }],
         };
-        let data = chart_data(sheet, &chart).unwrap();
+        let data = chart_data(sheet, &chart, false).unwrap();
         assert_eq!(data.labels, vec!["Fresh label"]);
         assert_eq!(data.datasets[0].values, vec![42.]);
     }

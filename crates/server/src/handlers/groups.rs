@@ -5,15 +5,15 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{Group, NewGroup, NewGroupMember};
+use crate::database::schema::group_members::dsl as gm;
+use crate::database::schema::groups::dsl as g;
+use crate::database::schema::users::dsl as u;
+use crate::error::AppError;
 use syntra_core::dto::{
     AddGroupMemberRequest, ApiResponse, CreateGroupRequest, GroupMemberResponse, GroupResponse,
     UpdateGroupRequest,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{Group, NewGroup, NewGroupMember};
-use syntra_core::schema::group_members::dsl as gm;
-use syntra_core::schema::groups::dsl as g;
-use syntra_core::schema::users::dsl as u;
 
 use crate::middleware::auth::get_user_id;
 
@@ -401,7 +401,7 @@ pub async fn delete_group(req: &mut Request, depot: &mut Depot, res: &mut Respon
     };
 
     let deletion: Result<usize, AppError> = horme::transaction(&mut conn, async |conn| {
-        use syntra_core::schema::shares::dsl as shares;
+        use crate::database::schema::shares::dsl as shares;
         let owned_group = g::groups
             .filter(g::id.eq(&group_id_param))
             .filter(g::created_by.eq(&uid))

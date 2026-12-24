@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use syntra_doc_engine::{CellRef, CellValue, Sheet};
 
-use super::{
-    CalcSnapshot, CalculatedCells, CellKey, HashMap, cell_input_text, workbook_cell_entries,
-};
+use super::{CalcSnapshot, CalculatedCells, CellKey, cell_input_text, grid::Native};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct CalculationCell {
@@ -39,8 +37,7 @@ pub(super) struct CalculationInput(Vec<CalculationSheet>);
 pub(super) type FormulaResults = Vec<(CellKey, CellValue)>;
 
 impl CalculationInput {
-    pub(super) fn from_workbook(snapshot: &CalcSnapshot, content: &serde_json::Value) -> Self {
-        let originals: HashMap<_, _> = workbook_cell_entries(content).collect();
+    pub(super) fn from_workbook(snapshot: &CalcSnapshot, content: &Native) -> Self {
         let mut sheets: Vec<_> = snapshot
             .sheets
             .iter()
@@ -56,13 +53,13 @@ impl CalculationInput {
         let styled = snapshot
             .styles
             .keys()
-            .filter(|key| !snapshot.cells.contains_key(*key))
+            .filter(|key| !snapshot.cells.contains_key(key))
             .map(|key| (key, ""));
-        for (&(si, row, col), text) in cells.chain(styled) {
+        for ((si, row, col), text) in cells.chain(styled) {
             let Some(sheet) = sheets.get_mut(si) else {
                 continue;
             };
-            let mut cell = match originals.get(&(si, row, col)).copied() {
+            let mut cell = match content.records.get(&(si, row, col)).map(|v| v.as_ref()) {
                 Some(original) if cell_input_text(original) == text => {
                     CalculationCell::deserialize(original).unwrap_or_else(|_| CalculationCell {
                         value: CellValue::Error(
@@ -95,16 +92,8 @@ impl CalculationInput {
             .collect()
     }
 
-    pub(super) fn calculate(self, mut remaining: usize) -> Option<FormulaResults> {
-        if !self
-            .0
-            .iter()
-            .any(|sheet| sheet.cells.iter().any(|(_, cell)| cell.formula.is_some()))
-        {
-            return Some(Vec::new());
-        }
-        let mut sheets: Vec<_> = self
-            .0
+    fn into_sheets(self) -> Vec<Sheet> {
+        self.0
             .into_iter()
             .map(|source| {
                 let mut sheet = Sheet::new(source.name);
@@ -123,7 +112,18 @@ impl CalculationInput {
                     }));
                 sheet
             })
-            .collect();
+            .collect()
+    }
+
+    pub(super) fn calculate(self, mut remaining: usize) -> Option<FormulaResults> {
+        if !self
+            .0
+            .iter()
+            .any(|sheet| sheet.cells.iter().any(|(_, cell)| cell.formula.is_some()))
+        {
+            return Some(Vec::new());
+        }
+        let mut sheets = self.into_sheets();
         syntra_doc_engine::calc::recalculate_sheets(&mut sheets);
         let mut values = Vec::new();
         for (si, sheet) in sheets.into_iter().enumerate() {
@@ -268,6 +268,75 @@ pub fn calculate_workbook_formulas(bytes: &[u8]) -> Result<Vec<u8>, wasm_bindgen
     encode(&results).map_err(|_| "Formula calculation output is too large".into())
 }
 
+impl super::Book {
+    pub(super) fn validate_edits<'a>(
+        &self,
+        changes: impl IntoIterator<Item = (CellKey, &'a str)> + Clone,
+    ) -> Result<(), String> {
+        use syntra_doc_engine::calc::{DataValidation, ValidationRule, validate_custom_formulas};
+        let mut custom = Vec::new();
+        let mut parsed = std::collections::HashMap::new();
+        for ((si, row, col), text) in changes.clone() {
+            let Some(rules) = self.content.validations(si) else {
+                continue;
+            };
+            for (index, raw) in rules.iter().enumerate() {
+                let validation = parsed
+                    .entry((si, index))
+                    .or_insert_with(|| DataValidation::deserialize(raw.as_ref()));
+                let v = validation
+                    .as_ref()
+                    .map_err(|e| format!("Invalid validation rule: {e}"))?;
+                if row < v.range_start.row
+                    || row > v.range_end.row
+                    || col < v.range_start.col
+                    || col > v.range_end.col
+                {
+                    continue;
+                }
+                let value = match &v.rule {
+                    ValidationRule::CustomFormula(_) => {
+                        custom.push((si, CellRef::new(row, col), index));
+                        continue;
+                    }
+                    ValidationRule::TextLengthBetween(..) | ValidationRule::List(_) => {
+                        CellValue::Text(text.into())
+                    }
+                    _ => CalculationCell::edited(text).value,
+                };
+                if !v.rule.accepts(&value) {
+                    return Err(v
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "Cell value violates data validation".into()));
+                }
+            }
+        }
+        if custom.is_empty() {
+            return Ok(());
+        }
+        // Only custom rules need the calculation view. Stage the complete patch
+        // before evaluating any of its dependent cells.
+        let mut sheets =
+            CalculationInput::from_workbook(&self.snapshot, &self.content).into_sheets();
+        for ((si, row, col), text) in changes {
+            let sheet = &mut sheets[si];
+            let input = CalculationCell::edited(text);
+            if let Some(formula) = input.formula {
+                sheet.set_formula(row, col, formula);
+            } else {
+                sheet.set_cell(row, col, input.value);
+            }
+        }
+        validate_custom_formulas(
+            &sheets,
+            custom
+                .into_iter()
+                .map(|(si, point, i)| (si, point, parsed[&(si, i)].as_ref().unwrap())),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,7 +357,7 @@ mod tests {
         let mut book = Book::default();
         book.hydrate(serde_json::to_value(model).unwrap());
         assert_eq!(book.numeric(0, 0, 0), Some(11.));
-        book.checkpoint();
+        book.checkpoint_cells([(2, 0, 0)]);
         book.snapshot.cells.insert((2, 0, 0), "7".into());
         assert_eq!(book.numeric(0, 0, 0), Some(17.));
         let input = CalculationInput::from_workbook(&book.snapshot, &book.content);

@@ -240,7 +240,7 @@ async fn directory_page_uses_constant_leases_and_reports_metadata_failures() {
             )
             .bind::<Text, _>(owner)
             .execute(conn)?;
-            Ok::<(), syntra_core::error::AppError>(())
+            Ok::<(), syntra_server::error::AppError>(())
         })
         .await
         .unwrap();
@@ -270,7 +270,7 @@ async fn directory_page_uses_constant_leases_and_reports_metadata_failures() {
         .db
         .run(|conn| {
             diesel::sql_query("ALTER TABLE shares RENAME TO unavailable_shares").execute(conn)?;
-            Ok::<(), syntra_core::error::AppError>(())
+            Ok::<(), syntra_server::error::AppError>(())
         })
         .await
         .unwrap();

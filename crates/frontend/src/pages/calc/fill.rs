@@ -379,8 +379,8 @@ mod tests {
 
     fn book() -> CalcSnapshot {
         CalcSnapshot {
-            cells: HashMap::new(),
-            styles: HashMap::new(),
+            cells: Default::default(),
+            styles: Default::default(),
             merged_cells: HashMap::new(),
             sheets: vec!["Sheet1".into()],
         }

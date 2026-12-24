@@ -5,13 +5,13 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{DocumentType, NewTemplate, Template};
+use crate::database::schema::templates::dsl as tmpl;
+use crate::error::AppError;
 use syntra_core::dto::{
     ApiResponse, CreateDocumentRequest, CreateTemplateRequest, TemplateResponse,
     UpdateTemplateRequest,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{DocumentType, NewTemplate, Template};
-use syntra_core::schema::templates::dsl as tmpl;
 
 use crate::middleware::auth::get_user_id;
 
@@ -64,7 +64,7 @@ fn render_error(res: &mut Response, error: AppError) {
 }
 
 fn template_to_response(row: Template) -> Result<TemplateResponse, AppError> {
-    let document_type = DocumentType::from_stored(&row.doc_type)?;
+    let document_type = crate::database::document_type(&row.doc_type)?;
     let content: Option<serde_json::Value> = row
         .content
         .as_deref()
@@ -117,8 +117,7 @@ pub async fn create_template(req: &mut Request, depot: &mut Depot, res: &mut Res
             }
         };
     if let Some(raw) = content_str.as_deref()
-        && let Err(error) =
-            crate::services::persistence::validate_snapshot(body.document_type.as_str(), raw)
+        && let Err(error) = crate::services::persistence::validate_snapshot(body.document_type, raw)
     {
         render_error(res, error);
         return;
@@ -226,7 +225,7 @@ pub async fn list_templates(req: &mut Request, depot: &mut Depot, res: &mut Resp
                             id: id.parse().unwrap_or_default(),
                             name,
                             description,
-                            document_type: DocumentType::from_stored(&kind)?,
+                            document_type: crate::database::document_type(&kind)?,
                         })
                     })
                     .collect::<Result<Vec<_>, AppError>>()?;
@@ -364,7 +363,8 @@ pub async fn update_template(req: &mut Request, depot: &mut Depot, res: &mut Res
         };
 
     if let Some(raw) = content.as_deref()
-        && let Err(error) = crate::services::persistence::validate_snapshot(&kind, raw)
+        && let Err(error) = crate::database::document_type(&kind)
+            .and_then(|kind| crate::services::persistence::validate_snapshot(kind, raw))
     {
         render_error(res, error);
         return;
@@ -550,7 +550,7 @@ pub async fn create_document_from_template(
 
     drop(conn);
 
-    let document_type = match DocumentType::from_stored(&template.doc_type) {
+    let document_type = match crate::database::document_type(&template.doc_type) {
         Ok(kind) => kind,
         Err(error) => {
             render_error(res, error);

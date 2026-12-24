@@ -4,9 +4,9 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::schema::favorites::dsl as fav;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, FavoriteRequest};
-use syntra_core::error::AppError;
-use syntra_core::schema::favorites::dsl as fav;
 
 use crate::middleware::auth::get_user_id;
 

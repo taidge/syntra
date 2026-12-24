@@ -1,4 +1,5 @@
 use super::render_error;
+use crate::error::AppError;
 use crate::middleware::auth::{AuthenticatedCredential, get_credential};
 use crate::middleware::request_observability::{observe_ws_operation, with_database_stage};
 use crate::services::collaboration::{self, Snapshot};
@@ -7,7 +8,6 @@ use salvo::prelude::*;
 use salvo::websocket::{Message, WebSocket, WebSocketUpgrade};
 use std::sync::Arc;
 use syntra_collab::CollabMessage;
-use syntra_core::error::AppError;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -49,8 +49,8 @@ where
             }
             Ok(result) => return result,
             Err(_) => {
-                return Err(AppError::Database(
-                    "collaboration database backpressure deadline exceeded".into(),
+                return Err(AppError::database(
+                    crate::database::diagnostics::DatabaseCause::Backpressure,
                 ));
             }
         }
@@ -62,9 +62,9 @@ async fn authorized_once(
     credential: &AuthenticatedCredential,
     id: Uuid,
 ) -> Result<(), AppError> {
+    use crate::database::models::File;
+    use crate::database::schema::{documents::dsl as d, files::dsl as f};
     use diesel::prelude::*;
-    use syntra_core::models::File;
-    use syntra_core::schema::{documents::dsl as d, files::dsl as f};
 
     let credential = credential.clone();
     let path = format!("/api/v1/ws/collab/{id}");
@@ -122,9 +122,9 @@ pub async fn collab_ws(req: &mut Request, depot: &mut Depot, res: &mut Response)
         }
     };
     let username = {
+        use crate::database::schema::users::dsl as u;
         use diesel::prelude::*;
         use horme::RunQueryDsl;
-        use syntra_core::schema::users::dsl as u;
         let mut db = state.db.clone();
         match u::users
             .find(&credential.user_id)
@@ -407,7 +407,7 @@ mod tests {
             (1013, "Database busy; reconnect to resynchronize")
         );
         let worker =
-            AppError::Database("database operation timed out; cleanup remains admitted".into());
+            AppError::database(crate::database::diagnostics::DatabaseCause::OperationTimeout);
         assert_eq!(
             crate::middleware::request_observability::database_cause(&worker),
             "operation_timeout"

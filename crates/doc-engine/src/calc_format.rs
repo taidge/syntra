@@ -10,6 +10,13 @@ pub struct FormattedCell {
 
 /// Format the calculated value, keeping its numeric/date type in the model.
 pub fn format_cell_value(value: &CellValue, pattern: Option<&str>) -> FormattedCell {
+    format_cell_in_system(value, pattern, false)
+}
+pub fn format_cell_in_system(
+    value: &CellValue,
+    pattern: Option<&str>,
+    date1904: bool,
+) -> FormattedCell {
     let raw = match value {
         CellValue::Empty => String::new(),
         CellValue::Number(n) => n.to_string(),
@@ -27,13 +34,17 @@ pub fn format_cell_value(value: &CellValue, pattern: Option<&str>) -> FormattedC
             .unwrap_or(raw);
         return FormattedCell { text, color: None };
     }
-    format_display_value(&raw, pattern.unwrap_or("General"))
+    format_display_in_system(&raw, pattern.unwrap_or("General"), date1904)
 }
 
 /// Editor calculation snapshots contain display-independent strings. ISO dates
 /// are recognized only for a date format, never for an ordinary text cell.
 pub fn format_display_value(raw: &str, pattern: &str) -> FormattedCell {
+    format_display_in_system(raw, pattern, false)
+}
+pub fn format_display_in_system(raw: &str, pattern: &str, date1904: bool) -> FormattedCell {
     let alias = match pattern {
+        "date" => "yyyy-mm-dd",
         "currency" => "$#,##0.00",
         "percent" => "0%",
         "decimal0" => "0",
@@ -62,13 +73,21 @@ pub fn format_display_value(raw: &str, pattern: &str) -> FormattedCell {
     let mut pattern = remove_brackets(section);
     if date_pattern(&pattern) {
         let date = if let Some(n) = number {
-            serial_date(n)
+            serial_date(n, date1904)
         } else {
             iso_date(raw)
         };
         if let Some(date) = date {
             return FormattedCell {
-                text: format_date(date, &pattern),
+                text: format_date(
+                    date,
+                    &pattern,
+                    if date1904 {
+                        None
+                    } else {
+                        number.map(|n| n.floor() as i64)
+                    },
+                ),
                 color,
             };
         }
@@ -355,17 +374,36 @@ fn iso_date(value: &str) -> Option<NaiveDateTime> {
                 .and_hms_opt(0, 0, 0)
         })
 }
-fn serial_date(value: f64) -> Option<NaiveDateTime> {
+fn serial_date(value: f64, date1904: bool) -> Option<NaiveDateTime> {
     if !(0. ..3_000_000.).contains(&value) {
         return None;
     }
-    NaiveDate::from_ymd_opt(1899, 12, 30)?
-        .and_hms_opt(0, 0, 0)?
+    // Use a real date for calendar arithmetic. The virtual days 0 and 60
+    // are rendered separately without changing the underlying serial.
+    let base = if date1904 {
+        NaiveDate::from_ymd_opt(1904, 1, 1)
+    } else if value < 1. {
+        NaiveDate::from_ymd_opt(1900, 1, 1)
+    } else if value < 60. {
+        NaiveDate::from_ymd_opt(1899, 12, 31)
+    } else {
+        NaiveDate::from_ymd_opt(1899, 12, 30)
+    }?;
+    base.and_hms_opt(0, 0, 0)?
         .checked_add_signed(chrono::Duration::milliseconds(
             (value * 86_400_000.).round() as i64,
         ))
 }
-fn format_date(value: NaiveDateTime, pattern: &str) -> String {
+fn format_date(value: NaiveDateTime, pattern: &str, serial: Option<i64>) -> String {
+    let day = match serial {
+        Some(60) => 29,
+        Some(0) => 0,
+        _ => value.day(),
+    };
+    let weekday = match serial {
+        Some(0..=59) => value - chrono::Duration::days(if serial == Some(0) { 2 } else { 1 }),
+        _ => value,
+    };
     let chars = pattern.chars().collect::<Vec<_>>();
     let lower = pattern.to_ascii_lowercase();
     let twelve = lower.contains("am/pm");
@@ -406,6 +444,17 @@ fn format_date(value: NaiveDateTime, pattern: &str) -> String {
             i += 5;
             continue;
         }
+        if c == '.' && i > 0 && chars[i - 1].eq_ignore_ascii_case(&'s') {
+            let digits = chars[i + 1..]
+                .iter()
+                .take_while(|&&c| c == '0')
+                .count()
+                .min(3);
+            out.push('.');
+            out.push_str(&format!("{:03}", value.nanosecond() / 1_000_000)[..digits]);
+            i += digits + 1;
+            continue;
+        }
         let key = c.to_ascii_lowercase();
         if !matches!(key, 'y' | 'm' | 'd' | 'h' | 's') {
             out.push(c);
@@ -433,9 +482,9 @@ fn format_date(value: NaiveDateTime, pattern: &str) -> String {
                 }
             }
             'd' => match count {
-                3 => value.format("%a").to_string(),
-                4.. => value.format("%A").to_string(),
-                _ => padded(value.day()),
+                3 => weekday.format("%a").to_string(),
+                4.. => weekday.format("%A").to_string(),
+                _ => padded(day),
             },
             'h' => padded(if twelve {
                 let h = value.hour() % 12;

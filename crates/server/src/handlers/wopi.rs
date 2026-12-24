@@ -8,12 +8,12 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
-use syntra_core::error::AppError;
-use syntra_core::models::{File, FileLock, NewFile, NewFileLock};
-use syntra_core::schema::documents::dsl as d;
-use syntra_core::schema::file_locks::dsl as fl;
-use syntra_core::schema::files::dsl as f;
-use syntra_core::schema::users::dsl as u;
+use crate::database::models::{File, FileLock, NewFile, NewFileLock};
+use crate::database::schema::documents::dsl as d;
+use crate::database::schema::file_locks::dsl as fl;
+use crate::database::schema::files::dsl as f;
+use crate::database::schema::users::dsl as u;
+use crate::error::AppError;
 
 use crate::handlers::access::{file_access_is_native, load_accessible_file};
 use crate::services::StorageBackend;

@@ -18,6 +18,32 @@ macro_rules! require_app_state {
     }};
 }
 
+pub(crate) fn stored<'a, T: TryFrom<&'a str, Error = serde::de::value::Error>>(
+    value: &'a str,
+    row_id: &str,
+) -> Result<T, crate::error::AppError> {
+    T::try_from(value).map_err(|_| {
+        tracing::error!(
+            row_id,
+            kind = std::any::type_name::<T>(),
+            "Invalid stored enum"
+        );
+        crate::error::AppError::database("Invalid stored enum")
+    })
+}
+
+macro_rules! require_stored {
+    ($res:expr, $ty:ty, $value:expr, $id:expr) => {
+        match super::stored::<$ty>($value, $id) {
+            Ok(value) => value,
+            Err(error) => {
+                super::render_error($res, error);
+                return;
+            }
+        }
+    };
+}
+
 pub mod access;
 pub mod admin;
 pub mod ai;
@@ -75,7 +101,7 @@ pub mod ws;
 pub mod ws_notifications;
 
 /// Keep the transport status and the JSON error code in sync.
-fn render_error(res: &mut salvo::prelude::Response, error: syntra_core::AppError) {
+fn render_error(res: &mut salvo::prelude::Response, error: crate::error::AppError) {
     use salvo::prelude::{Json, StatusCode};
     let response = error.to_response();
     res.status_code(

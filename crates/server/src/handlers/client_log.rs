@@ -4,10 +4,10 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{ClientLog, NewClientLog};
+use crate::database::schema::client_logs::dsl as cl;
+use crate::error::AppError;
 use syntra_core::dto::ApiResponse;
-use syntra_core::error::AppError;
-use syntra_core::models::{ClientLog, NewClientLog};
-use syntra_core::schema::client_logs::dsl as cl;
 
 use crate::middleware::auth::{get_user_id, get_user_role};
 

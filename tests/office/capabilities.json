@@ -1,0 +1,340 @@
+[
+  {
+    "id": "XLSX.RULES.PRIORITY", "fixture": "rules.xlsx", "check": "rules",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "export and read rules",
+    "mutation": ["xl/worksheets/sheet1.xml", "priority=\"1\"", "priority=\"3\""]
+  },
+  {
+    "id": "XLSX.RULES.COLOR", "fixture": "rules-roundtrip.xlsx", "check": "rules",
+    "source": "rules.xlsx", "module": "syntra-export::xlsx", "operation": "export and read rules",
+    "mutation": ["xl/styles.xml", "FF008844", "FF008855"]
+  },
+  {
+    "id": "XLSX.RULES.LIST", "fixture": "rules-roundtrip.xlsx", "check": "rules",
+    "source": "rules.xlsx", "module": "syntra-export::xlsx", "operation": "export and read rules",
+    "mutation": ["xl/worksheets/sheet1.xml", "Open,Closed", "Open,Waiting"]
+  },
+  {
+    "id": "XLSX.RULES.CUSTOM", "fixture": "rules-roundtrip.xlsx", "check": "rules",
+    "source": "rules.xlsx", "module": "syntra-export::xlsx", "operation": "export and read rules",
+    "mutation": ["xl/worksheets/sheet1.xml", "C1&gt;A1", "C1&gt;A2"]
+  },
+  {
+    "id": "XLSX.RULES.ERROR", "fixture": "rules-roundtrip.xlsx", "check": "rules",
+    "source": "rules.xlsx", "module": "syntra-export::xlsx", "operation": "export and read rules",
+    "mutation": ["xl/worksheets/sheet1.xml", "showErrorMessage=\"1\"", "showErrorMessage=\"0\""]
+  },
+  {
+    "id": "CSV.TEXT.LEADING_ZERO", "fixture": "fields.csv", "check": "fields",
+    "source": "generated", "module": "syntra-export::csv", "operation": "import as text and export UTF-8",
+    "rows": [["001", "a,\"b\"\r\nc", ""], ["=1+2", "\u4e2d", "last"]],
+    "mutation": ["fields.csv", "001", "1"]
+  },
+  {
+    "id": "CSV.TEXT.LINE_BREAK", "fixture": "fields.csv", "check": "fields",
+    "source": "generated", "module": "syntra-export::csv", "operation": "import as text and export UTF-8",
+    "rows": [["001", "a,\"b\"\r\nc", ""], ["=1+2", "\u4e2d", "last"]],
+    "mutation": ["fields.csv", "\r\nc", "\nc"]
+  },
+  {
+    "id": "CSV.TEXT.EMPTY_FIELD", "fixture": "fields.csv", "check": "fields",
+    "source": "generated", "module": "syntra-export::csv", "operation": "import as text and export UTF-8",
+    "rows": [["001", "a,\"b\"\r\nc", ""], ["=1+2", "\u4e2d", "last"]],
+    "mutation": ["fields.csv", ",\r\n=", "\r\n="]
+  },
+  {
+    "id": "CSV.TEXT.ESCAPE", "fixture": "fields.csv", "check": "fields",
+    "source": "generated", "module": "syntra-export::csv", "operation": "import as text and export UTF-8",
+    "rows": [["001", "a,\"b\"\r\nc", ""], ["=1+2", "\u4e2d", "last"]],
+    "mutation": ["fields.csv", "\"\"b\"\"", "b"]
+  },
+  {
+    "id": "DOCX.REVISION.RUN", "fixture": "tracked-standard.docx", "check": "revisions",
+    "source": "generated", "module": "syntra-export::docx", "operation": "track and export revisions",
+    "accept": ["Al\u4e2dpha", "Bet"], "reject": ["Alpha", "Beta"],
+    "mutation": ["word/document.xml", ">a</w:delText>", ">x</w:delText>"]
+  },
+  {
+    "id": "DOCX.REVISION.REPLACE", "fixture": "tracked-paragraphs.docx", "check": "revisions",
+    "source": "generated", "module": "syntra-export::docx", "operation": "track and export revisions",
+    "accept": ["Alpha", "Conclusion"], "reject": ["Alpha", "Beta"],
+    "mutation": ["word/document.xml", "Conclusion", "Lost"]
+  },
+  {
+    "id": "XLSX.HISTORY.FREEZE", "fixture": "layout-axis.xlsx", "check": "layout",
+    "source": "layout-edited.xlsx", "module": "syntra-frontend::calc", "operation": "axis and export",
+    "mutation": ["xl/worksheets/sheet1.xml", "C4", "B3"]
+  },
+  {
+    "id": "XLSX.HISTORY.RANGE", "fixture": "layout-axis.xlsx", "check": "layout",
+    "source": "layout-edited.xlsx", "module": "syntra-frontend::calc", "operation": "axis and export",
+    "mutation": ["xl/worksheets/sheet1.xml", "B2:D2", "B2:C2"]
+  },
+  {
+    "id": "XLSX.HISTORY.FORMULA", "fixture": "layout-undo.xlsx", "check": "layout",
+    "source": "layout-edited.xlsx", "module": "syntra-frontend::calc", "operation": "undo and export",
+    "mutation": ["xl/worksheets/sheet2.xml", "D5000+1", "E5001+1"]
+  },
+  {
+    "id": "XLSX.HISTORY.NAME", "fixture": "layout-undo.xlsx", "check": "layout",
+    "source": "layout-edited.xlsx", "module": "syntra-frontend::calc", "operation": "undo and export",
+    "mutation": ["xl/workbook.xml", "$D$5000", "$E$5001"]
+  },
+  {
+    "id": "XLSX.HISTORY.CACHE", "fixture": "layout-redo.xlsx", "check": "layout",
+    "source": "layout-edited.xlsx", "module": "syntra-frontend::calc", "operation": "redo and export",
+    "mutation": ["xl/worksheets/sheet2.xml", "<v>43</v>", "<v>42</v>"]
+  },
+  {
+    "id": "XLSX.HISTORY.CELL", "fixture": "layout-redo.xlsx", "check": "layout",
+    "source": "layout-edited.xlsx", "module": "syntra-frontend::calc", "operation": "redo and export",
+    "mutation": ["xl/worksheets/sheet1.xml", "E5001", "D5000"]
+  },
+  {
+    "id": "XLSX.LAYOUT.RELATION", "fixture": "layout-swapped.xlsx", "check": "layout",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "swap worksheet parts and retarget relationships",
+    "mutation": ["xl/_rels/workbook.xml.rels", "worksheets/sheet2.xml", "worksheets/sheet1.xml"]
+  },
+  {
+    "id": "XLSX.LAYOUT.MERGE", "fixture": "layout-swapped.xlsx", "check": "layout",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "swap worksheet parts and retarget relationships",
+    "mutation": ["xl/worksheets/sheet1.xml", "A1:C1", "A1:B1"]
+  },
+  {
+    "id": "XLSX.LAYOUT.PANE", "fixture": "layout-edited.xlsx", "check": "layout",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "import swapped parts, rename, move and recalculate",
+    "mutation": ["xl/worksheets/sheet1.xml", "ySplit=\"2\"", "ySplit=\"1\""]
+  },
+  {
+    "id": "XLSX.LAYOUT.LAST", "fixture": "layout-edited.xlsx", "check": "layout",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "import swapped parts, rename, move and recalculate",
+    "mutation": ["xl/worksheets/sheet3.xml", "XFD1048576", "XFC1048576"]
+  },
+  {
+    "id": "XLSX.LAYOUT.NAME", "fixture": "layout-edited.xlsx", "check": "layout",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "import swapped parts, rename, move and recalculate",
+    "mutation": ["xl/workbook.xml", "$D$5000", "$D$4000"]
+  },
+  {
+    "id": "XLSX.LAYOUT.FORMULA", "fixture": "layout-edited.xlsx", "check": "layout",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "import swapped parts, rename, move and recalculate",
+    "mutation": ["xl/worksheets/sheet2.xml", "D5000+1", "D5001+1"]
+  },
+  {
+    "id": "XLSX.LAYOUT.CACHE", "fixture": "layout-edited.xlsx", "check": "layout",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "import swapped parts, rename, move and recalculate",
+    "mutation": ["xl/worksheets/sheet2.xml", "<v>43</v>", "<v>44</v>"]
+  },
+  {
+    "id": "XLSX.VALUE.EMPTY", "fixture": "values.xlsx", "check": "values",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "export typed cells",
+    "mutation": ["xl/sharedStrings.xml", "<t></t>", "<t> </t>"]
+  },
+  {
+    "id": "XLSX.VALUE.ZERO", "fixture": "values-roundtrip.xlsx", "check": "values",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "export, reimport and export typed cells",
+    "mutation": ["xl/sharedStrings.xml", "00123", "123"]
+  },
+  {
+    "id": "XLSX.VALUE.BOOLEAN", "fixture": "values.xlsx", "check": "values",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "export typed cells",
+    "mutation": ["xl/worksheets/sheet1.xml", "t=\"b\"", "t=\"n\""]
+  },
+  {
+    "id": "XLSX.VALUE.ERROR", "fixture": "values-roundtrip.xlsx", "check": "values",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "export, reimport and export typed cells",
+    "mutation": ["xl/worksheets/sheet1.xml", "#N/A", "#REF!"]
+  },
+  {
+    "id": "XLSX.VALUE.PERCENT", "fixture": "values.xlsx", "check": "values",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "export typed cells",
+    "mutation": ["xl/styles.xml", "0.00%", "0.00"]
+  },
+  {
+    "id": "XLSX.VALUE.SCIENTIFIC", "fixture": "values-roundtrip.xlsx", "check": "values",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "export, reimport and export typed cells",
+    "mutation": ["xl/styles.xml", "0.00E+00", "0.00"]
+  },
+  {
+    "id": "XLSX.STRING.INLINE", "fixture": "imported-standard.xlsx", "check": "shared_strings",
+    "source": "external-rich.xlsx", "module": "syntra-export::xlsx", "operation": "import repeated inline strings and export shared text",
+    "mutation": ["xl/sharedStrings.xml", ">East<", ">Lost<"]
+  },
+  {
+    "id": "XLSX.STRING.INDEX", "fixture": "imported-standard.xlsx", "check": "shared_strings",
+    "source": "external-rich.xlsx", "module": "syntra-export::xlsx", "operation": "resolve shared string indices across worksheets",
+    "mutation": ["xl/worksheets/sheet2.xml", "<v>0</v>", "<v>1</v>"]
+  },
+  {
+    "id": "XLSX.FORMULA.CACHE", "fixture": "imported-standard.xlsx", "check": "formula",
+    "source": "external-rich.xlsx", "module": "syntra-export::xlsx", "operation": "import and export formula cache",
+    "formula": "SUM(B2:B4)", "cache": "35",
+    "mutation": ["xl/worksheets/sheet1.xml", "<v>35</v>", "<v>99</v>"]
+  },
+  {
+    "id": "XLSX.DATE.1900", "fixture": "dates-1900.xlsx", "check": "dates",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "calculate and export dates",
+    "date1904": "0", "first": "1900-01-01", "last": "1900-03-01",
+    "mutation": ["xl/worksheets/sheet1.xml", "<v>59</v>", "<v>60</v>"]
+  },
+  {
+    "id": "XLSX.DATE.NOON.1900", "fixture": "dates-1900.xlsx", "check": "dates",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "calculate and export dates",
+    "date1904": "0", "first": "1900-01-01", "last": "1900-03-01",
+    "mutation": ["xl/worksheets/sheet1.xml", "<v>61.5</v>", "<v>61.25</v>"]
+  },
+  {
+    "id": "XLSX.DATE.1904", "fixture": "dates-1904.xlsx", "check": "dates",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "calculate and export dates",
+    "date1904": "1", "first": "1904-01-02", "last": "1904-03-02",
+    "mutation": ["xl/workbook.xml", "date1904=\"1\"", "date1904=\"0\""]
+  },
+  {
+    "id": "XLSX.DATE.NOON.1904", "fixture": "dates-1904.xlsx", "check": "dates",
+    "source": "generated", "module": "syntra-export::xlsx", "operation": "calculate and export dates",
+    "date1904": "1", "first": "1904-01-02", "last": "1904-03-02",
+    "mutation": ["xl/worksheets/sheet1.xml", "<v>61.5</v>", "<v>61.25</v>"]
+  },
+  {
+    "id": "PPTX.CHART.LINK", "fixture": "imported-standard.pptx", "check": "chart",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "import and export chart relationships",
+    "chart": "../charts/chart1.xml",
+    "mutation": ["ppt/slides/_rels/slide1.xml.rels", "chart1.xml", "chart2.xml"]
+  },
+  {
+    "id": "DOCX.SECTION.NUMBER", "fixture": "sections.docx", "check": "sections",
+    "source": "generated", "module": "syntra-export::docx", "operation": "export sections and running text",
+    "start": "7", "mutation": ["word/document.xml", "w:start=\"7\"", "w:start=\"8\""]
+  },
+  {
+    "id": "PPTX.TIMING.ORDER", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "preserve sibling effect order",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "swap_effects": ["ppt/slides/slide1.xml", "withEffect", "afterEffect"]
+  },
+  {
+    "id": "PPTX.TIMING.TRIGGER", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "edit animation sequence and export",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "withEffect", "afterEffect"]
+  },
+  {
+    "id": "DOCX.SECTION.HEADER", "fixture": "sections.docx", "check": "sections",
+    "source": "generated", "module": "syntra-export::docx", "operation": "export sections and running text",
+    "start": "7", "mutation": ["word/document.xml", "r:id=\"rheader3\"", "r:id=\"rheader1\""]
+  },
+  {
+    "id": "PPTX.TIMING.TARGET", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "edit animation sequence and export",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "spid=\"3\"", "spid=\"2\""]
+  },
+  {
+    "id": "PPTX.TIMING.DURATION", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "edit animation sequence and export",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "dur=\"700\"", "dur=\"701\""]
+  },
+  {
+    "id": "PPTX.TIMING.DEPENDENCY", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "export compound effect and dependencies",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "<p:tn val=\"30\"", "<p:tn val=\"20\""]
+  },
+  {
+    "id": "PPTX.TIMING.REPEATED_END", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "export onEnd dependency on repeated behavior",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "evt=\"end\"", "evt=\"onEnd\""]
+  },
+  {
+    "id": "PPTX.TIMING.REPEAT", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "export compound effect and dependencies",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "repeatCount=\"2000\"", "repeatCount=\"1000\""]
+  },
+  {
+    "id": "PPTX.TIMING.MOTION", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "export compound effect and dependencies",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "M 0 0 L 0.5 0 E", "M 0 0 L 0.6 0 E"]
+  },
+  {
+    "id": "PPTX.TIMING.ORIGIN", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "export motion coordinates",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "origin=\"layout\"", "origin=\"parent\""]
+  },
+  {
+    "id": "PPTX.TIMING.GATE", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "export compound effect and dependencies",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "delay=\"indefinite\"", "delay=\"0\""]
+  },
+  {
+    "id": "PPTX.TIMING.CLICK", "fixture": "timeline.pptx", "check": "timeline",
+    "source": "external-rich.pptx", "module": "syntra-export::pptx", "operation": "export compound effect and dependencies",
+    "triggers": ["clickEffect", "withEffect", "afterEffect"],
+    "mutation": ["ppt/slides/slide1.xml", "evt=\"onClick\"", "evt=\"onEnd\""]
+  },
+  {
+    "id": "PPTX.TIMING.DELAY", "fixture": "dependency.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "chain scale to motion end",
+    "mutation": ["ppt/slides/slide1.xml", "delay=\"350\"", "delay=\"0\""]
+  },
+  {
+    "id": "PPTX.TIMING.EVENT", "fixture": "dependency.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "chain scale to motion end",
+    "mutation": ["ppt/slides/slide1.xml", "evt=\"end\"", "evt=\"onEnd\""]
+  },
+  {
+    "id": "PPTX.TIMING.SOURCE", "fixture": "dependency.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "chain scale to motion end",
+    "mutation": ["ppt/slides/slide1.xml", "tn val=\"50\"", "tn val=\"5\""]
+  },
+  {
+    "id": "PPTX.CASCADE.LINK", "fixture": "cascade.pptx", "check": "cascade",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "reopen and export three linked effects on two shapes",
+    "mutation": ["ppt/slides/slide1.xml", "tn val=\"60\"", "tn val=\"50\""]
+  },
+  {
+    "id": "PPTX.CASCADE.DELAY", "fixture": "cascade.pptx", "check": "cascade",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "reopen and export three linked effects on two shapes",
+    "mutation": ["ppt/slides/slide1.xml", "delay=\"250\"", "delay=\"0\""]
+  },
+  {
+    "id": "PPTX.CASCADE.MARKER", "fixture": "cascade.pptx", "check": "cascade",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "reopen and export three linked effects on two shapes",
+    "mutation": ["ppt/slides/slide1.xml", "spTgt spid=\"3\"", "spTgt spid=\"2\""]
+  },
+  {
+    "id": "PPTX.CASCADE.DURATION", "fixture": "cascade.pptx", "check": "cascade",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "reopen and export three linked effects on two shapes",
+    "mutation": ["ppt/slides/slide1.xml", "dur=\"800\"", "dur=\"1200\""]
+  },
+  {
+    "id": "PPTX.TIMING.SCALE", "fixture": "playback.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "export motion and scale vectors",
+    "mutation": ["ppt/slides/slide1.xml", "x=\"200000\"", "x=\"100000\""]
+  },
+  {
+    "id": "PPTX.TIMING.ZOOM", "fixture": "playback.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "export motion and scale vectors",
+    "mutation": ["ppt/slides/slide1.xml", "zoomContents=\"1\"", "zoomContents=\"0\""]
+  },
+  {
+    "id": "PPTX.TIMING.FROM", "fixture": "vectors.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "export motion and scale vectors",
+    "mutation": ["ppt/slides/slide1.xml", "x=\"-3000\"", "x=\"3000\""]
+  },
+  {
+    "id": "PPTX.TIMING.TO", "fixture": "vectors.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "export motion and scale vectors",
+    "mutation": ["ppt/slides/slide1.xml", "y=\"-25000\"", "y=\"25000\""]
+  },
+  {
+    "id": "PPTX.TIMING.CENTER", "fixture": "vectors.pptx", "check": "vectors",
+    "source": "generated", "module": "syntra-export::pptx", "operation": "export motion and scale vectors",
+    "mutation": ["ppt/slides/slide1.xml", "x=\"-5000\"", "x=\"5000\""]
+  }
+]

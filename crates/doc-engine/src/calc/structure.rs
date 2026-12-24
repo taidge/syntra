@@ -2,9 +2,9 @@
 use super::{CellRef, MergedRange, PivotTable, Sheet, ValidationRule};
 mod formula;
 pub(super) use formula::adjust_formula_refs;
-pub use formula::rename_sheet_references;
+pub use formula::{formula_sheet_targets, rename_sheet_references};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SheetAxis {
     Row,
     Column,
@@ -33,7 +33,7 @@ impl SheetAxis {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AxisEdit {
     axis: SheetAxis,
     at: u32,
@@ -41,7 +41,81 @@ pub struct AxisEdit {
     insert: bool,
 }
 
+pub enum AxisTransform {
+    Apply(AxisEdit),
+    AlreadyDeleted,
+    Conflict,
+}
+
 impl AxisEdit {
+    pub fn valid(self) -> bool {
+        self.count > 0 && self.at < self.axis.limit() && self.count <= self.axis.limit() - self.at
+    }
+
+    pub fn row(self, row: u32) -> Option<u32> {
+        match self.axis {
+            SheetAxis::Row => self.index(row),
+            SheetAxis::Column => Some(row),
+        }
+    }
+
+    pub fn is_delete(self) -> bool {
+        !self.insert
+    }
+
+    /// Translate a half-open interval. Insertions at either edge survive.
+    /// Splitting a deletion around a concurrent insertion requires two commands.
+    pub fn after(self, prior: Self, self_first: bool) -> AxisTransform {
+        use AxisTransform::*;
+        if !self.valid() || !prior.valid() {
+            return Conflict;
+        }
+        if self.axis != prior.axis {
+            return Apply(self);
+        }
+        let mut edit = self;
+        match (self.insert, prior.insert) {
+            (true, true) => {
+                if self.at > prior.at || (self.at == prior.at && !self_first) {
+                    edit.at += prior.count;
+                }
+            }
+            (false, true) => {
+                if prior.at <= self.at {
+                    edit.at += prior.count;
+                } else if prior.at < self.at + self.count {
+                    return Conflict;
+                }
+            }
+            (true, false) => {
+                if self.at >= prior.at + prior.count {
+                    edit.at -= prior.count;
+                } else if self.at > prior.at {
+                    return Conflict;
+                }
+            }
+            (false, false) => {
+                let shift = |p: u32| prior.anchor_index(u64::from(p)) as u32;
+                edit.at = shift(self.at);
+                edit.count = shift(self.at + self.count) - edit.at;
+                if edit.count == 0 {
+                    return AlreadyDeleted;
+                }
+            }
+        }
+        if edit.valid() { Apply(edit) } else { Conflict }
+    }
+    /// Inverse on surviving coordinates. The caller restores deleted payloads.
+    pub fn inverse(self) -> Self {
+        Self {
+            insert: !self.insert,
+            ..self
+        }
+    }
+
+    pub fn fits_cells(self, cells: impl Iterator<Item = CellRef>) -> bool {
+        self.fits(cells.map(|p| self.axis.index(p.row, p.col)))
+    }
     pub fn insert(axis: SheetAxis, at: u32, count: u32) -> Self {
         Self {
             axis,
@@ -55,7 +129,8 @@ impl AxisEdit {
         Self {
             axis,
             at,
-            count,
+            // Normalize delete-to-end requests before recording their inverse.
+            count: count.min(axis.limit().saturating_sub(at)),
             insert: false,
         }
     }
@@ -63,13 +138,11 @@ impl AxisEdit {
     /// Preflight an insertion before moving anything. Reads only occupied
     /// coordinates, including the furthest ends of merges and custom sizes.
     pub fn fits(self, occupied: impl IntoIterator<Item = u32>) -> bool {
-        let limit = self.axis.limit();
-        self.at < limit
+        self.valid()
             && (!self.insert
-                || (self.count <= limit - self.at
-                    && occupied
-                        .into_iter()
-                        .all(|index| self.index(index).is_some())))
+                || occupied
+                    .into_iter()
+                    .all(|index| self.index(index).is_some()))
     }
 
     pub fn index(self, index: u32) -> Option<u32> {
@@ -292,6 +365,19 @@ impl Sheet {
         ) {
             return false;
         }
+        // The freeze line follows the last frozen cell. Inserting at the
+        // first scrollable cell does not enlarge the frozen area.
+        let frozen = match edit.axis {
+            SheetAxis::Row => &mut self.frozen_rows,
+            SheetAxis::Column => &mut self.frozen_cols,
+        };
+        if edit.at < *frozen {
+            let next = edit.anchor_index(u64::from(*frozen));
+            if next >= u64::from(edit.axis.limit()) {
+                return false;
+            }
+            *frozen = next as u32;
+        }
         self.cells = std::mem::take(&mut self.cells)
             .into_iter()
             .filter_map(|(key, mut cell)| {
@@ -352,6 +438,27 @@ mod tests {
             start: CellRef::new(start.0, start.1),
             end: CellRef::new(end.0, end.1),
         }
+    }
+
+    #[test]
+    fn structural_edits_keep_the_freeze_line_attached_to_surviving_cells() {
+        let mut s = Sheet::new("Frozen".into());
+        s.frozen_rows = 3;
+        s.frozen_cols = 2;
+        s.insert_rows(3, 1);
+        assert_eq!(s.frozen_rows, 3);
+        s.insert_rows(2, 4);
+        assert_eq!(s.frozen_rows, 7);
+        s.delete_rows(4, 6);
+        assert_eq!(s.frozen_rows, 4);
+        s.delete_cols(0, 2);
+        assert_eq!(s.frozen_cols, 0);
+        s.insert_cols(0, 4);
+        assert_eq!(s.frozen_cols, 0);
+        let tail = AxisEdit::delete(SheetAxis::Row, 4, u32::MAX);
+        assert!(tail.valid() && tail.inverse().valid());
+        assert!(s.apply_axis_edit(tail));
+        assert_eq!(s.frozen_rows, 4);
     }
 
     #[test]

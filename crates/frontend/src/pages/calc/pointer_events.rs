@@ -220,7 +220,7 @@ pub(super) fn install(scope: &Scope, ed: Editor) {
                 };
                 let original = ed
                     .book
-                    .with(|b| sheet_axis_size(&b.content["sheets"][ed.sheet.get()], column, index));
+                    .with(|b| sheet_axis_size(b.content.fields(ed.sheet.get()), column, index));
                 Some(Gesture::Resize {
                     column,
                     index,

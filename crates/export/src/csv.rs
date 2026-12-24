@@ -6,12 +6,26 @@ use syntra_doc_engine::calc::{Cell, CellValue, Sheet};
 
 const MAX_DENSE_CELLS: u64 = 5_000_000;
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CsvError {
+    #[error(
+        "CSV output exceeds dense cell budget ({rows} rows by {cols} columns), use XLSX for sparse workbooks"
+    )]
+    DenseOutput { rows: u64, cols: u64 },
+    #[error("CSV record {record}, field {field}: {reason}")]
+    Syntax {
+        record: u32,
+        field: u32,
+        reason: &'static str,
+    },
+}
+
 /// Export a [`Sheet`] to a CSV string.
 ///
 /// The output always uses CRLF line endings and quotes any field that
 /// contains a comma, double-quote, or newline character.
 /// Returns an error before expanding sparse data beyond the dense cell budget.
-pub fn sheet_to_csv(sheet: &Sheet) -> Result<String, String> {
+pub fn sheet_to_csv(sheet: &Sheet) -> Result<String, CsvError> {
     let (max_row, max_col) = sheet.cells.keys().fold((0, 0), |(row, col), cell| {
         (row.max(cell.row), col.max(cell.col))
     });
@@ -21,7 +35,7 @@ pub fn sheet_to_csv(sheet: &Sheet) -> Result<String, String> {
         .checked_mul(cols)
         .is_none_or(|cells| cells > MAX_DENSE_CELLS)
     {
-        return Err("CSV output exceeds dense cell budget; use XLSX for sparse workbooks".into());
+        return Err(CsvError::DenseOutput { rows, cols });
     }
 
     let mut csv = String::with_capacity(1024);
@@ -44,7 +58,7 @@ pub fn sheet_to_csv(sheet: &Sheet) -> Result<String, String> {
 }
 
 /// Import fields as text, including empty strings and surrounding whitespace.
-pub fn csv_to_sheet(csv_data: &str, sheet_name: &str) -> Sheet {
+pub fn csv_to_sheet(csv_data: &str, sheet_name: &str) -> Result<Sheet, CsvError> {
     csv_to_sheet_with_mode(csv_data, sheet_name, CsvImportMode::Text)
 }
 
@@ -58,7 +72,11 @@ pub enum CsvImportMode {
 }
 
 /// Decode CSV records directly into a sheet without buffering a second copy of all fields.
-pub fn csv_to_sheet_with_mode(data: &str, sheet_name: &str, mode: CsvImportMode) -> Sheet {
+pub fn csv_to_sheet_with_mode(
+    data: &str,
+    sheet_name: &str,
+    mode: CsvImportMode,
+) -> Result<Sheet, CsvError> {
     let mut sheet = Sheet::new(sheet_name.to_owned());
     let mut insert = |row, col, field| {
         let value = match mode {
@@ -71,32 +89,56 @@ pub fn csv_to_sheet_with_mode(data: &str, sheet_name: &str, mode: CsvImportMode)
     };
     let (mut row, mut col) = (0, 0);
     let mut field = String::new();
-    let mut in_quotes = false;
+    #[derive(PartialEq)]
+    enum State {
+        Start,
+        Plain,
+        Quoted,
+        Closed,
+    }
+    use State::*;
+    let syntax = |row, col, reason| CsvError::Syntax {
+        record: row + 1,
+        field: col + 1,
+        reason,
+    };
+    let mut state = Start;
     let mut chars = data.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '"' if in_quotes && chars.next_if_eq(&'"').is_some() => field.push('"'),
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
+            '"' if state == Start => state = Quoted,
+            '"' if state == Quoted && chars.next_if_eq(&'"').is_some() => field.push('"'),
+            '"' if state == Quoted => state = Closed,
+            '"' => return Err(syntax(row, col, "unexpected quote")),
+            _ if state == Quoted => field.push(ch),
+            ',' | '\r' | '\n' => {
                 insert(row, col, std::mem::take(&mut field));
-                col += 1;
-            }
-            '\r' | '\n' if !in_quotes => {
-                if ch == '\r' {
-                    chars.next_if_eq(&'\n');
+                state = Start;
+                if ch == ',' {
+                    col += 1;
+                } else {
+                    if ch == '\r' {
+                        chars.next_if_eq(&'\n');
+                    }
+                    row += 1;
+                    col = 0;
                 }
-                insert(row, col, std::mem::take(&mut field));
-                row += 1;
-                col = 0;
             }
-            _ => field.push(ch),
+            _ if state == Closed => return Err(syntax(row, col, "text after closing quote")),
+            _ => {
+                state = Plain;
+                field.push(ch);
+            }
         }
+    }
+    if state == Quoted {
+        return Err(syntax(row, col, "unclosed quote"));
     }
     // A trailing comma or a quoted empty string still defines a field.
     if !data.is_empty() && !data.ends_with(['\r', '\n']) {
         insert(row, col, field);
     }
-    sheet
+    Ok(sheet)
 }
 
 fn infer_value(field: String) -> CellValue {
@@ -160,7 +202,7 @@ mod tests {
     #[test]
     fn explicit_type_inference_round_trip() {
         let csv_input = "Name,Age,Active\r\nAlice,30,TRUE\r\nBob,25,FALSE\r\n";
-        let sheet = csv_to_sheet_with_mode(csv_input, "People", CsvImportMode::InferTypes);
+        let sheet = csv_to_sheet_with_mode(csv_input, "People", CsvImportMode::InferTypes).unwrap();
         assert_eq!(sheet.name, "People");
 
         // Verify some cells.
@@ -198,7 +240,7 @@ mod tests {
     fn preserves_text_and_field_boundaries_by_default() {
         let input =
             "00123,\"0001\",TRUE,1e3,  ,,\"\",9007199254740993,\r\n\"a,\"\"b\"\"\r\nc\",=1+2";
-        let sheet = csv_to_sheet(input, "Text");
+        let sheet = csv_to_sheet(input, "Text").unwrap();
         for (i, expected) in [
             "00123",
             "0001",
@@ -231,7 +273,8 @@ mod tests {
             "\"001\", TrUe , , x ,NaN,1e999",
             "Typed",
             CsvImportMode::InferTypes,
-        );
+        )
+        .unwrap();
         assert!(matches!(
             sheet.get_cell(0, 0).unwrap().value,
             CellValue::Number(1.0)
@@ -254,6 +297,7 @@ mod tests {
         assert!(
             sheet_to_csv(&sheet)
                 .unwrap_err()
+                .to_string()
                 .contains("dense cell budget")
         );
         sheet.set_cell(u32::MAX, u32::MAX, CellValue::Number(2.0));
@@ -268,12 +312,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_quotes_report_logical_record_and_field() {
+        for bad in ["\"unterminated\n", "a\"b", "\"a\"b"] {
+            let input = format!("\"one\nline\"\r\nok,{bad}");
+            for mode in [CsvImportMode::Text, CsvImportMode::InferTypes] {
+                assert!(matches!(
+                    csv_to_sheet_with_mode(&input, "Invalid", mode),
+                    Err(CsvError::Syntax {
+                        record: 2,
+                        field: 2,
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn empty_records_and_final_fields_survive_without_an_extra_row() {
-        assert!(csv_to_sheet("", "Empty").cells.is_empty());
-        let sheet = csv_to_sheet("\r\n,\n\"\"", "Text");
+        assert!(csv_to_sheet("", "Empty").unwrap().cells.is_empty());
+        let sheet = csv_to_sheet("\r\n,\n\"\"", "Text").unwrap();
         assert_eq!(sheet.cells.len(), 4);
         assert_eq!(text_at(&sheet, 2, 0), "");
-        assert_eq!(csv_to_sheet("a,", "Text").cells.len(), 2);
-        assert_eq!(csv_to_sheet("a\r\n", "Text").cells.len(), 1);
+        assert_eq!(csv_to_sheet("a,", "Text").unwrap().cells.len(), 2);
+        assert_eq!(csv_to_sheet("a\r\n", "Text").unwrap().cells.len(), 1);
     }
 }

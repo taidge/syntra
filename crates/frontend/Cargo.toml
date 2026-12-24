@@ -98,3 +98,6 @@ features = [
     "BeforeUnloadEvent",
     "console",
 ]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+syntra-export = { path = "../export" }

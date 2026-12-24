@@ -18,14 +18,6 @@ impl UserRole {
             UserRole::Viewer => "viewer",
         }
     }
-
-    pub fn parse_lossy(s: &str) -> Self {
-        match s {
-            "admin" => UserRole::Admin,
-            "viewer" => UserRole::Viewer,
-            _ => UserRole::Editor,
-        }
-    }
 }
 
 /// The kind of document managed by the doc-engine.
@@ -56,14 +48,6 @@ impl DocumentType {
             DocumentType::Whiteboard => "whiteboard",
         }
     }
-
-    /// Invalid persisted types are a database error, not malformed client input.
-    pub fn from_stored(value: &str) -> Result<Self, crate::error::AppError> {
-        value.parse().map_err(|error| {
-            crate::error::AppError::database(error)
-                .with_database_context("Invalid stored document type")
-        })
-    }
 }
 
 impl std::str::FromStr for DocumentType {
@@ -71,7 +55,7 @@ impl std::str::FromStr for DocumentType {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         // Reuse the wire contract so storage and API identifiers cannot drift.
-        Self::deserialize(serde::de::value::StrDeserializer::new(value))
+        Self::try_from(value)
     }
 }
 
@@ -90,14 +74,6 @@ impl SharePermission {
             SharePermission::Read => "read",
             SharePermission::Write => "write",
             SharePermission::Admin => "admin",
-        }
-    }
-
-    pub fn parse_lossy(s: &str) -> Self {
-        match s {
-            "write" => SharePermission::Write,
-            "admin" => SharePermission::Admin,
-            _ => SharePermission::Read,
         }
     }
 }
@@ -121,15 +97,6 @@ impl NotificationType {
             NotificationType::System => "system",
         }
     }
-
-    pub fn parse_lossy(s: &str) -> Self {
-        match s {
-            "share" => NotificationType::Share,
-            "comment" => NotificationType::Comment,
-            "mention" => NotificationType::Mention,
-            _ => NotificationType::System,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,14 +115,44 @@ impl RoomType {
             RoomType::Public => "public",
         }
     }
+}
 
-    pub fn parse_lossy(s: &str) -> Self {
-        match s {
-            "custom" => RoomType::Custom,
-            "public" => RoomType::Public,
-            _ => RoomType::Collaboration,
+macro_rules! stored_enum {
+    ($($ty:ty),+) => {$(
+        impl TryFrom<&str> for $ty {
+            type Error = serde::de::value::Error;
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                Self::deserialize(serde::de::value::StrDeserializer::new(value))
+            }
         }
+    )+};
+}
+stored_enum!(
+    UserRole,
+    SharePermission,
+    RoomType,
+    NotificationType,
+    DocumentType
+);
+
+#[cfg(test)]
+#[test]
+fn stored_enums_accept_only_wire_values() {
+    macro_rules! check {
+        ($ty:ident, $($v:ident),+) => {{
+            for item in [$($ty::$v),+] {
+                assert_eq!($ty::try_from(item.as_str()).unwrap(), item);
+                assert_eq!(serde_json::to_value(item).unwrap(), item.as_str());
+            }
+            for bad in ["", "ADMIN", "read ", "edtor", "future", "disabled"] {
+                assert!($ty::try_from(bad).is_err());
+            }
+        }};
     }
+    check!(UserRole, Admin, Editor, Viewer);
+    check!(SharePermission, Read, Write, Admin);
+    check!(RoomType, Collaboration, Custom, Public);
+    check!(NotificationType, Share, Comment, Mention, System);
 }
 
 #[cfg(test)]
@@ -172,7 +169,7 @@ mod document_type_tests {
             DocumentType::Whiteboard,
         ] {
             let name = kind.as_str();
-            assert_eq!(DocumentType::from_stored(name).unwrap(), kind);
+            assert_eq!(DocumentType::try_from(name).unwrap(), kind);
             assert_eq!(serde_json::to_value(kind).unwrap(), name);
             let request = serde_json::json!({"name":"test","document_type":name});
             assert_eq!(
@@ -197,10 +194,7 @@ mod document_type_tests {
             let request = serde_json::json!({"name":"test","document_type":name});
             assert!(serde_json::from_value::<CreateDocumentRequest>(request).is_err());
             assert!(name.parse::<DocumentType>().is_err());
-            let error = DocumentType::from_stored(name).unwrap_err();
-            assert_eq!(error.status_code(), 500);
-            assert!(error.to_string().contains("Invalid stored document type"));
-            assert!(error.to_string().contains(name));
+            assert!(DocumentType::try_from(name).is_err());
         }
     }
 }

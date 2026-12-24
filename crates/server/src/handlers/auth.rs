@@ -8,20 +8,20 @@ use uuid::Uuid;
 
 use serde::Deserialize;
 
+use crate::database::models::{
+    NewLoginAttempt, NewPasswordResetToken, NewSession, NewUser, PasswordResetToken, TotpSecret,
+    User, UserRole,
+};
+use crate::database::schema::login_attempts::dsl as la;
+use crate::database::schema::password_reset_tokens::dsl as prt;
+use crate::database::schema::sessions::dsl as sess;
+use crate::database::schema::totp_secrets::dsl as ts;
+use crate::database::schema::users::dsl as u;
+use crate::error::AppError;
 use syntra_core::dto::{
     ApiResponse, AuthResponse, ForgotPasswordRequest, LoginRequest, RegisterRequest,
     ResetPasswordRequest, UserProfile,
 };
-use syntra_core::error::AppError;
-use syntra_core::models::{
-    NewLoginAttempt, NewPasswordResetToken, NewSession, NewUser, PasswordResetToken, TotpSecret,
-    User, UserRole,
-};
-use syntra_core::schema::login_attempts::dsl as la;
-use syntra_core::schema::password_reset_tokens::dsl as prt;
-use syntra_core::schema::sessions::dsl as sess;
-use syntra_core::schema::totp_secrets::dsl as ts;
-use syntra_core::schema::users::dsl as u;
 
 use crate::middleware::auth::{JwtClaims, get_user_id, hash_token};
 use crate::services::password::PasswordService;
@@ -430,6 +430,7 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         return;
     }
 
+    let role = require_stored!(res, UserRole, &user_row.role, &user_row.id);
     // Password verification is only the first factor when TOTP is enabled.
     let enabled_totp = match ts::totp_secrets
         .filter(ts::user_id.eq(&user_row.id))
@@ -519,7 +520,6 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         .await;
 
     let user_id_uuid: Uuid = user_row.id.parse().unwrap_or_default();
-    let role = UserRole::parse_lossy(&user_row.role);
 
     let token = match generate_jwt(
         &user_row.id,
@@ -608,7 +608,7 @@ pub async fn me(depot: &mut Depot, res: &mut Response) {
                 email: user_row.email,
                 display_name: user_row.display_name,
                 avatar_url: user_row.avatar_url,
-                role: UserRole::parse_lossy(&user_row.role),
+                role: require_stored!(res, UserRole, &user_row.role, &user_row.id),
                 storage_used: user_row.storage_used,
                 storage_quota: user_row.storage_quota.unwrap_or(0),
             };
@@ -696,7 +696,7 @@ pub async fn update_me(req: &mut Request, depot: &mut Depot, res: &mut Response)
                 email: user_row.email,
                 display_name: user_row.display_name,
                 avatar_url: user_row.avatar_url,
-                role: UserRole::parse_lossy(&user_row.role),
+                role: require_stored!(res, UserRole, &user_row.role, &user_row.id),
                 storage_used: user_row.storage_used,
                 storage_quota: user_row.storage_quota.unwrap_or(0),
             };

@@ -349,26 +349,11 @@ pub async fn api_delete(path: &str, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Trigger a browser download for short, generated text such as one-time
-/// recovery codes. A data URL avoids sending sensitive contents elsewhere.
+/// Keep generated files in the browser, including large workbook recovery bundles.
 pub fn download_text_file(file_name: &str, contents: &str) -> Result<(), String> {
-    use base64::Engine;
-
-    let encoded = base64::engine::general_purpose::STANDARD.encode(contents);
-    let href = format!("data:text/plain;charset=utf-8;base64,{encoded}");
-    let window = web_sys::window().ok_or_else(|| "no global window object".to_string())?;
-    let document = window
-        .document()
-        .ok_or_else(|| "no document object".to_string())?;
-    let anchor: web_sys::HtmlAnchorElement = document
-        .create_element("a")
-        .map_err(|error| format!("{error:?}"))?
-        .dyn_into()
-        .map_err(|_| "failed to create anchor element".to_string())?;
-    anchor.set_href(&href);
-    anchor.set_download(file_name);
-    anchor.click();
-    Ok(())
+    let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(contents));
+    let blob = web_sys::Blob::new_with_str_sequence(&parts).map_err(|e| format!("{e:?}"))?;
+    download_blob(file_name, &blob)
 }
 
 /// Export a document via the authenticated POST endpoint and trigger a
@@ -379,8 +364,21 @@ pub async fn export_document(
     version: i32,
     token: &str,
 ) -> Result<(), String> {
+    export_sheet(doc_id, format, version, token, None).await
+}
+
+pub async fn export_sheet(
+    doc_id: &str,
+    format: &str,
+    version: i32,
+    token: &str,
+    sheet: Option<uuid::Uuid>,
+) -> Result<(), String> {
+    let query = sheet
+        .map(|id| format!("&sheet_id={id}"))
+        .unwrap_or_default();
     authenticated_download(
-        &format!("{API_BASE}/documents/{doc_id}/export/{format}?expected_version={version}"),
+        &format!("{API_BASE}/documents/{doc_id}/export/{format}?expected_version={version}{query}"),
         "POST",
         &format!("export.{format}"),
         token,
@@ -460,8 +458,10 @@ async fn authenticated_download(
         .dyn_into()
         .map_err(|_| "response body is not a Blob".to_string())?;
 
-    let object_url =
-        web_sys::Url::create_object_url_with_blob(&blob).map_err(|e| format!("{:?}", e))?;
+    download_blob(&file_name, &blob)
+}
+fn download_blob(file_name: &str, blob: &web_sys::Blob) -> Result<(), String> {
+    let window = web_sys::window().ok_or("no global window object")?;
     let document = window
         .document()
         .ok_or_else(|| "no document object".to_string())?;
@@ -470,8 +470,10 @@ async fn authenticated_download(
         .map_err(|e| format!("{:?}", e))?
         .dyn_into()
         .map_err(|_| "failed to create anchor element".to_string())?;
+    let object_url =
+        web_sys::Url::create_object_url_with_blob(blob).map_err(|e| format!("{e:?}"))?;
     anchor.set_href(&object_url);
-    anchor.set_download(&file_name);
+    anchor.set_download(file_name);
     anchor.click();
     let _ = web_sys::Url::revoke_object_url(&object_url);
 

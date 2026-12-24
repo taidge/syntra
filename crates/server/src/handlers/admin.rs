@@ -3,15 +3,15 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::NewUser;
+use crate::database::schema::activity_logs::dsl as a;
+use crate::database::schema::documents::dsl as d;
+use crate::database::schema::files::dsl as f;
+use crate::database::schema::sessions::dsl as sess;
+use crate::database::schema::users::dsl as u;
+use crate::error::AppError;
 use chrono::Utc;
 use syntra_core::dto::{AdminStats, ApiResponse};
-use syntra_core::error::AppError;
-use syntra_core::models::NewUser;
-use syntra_core::schema::activity_logs::dsl as a;
-use syntra_core::schema::documents::dsl as d;
-use syntra_core::schema::files::dsl as f;
-use syntra_core::schema::sessions::dsl as sess;
-use syntra_core::schema::users::dsl as u;
 
 use crate::middleware::auth::{get_user_id, get_user_role};
 

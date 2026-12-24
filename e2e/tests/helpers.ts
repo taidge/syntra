@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { APIRequestContext, expect } from '@playwright/test';
 
 const API_BASE = '/api/v1';
@@ -82,14 +83,11 @@ export async function createFolder(
   return { response, body };
 }
 
-// Generate unique values per test run
-let counter = 0;
-export function uniqueEmail(): string {
-  counter++;
-  return `user_${Date.now()}_${counter}@test.com`;
+// Workers and parallel CI shards must never share accounts.
+export function uniqueUsername(): string {
+  return 'user_' + randomBytes(10).toString('hex');
 }
 
-export function uniqueUsername(): string {
-  counter++;
-  return `user_${Date.now()}_${counter}`;
+export function uniqueEmail(): string {
+  return uniqueUsername() + '@test.com';
 }

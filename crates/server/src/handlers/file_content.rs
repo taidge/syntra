@@ -1,12 +1,12 @@
 use crate::database::DbConnection;
 use crate::services::StorageBackend;
+use crate::{
+    database::models::{DocumentType, File},
+    database::schema::documents::dsl as d,
+    error::AppError,
+};
 use diesel::prelude::*;
 use horme::{OptionalExtension, RunQueryDsl};
-use syntra_core::{
-    error::AppError,
-    models::{DocumentType, File},
-    schema::documents::dsl as d,
-};
 use syntra_export::ExportFormat;
 
 pub(super) struct StoredContent {
@@ -74,7 +74,10 @@ pub(super) async fn stored(
             (model.into_bytes(), Some(kind))
         }
     };
-    let kind = kind.as_deref().map(DocumentType::from_stored).transpose()?;
+    let kind = kind
+        .as_deref()
+        .map(crate::database::document_type)
+        .transpose()?;
     let native = kind.is_some();
     let office = kind.and_then(|kind| office_format(file, kind).map(|format| (kind, format)));
     Ok(StoredContent {
@@ -93,10 +96,9 @@ pub(super) async fn download(
     if let Some((kind, format)) = content.office {
         let model = String::from_utf8(content.bytes)
             .map_err(|_| AppError::Internal("Stored document is not UTF-8".into()))?;
-        let bytes =
-            super::convert::export_content(model, kind, format, format.extension().to_owned())
-                .await
-                .map_err(AppError::Internal)?;
+        let bytes = super::convert::export_content(model, kind, format, None)
+            .await
+            .map_err(AppError::Internal)?;
         Ok((bytes, format.mime_type().to_owned()))
     } else {
         Ok((

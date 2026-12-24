@@ -4,8 +4,8 @@ mod common;
 use common::TestServer;
 use diesel::prelude::*;
 use serde_json::{Value, json};
-use syntra_core::models::{Document, File, FileLock, Version};
-use syntra_core::schema::{documents, file_locks, files, sessions, users, versions};
+use syntra_server::database::models::{Document, File, FileLock, Version};
+use syntra_server::database::schema::{documents, file_locks, files, sessions, users, versions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -104,7 +104,7 @@ async fn snapshot(server: &TestServer) -> Value {
     server
         .db
         .run(|conn| {
-            conn.transaction::<_, syntra_core::error::AppError, _>(|conn| {
+            conn.transaction::<_, syntra_server::error::AppError, _>(|conn| {
                 Ok(json!({
                     "files": files::table.order(files::id).load::<File>(conn)?,
                     "documents": documents::table.order(documents::id).load::<Document>(conn)?,

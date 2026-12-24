@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use syntra_collab::{CollabMessage, OpType, Operation};
-use syntra_core::schema::{
+use syntra_server::database::schema::{
     documents::dsl as d, files::dsl as f, operation_log::dsl as ol, users::dsl as u,
     versions::dsl as v,
 };
@@ -252,7 +252,7 @@ async fn durable(server: &TestServer, document: &str) -> DurableState {
 async fn seed_operation_suffix(server: &TestServer, document: &str, count: u64) {
     let document = document.to_owned();
     server.db.run(move |conn| {
-        use syntra_core::{error::AppError, models::{Document, File, NewOperationLogEntry, NewVersion}};
+        use syntra_server::{error::AppError, database::models::{Document, File, NewOperationLogEntry, NewVersion}};
         use diesel::sql_types::{BigInt, Integer, Text};
         conn.immediate_transaction::<_, AppError, _>(|conn| {
             let row = d::documents.find(&document).first::<Document>(conn)?;
@@ -298,7 +298,7 @@ async fn seed_operation_suffix(server: &TestServer, document: &str, count: u64) 
 async fn operation_transaction_snapshot(server: &TestServer, document: &str) -> Value {
     let document = document.to_owned();
     server.db.run(move |conn| {
-        use syntra_core::{error::AppError, models::{Document, File, OperationLogEntry, Version}};
+        use syntra_server::{error::AppError, database::models::{Document, File, OperationLogEntry, Version}};
         use diesel::sql_types::Text;
         #[derive(QueryableByName)]
         struct JsonRow { #[diesel(sql_type = Text)] payload: String }
@@ -1555,8 +1555,8 @@ async fn revocation_during_slow_operation_storage_write_prevents_the_final_trans
     assert!(
         matches!(
             result,
-            Err(syntra_core::error::AppError::Auth(_))
-                | Err(syntra_core::error::AppError::Forbidden(_))
+            Err(syntra_server::error::AppError::Auth(_))
+                | Err(syntra_server::error::AppError::Forbidden(_))
         ),
         "{result:?}"
     );

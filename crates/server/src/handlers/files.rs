@@ -5,10 +5,10 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{File, NewFile};
+use crate::database::schema::files::dsl as f;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, FileResponse, MoveFileRequest};
-use syntra_core::error::AppError;
-use syntra_core::models::{File, NewFile};
-use syntra_core::schema::files::dsl as f;
 
 use crate::handlers::access::{
     check_room_access, load_accessible_file, load_accessible_folder, load_accessible_target_folder,
@@ -422,7 +422,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "docx" | "xlsx" | "pptx"));
     let commit_owner = uid.clone();
     let commit_parent = parent_id_param.clone();
-    let source_version = syntra_core::models::NewFileVersion {
+    let source_version = crate::database::models::NewFileVersion {
         id: Uuid::new_v4().to_string(),
         file_id: file_id_val.to_string(),
         version_number: 0,
@@ -477,7 +477,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                 crate::services::persistence::adjust_quota(connection, &commit_owner, size_val)?;
                 if imported_format {
                     diesel::RunQueryDsl::execute(
-                        diesel::insert_into(syntra_core::schema::file_versions::table)
+                        diesel::insert_into(crate::database::schema::file_versions::table)
                             .values(&source_version),
                         connection,
                     )?;
@@ -555,21 +555,21 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                         .and_then(|document| {
                             serde_json::to_value(document).map_err(|e| e.to_string())
                         })
-                        .map(|value| (value, syntra_core::models::DocumentType::Writer)),
+                        .map(|value| (value, crate::database::models::DocumentType::Writer)),
                     "xlsx" => syntra_export::xlsx::xlsx_to_workbook(&data)
                         .and_then(|document| {
                             serde_json::to_value(document).map_err(|e| e.to_string())
                         })
-                        .map(|value| (value, syntra_core::models::DocumentType::Calc)),
+                        .map(|value| (value, crate::database::models::DocumentType::Calc)),
                     _ => syntra_export::pptx::pptx_to_presentation(&data)
                         .and_then(|document| {
                             serde_json::to_value(document).map_err(|e| e.to_string())
                         })
-                        .map(|value| (value, syntra_core::models::DocumentType::Slides)),
+                        .map(|value| (value, crate::database::models::DocumentType::Slides)),
                 }
                 .and_then(|(value, kind)| {
                     let raw = value.to_string();
-                    crate::services::persistence::validate_snapshot(kind.as_str(), &raw)
+                    crate::services::persistence::validate_snapshot(kind, &raw)
                         .map_err(|error| error.to_string())?;
                     Ok((value, kind, raw))
                 })
@@ -592,7 +592,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                     })
                     .unwrap_or_default();
                 let new_doc_id = Uuid::new_v4();
-                let document = syntra_core::models::NewDocument {
+                let document = crate::database::models::NewDocument {
                     id: new_doc_id.to_string(),
                     file_id: file_id_val.to_string(),
                     doc_type: doc_type.as_str().to_owned(),
@@ -632,7 +632,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                                 ));
                             }
                             diesel::RunQueryDsl::execute(
-                                diesel::insert_into(syntra_core::schema::documents::table)
+                                diesel::insert_into(crate::database::schema::documents::table)
                                     .values(&document),
                                 connection,
                             )?;
@@ -1064,7 +1064,7 @@ pub async fn download_file(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let resolved_file_id = file_row.id.clone();
     let file_name = file_row.name.clone();
     let read_result = if req.query::<bool>("original").unwrap_or(false) {
-        use syntra_core::schema::file_versions::dsl as fv;
+        use crate::database::schema::file_versions::dsl as fv;
         let path = match fv::file_versions
             .filter(fv::file_id.eq(&resolved_file_id))
             .filter(fv::version_number.eq(0))

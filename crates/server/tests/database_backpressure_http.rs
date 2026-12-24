@@ -6,7 +6,7 @@ use salvo::conn::Acceptor;
 use salvo::prelude::*;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use syntra_core::error::AppError;
+use syntra_server::error::AppError;
 use syntra_server::handlers::{documents, files, upload};
 use syntra_server::middleware::auth::jwt_auth_middleware;
 use syntra_server::state::AppState;

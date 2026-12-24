@@ -1093,14 +1093,18 @@ impl Context<'_, '_> {
                     .or_else(|| video.attr("r:embed"))
                     .and_then(|id| self.rels.get(id))
                     .cloned();
-                if let Some(relation) = relation
-                    && let Some(url) =
-                        media(self.archive, &relation, self.warnings, self.media_remaining)
-                {
-                    warn(
-                        self.warnings,
-                        "Embedded video media and geometry are preserved for export; the current editing canvas shows a video placeholder.",
-                    );
+                let url = relation.and_then(|relation| {
+                    if relation.external && relation.kind.ends_with("/video")
+                        && (relation.target.starts_with("https://") || relation.target.starts_with("http://")) {
+                        warn(self.warnings, "External video link preserved without loading the resource.");
+                        Some(relation.target)
+                    } else {
+                        let url = media(self.archive, &relation, self.warnings, self.media_remaining)?;
+                        warn(self.warnings, "Embedded video media and geometry are preserved for export; the current editing canvas shows a video placeholder.");
+                        Some(url)
+                    }
+                });
+                if let Some(url) = url {
                     return Some(SlideElement::Video(SlideVideo {
                         id,
                         x: b.x,
@@ -1176,8 +1180,8 @@ impl Context<'_, '_> {
                 }));
             }
             if let Some(table) = node.desc("tbl") {
-                if table.descendants("gridCol").len() > 1000
-                    || table.children.iter().filter(|n| n.name == "tr").count() > 1000
+                if table.descendants("gridCol").len() > MAX_TABLE_AXIS
+                    || table.children.iter().filter(|n| n.name == "tr").count() > MAX_TABLE_AXIS
                 {
                     warn(
                         self.warnings,
@@ -1207,7 +1211,7 @@ impl Context<'_, '_> {
                         if cell.flag("hMerge") == Some(true) || cell.flag("vMerge") == Some(true) {
                             continue;
                         }
-                        if cells.len() >= 50000 {
+                        if cells.len() >= MAX_TABLE_CELLS {
                             warn(
                                 self.warnings,
                                 "DrawingML table exceeds the supported cell budget; the entire table is omitted from editing and the original retains the complete table.",
@@ -1263,7 +1267,7 @@ impl Context<'_, '_> {
                         });
                     }
                 }
-                return Some(SlideElement::Table(SlideTable {
+                let model = SlideTable {
                     id,
                     x: b.x,
                     y: b.y,
@@ -1273,7 +1277,12 @@ impl Context<'_, '_> {
                     column_widths: columns,
                     row_heights,
                     cells,
-                }));
+                };
+                if let Err(error) = model.validate_grid() {
+                    warn(self.warnings, error);
+                    return None;
+                }
+                return Some(SlideElement::Table(model));
             }
             warn(
                 self.warnings,
@@ -1398,99 +1407,270 @@ impl Context<'_, '_> {
         }))
     }
 }
-fn animations(
-    node: &Node,
-    ids: &BTreeMap<String, Uuid>,
-    out: &mut Vec<Animation>,
-    warnings: &mut Vec<String>,
-) {
-    if ((node.name == "par"
-        && node.child("cTn").is_some_and(|n| {
-            n.attr("presetID").is_some()
-                || matches!(
-                    n.attr("nodeType"),
-                    Some("clickEffect" | "withEffect" | "afterEffect")
-                )
-        }))
-        || matches!(node.name.as_str(), "animEffect" | "animScale" | "set"))
-        && let Some(effect) = node
-            .desc("animEffect")
-            .or_else(|| node.desc("animScale"))
-            .or_else(|| node.desc("set"))
-            .or_else(|| {
-                matches!(node.name.as_str(), "animEffect" | "animScale" | "set").then_some(node)
-            })
-    {
-        let target = effect
+struct Timeline<'a> {
+    page: usize,
+    ids: &'a BTreeMap<String, Uuid>,
+    out: &'a mut Vec<Animation>,
+    warnings: &'a mut Vec<String>,
+    path: Vec<TimingGroup>,
+    next: u32,
+}
+
+impl Timeline<'_> {
+    fn loss(&mut self, node: &Node, reason: &str) {
+        let id = node
             .desc("spTgt")
             .and_then(|n| n.attr("spid"))
-            .and_then(|id| ids.get(id))
-            .copied();
-        if let Some(target_id) = target {
-            let timing = node.child("cTn");
-            let preset = timing.and_then(|n| n.attr("presetID")).unwrap_or_default();
-            let filter = effect.attr("filter").unwrap_or_default();
-            let kind = if effect.name == "set" {
-                AnimationEffect::Appear
-            } else if filter.contains("fade") {
-                AnimationEffect::Fade
-            } else if filter.contains("zoom") || effect.name == "animScale" {
-                AnimationEffect::Zoom
-            } else if filter.contains("fly") || filter.contains("slide") {
-                AnimationEffect::FlyIn
-            } else if filter.contains("pulse") {
-                AnimationEffect::Pulse
-            } else {
-                match preset {
-                    "1" => AnimationEffect::Appear,
-                    "10" => AnimationEffect::Fade,
-                    "2" => AnimationEffect::FlyIn,
-                    _ => {
-                        warn(
-                            warnings,
-                            "Unsupported animation effects are approximated; complex timing paths remain available in the original.",
-                        );
-                        AnimationEffect::Appear
+            .unwrap_or("unknown");
+        warn(
+            self.warnings,
+            format!("Slide {}, shape {id}: {reason} ({})", self.page, node.name),
+        );
+    }
+    fn conditions(&mut self, t: &Node, name: &str) -> Vec<TimingCondition> {
+        let mut out = vec![];
+        for cond in t.child(name).into_iter().flat_map(|l| &l.children) {
+            let delay = match cond.attr("delay").unwrap_or("0") {
+                "indefinite" => None,
+                d => match d.parse() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        self.loss(cond, "Unsupported event delay");
+                        continue;
                     }
-                }
+                },
             };
-            let kind = if effect.attr("transition") == Some("out") {
-                AnimationEffect::Disappear
+            let event = cond.attr("evt");
+            if event.is_some_and(|e| !TimingCondition::valid_event(e)) {
+                self.loss(cond, "Unsupported event");
+                continue;
+            }
+            let source = if let Some(n) = cond.child("tn") {
+                let Some(id) = n.attr("val").and_then(|v| v.parse().ok()) else {
+                    self.loss(cond, "Missing dependency node");
+                    continue;
+                };
+                Some(TimingSource::Node(id))
+            } else if let Some(n) = cond.desc("spTgt") {
+                let Some(id) = n.attr("spid").and_then(|v| self.ids.get(v)) else {
+                    self.loss(cond, "Missing event shape");
+                    continue;
+                };
+                Some(TimingSource::Shape(*id))
+            } else if cond.desc("sldTgt").is_some() {
+                Some(TimingSource::Slide)
+            } else if !cond.children.is_empty() {
+                self.loss(cond, "Unsupported event source");
+                continue;
             } else {
-                kind
+                None
             };
-            let duration = effect
-                .descendants("cTn")
-                .iter()
-                .find_map(|n| n.num("dur"))
-                .or_else(|| timing.and_then(|n| n.num("dur")))
-                .unwrap_or(500.0);
-            let trigger = match timing
-                .and_then(|n| n.attr("nodeType"))
-                .unwrap_or("clickEffect")
-            {
-                "withEffect" => AnimationTrigger::WithPrevious,
-                "afterEffect" => AnimationTrigger::AfterPrevious,
-                _ => AnimationTrigger::OnClick,
-            };
-            let delay = timing
-                .and_then(|n| n.child("stCondLst"))
-                .and_then(|n| n.desc("cond"))
-                .and_then(|n| n.num("delay"))
-                .unwrap_or(0.0);
-            out.push(Animation {
-                target_id,
-                effect: kind,
-                trigger,
-                duration_ms: duration.clamp(0.0, u32::MAX as f64) as u32,
-                delay_ms: delay.clamp(0.0, u32::MAX as f64) as u32,
-                order: out.len() as u32,
+            out.push(TimingCondition {
+                event: event.map(str::to_owned),
+                source,
+                delay_ms: delay,
             });
-            return;
+        }
+        out
+    }
+    fn time(&mut self, t: &Node) -> NodeTiming {
+        let mut number = |key| match t.attr(key)? {
+            "indefinite" => Some(TimeValue::Indefinite),
+            value => match value.parse() {
+                Ok(n) => Some(TimeValue::Value(n)),
+                Err(_) => {
+                    self.loss(t, "Invalid duration or repeat value");
+                    None
+                }
+            },
+        };
+        NodeTiming {
+            id: t.attr("id").and_then(|v| v.parse().ok()),
+            duration_ms: number("dur"),
+            repeat_count: number("repeatCount"),
+            repeat_duration_ms: number("repeatDur"),
+            start: self.conditions(t, "stCondLst"),
+            end: self.conditions(t, "endCondLst"),
         }
     }
-    for child in &node.children {
-        animations(child, ids, out, warnings);
+    fn visit(&mut self, node: &Node, parent: Option<usize>) {
+        let tag = node.name.as_str();
+        if matches!(tag, "par" | "seq")
+            && let Some(t) = node.child("cTn")
+        {
+            let ty = t.attr("nodeType");
+            let depth = self.path.len();
+            let mut current = parent;
+            if matches!(ty, Some("clickEffect" | "withEffect" | "afterEffect"))
+                || t.attr("presetID").is_some()
+            {
+                let trigger = match ty {
+                    Some("withEffect") => AnimationTrigger::WithPrevious,
+                    Some("afterEffect") => AnimationTrigger::AfterPrevious,
+                    _ => AnimationTrigger::OnClick,
+                };
+                let timing = self.time(t);
+                current = Some(self.out.len());
+                self.out.push(Animation {
+                    timing_path: self.path.clone(),
+                    timing,
+                    trigger,
+                    order: self.out.len() as u32,
+                    behaviors: vec![],
+                });
+            } else if !matches!(ty, Some("tmRoot" | "mainSeq")) {
+                self.next += 1;
+                let timing = self.time(t);
+                self.path.push(TimingGroup {
+                    index: self.next,
+                    sequential: tag == "seq",
+                    timing,
+                });
+            }
+            for child in t.child("childTnLst").into_iter().flat_map(|n| &n.children) {
+                self.visit(child, current);
+            }
+            self.path.truncate(depth);
+            return;
+        }
+        match tag {
+            "animEffect" | "animScale" | "animMotion" | "set" => {
+                let Some(target_id) = node
+                    .child("cBhvr")
+                    .and_then(|n| n.child("tgtEl"))
+                    .and_then(|n| n.desc("spTgt"))
+                    .and_then(|n| n.attr("spid"))
+                    .and_then(|v| self.ids.get(v))
+                    .copied()
+                else {
+                    self.loss(node, "Missing animation target");
+                    return;
+                };
+                if node.desc("pRg").is_some() {
+                    self.loss(node, "Unsupported text range");
+                }
+                let filter = node.attr("filter").unwrap_or_default();
+                let effect = match tag {
+                    "animMotion" | "animScale" => {
+                        let mut point = |key| {
+                            let v = node.child(key)?;
+                            let coordinate = |name| v.attr(name)?.parse::<i32>().ok();
+                            match (coordinate("x"), coordinate("y")) {
+                                (Some(x), Some(y)) => Some(AnimationPoint { x, y }),
+                                _ => {
+                                    self.loss(v, "Invalid animation vector");
+                                    None
+                                }
+                            }
+                        };
+                        let vectors = AnimationVectors {
+                            by: point("by"),
+                            from: point("from"),
+                            to: point("to"),
+                        };
+                        let rotation_center = point("rCtr");
+                        let path = node
+                            .attr("path")
+                            .filter(|v| !v.trim().is_empty())
+                            .map(str::to_owned);
+                        if vectors.by.is_none()
+                            && vectors.to.is_none()
+                            && (tag == "animScale" || path.is_none())
+                        {
+                            self.loss(node, "Missing animation path or destination");
+                            return;
+                        }
+                        if tag == "animScale" {
+                            let zoom_contents = match node.attr("zoomContents") {
+                                Some("1" | "true") => Some(true),
+                                Some("0" | "false") => Some(false),
+                                None => None,
+                                _ => {
+                                    self.loss(node, "Invalid zoomContents");
+                                    None
+                                }
+                            };
+                            AnimationEffect::Scale {
+                                vectors,
+                                zoom_contents,
+                            }
+                        } else {
+                            let origin = match node.attr("origin") {
+                                Some("layout") => MotionOrigin::Layout,
+                                None | Some("parent") => MotionOrigin::Parent,
+                                _ => {
+                                    self.loss(node, "Unknown motion origin");
+                                    MotionOrigin::Parent
+                                }
+                            };
+                            AnimationEffect::Motion {
+                                path,
+                                origin,
+                                vectors,
+                                rotation_center,
+                            }
+                        }
+                    }
+                    "set" => match node
+                        .child("to")
+                        .and_then(|n| n.child("strVal"))
+                        .and_then(|v| v.attr("val"))
+                    {
+                        Some("visible") => AnimationEffect::Visibility(true),
+                        Some("hidden") => AnimationEffect::Visibility(false),
+                        _ => {
+                            self.loss(node, "Unsupported set value");
+                            return;
+                        }
+                    },
+                    _ if node.attr("transition") == Some("out") => AnimationEffect::Disappear,
+                    _ if filter.contains("fade") => AnimationEffect::Fade,
+                    _ if filter.contains("zoom") => AnimationEffect::Zoom,
+                    _ if filter.contains("fly") || filter.contains("slide") => {
+                        AnimationEffect::FlyIn
+                    }
+                    _ if filter.contains("pulse") => AnimationEffect::Pulse,
+                    _ if filter == "appear" => AnimationEffect::Appear,
+                    _ => {
+                        self.loss(node, "Unsupported animation approximated");
+                        AnimationEffect::Appear
+                    }
+                };
+                let timing = node
+                    .child("cBhvr")
+                    .and_then(|n| n.child("cTn"))
+                    .map(|t| self.time(t))
+                    .unwrap_or_default();
+                let timing_path = parent
+                    .map(|i| self.path[self.out[i].timing_path.len()..].to_vec())
+                    .unwrap_or_default();
+                let behavior = AnimationBehavior {
+                    timing_path,
+                    target_id,
+                    effect,
+                    timing,
+                };
+                if let Some(index) = parent {
+                    self.out[index].behaviors.push(behavior);
+                } else {
+                    self.out.push(Animation {
+                        timing_path: self.path.clone(),
+                        timing: NodeTiming::default(),
+                        trigger: AnimationTrigger::OnClick,
+                        order: self.out.len() as u32,
+                        behaviors: vec![behavior],
+                    });
+                }
+            }
+            "anim" | "animRot" | "animClr" | "cmd" | "audio" | "video" => {
+                self.loss(node, "Unsupported timing node")
+            }
+            _ => {
+                for child in &node.children {
+                    self.visit(child, parent);
+                }
+            }
+        }
     }
 }
 pub(super) fn import(
@@ -1516,7 +1696,7 @@ pub(super) fn import(
     let mut media_remaining =
         MediaImporter::new(result.metadata.slide_width, result.metadata.slide_height);
     let mut points_remaining = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200;
-    for path in paths {
+    for (page, path) in paths.iter().enumerate() {
         let root = xml::part(archive, path)?;
         let rels = xml::relationships(archive, path)?;
         let layout_part = rels
@@ -1722,12 +1902,21 @@ pub(super) fn import(
         };
         inherited_elements.extend(context.objects(tree, Matrix::default()));
         slide.elements = inherited_elements;
-        if root.desc("timing").is_some() {
+        if let Some(timing) = root.desc("timing") {
             warn(
                 context.warnings,
                 "Representable animation timing is preserved for export; the editing canvas does not play the full PowerPoint animation timeline.",
             );
-            animations(&root, &context.ids, &mut slide.animations, context.warnings);
+            Timeline {
+                page: page + 1,
+                ids: &context.ids,
+                out: &mut slide.animations,
+                warnings: context.warnings,
+                path: vec![],
+                next: 0,
+            }
+            .visit(timing, None);
+            slide.animations.retain(|a| !a.behaviors.is_empty());
             if slide.animations.is_empty() {
                 warn(
                     context.warnings,

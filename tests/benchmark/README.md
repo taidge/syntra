@@ -148,3 +148,66 @@ browser saving, persistence after SIGKILL, and WebSocket replay.
 Respect the caller's Cargo and temporary-directory configuration. Do not invoke
 retired cache aliases, mutate global proxy settings, push a branch, trigger paid
 resources or label a prepared matrix as executed platform acceptance.
+
+## Calc history and remote merge
+
+Run `./scripts/benchmark-calc-history.ps1 -Samples 3` from the repository.
+Add `-Release` to measure an optimized build. Each depth runs in its own
+process on 10,000 populated cells. The same 100 pending values and one remote
+change are present at merge time. Only 0, 20 or 100 edits have history.
+The test checks that undo restores each recorded value without reverting the
+remote cell. The JSON report in Cargo's target directory records elapsed
+microseconds, encoded history bytes and peak process RSS including setup.
+The second phase runs the same depth of row inserts, sheet moves and row
+deletes on a separate two-sheet workbook with a chart and a cross-sheet
+formula. Before this loop, `first_move_us` includes the first layout write,
+`moves99_us` times the next 99 moves, and `sparse10_us` times ten insert/undo
+pairs on the small sheet. The large sheet's native records stay shared until
+the first edit to that sheet. Compare timings only with similarly warmed runs.
+The loop verifies the anchor, formula, surviving values and retained depth.
+Compare `commands_us`, `replay_us` and `structural_bytes` between repeated runs
+on the same host and build profile. Peak RSS covers both phases.
+
+The `isolated` array uses a separate process for each scenario on 10,000
+cells, 65 charts and 64 tiny PNG images. `first_move` runs one sheet move,
+`moves` runs 100 moves including the first, and `sparse` runs ten insert/undo
+pairs on the small sheet. Each process checks that the large sheet's native
+map still shares its original cell entry. The setup and final peaks are
+process high-water marks. Their difference cannot measure all allocations.
+
+Three more isolated processes exercise synthetic image payloads without
+decoding them. `media_delete` retains an 8 MiB payload in history,
+`media_evict` acknowledges the deletion to advance the merge base, then
+performs 100 edits and checks the weak
+reference expires, and `media_reject` checks a 20 MiB payload plus metadata
+exceeds the history budget without changing the revision or sheet count.
+
+`validations` compares a full rewrite scan with a lookup by target sheet
+on the same 10,002 custom formulas. It checks identical replacement text
+and rule order for both affected rules. The timings exclude hydration,
+index construction and applying the edits to history.
+
+`layout` times the first row insertion with 10,000 named ranges and
+2,000 merged regions on an unrelated tab. After insertion, undo, redo
+and moving the tab, it checks that the original names, sheet fields
+and merged ranges still share their allocations. History size includes
+the insertion and move. The setup peak includes hydration.
+
+## Mixed export recovery
+
+```powershell
+cargo test --locked -p syntra-server --lib mixed_export_recovery -- --ignored --nocapture
+```
+
+The test blocks SQLite writes for 121 seconds after writing an unpublished
+DOCX. Two worker processes then share one database and local store. Each
+tenant has one small and one large document per format (DOCX, XLSX, PPTX).
+The test checks renewal, stale publication rejection, reclaim counts,
+orphan cleanup with an advanced scan clock and all twelve decoded outputs.
+Times start at unlock and include process startup. They exclude cleanup
+and decoding.
+
+On Windows in a debug build, one run took 528 ms (22.73 jobs/s).
+Claim waits in milliseconds were 65, 168, 205, 258, 294, 330 for one
+tenant and 51, 126, 191, 274, 307, 348 for the other. These observations
+describe a recovery test under local load, not release capacity targets.

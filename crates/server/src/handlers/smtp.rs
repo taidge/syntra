@@ -4,10 +4,10 @@ use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
+use crate::database::models::{NewSmtpSettings, SmtpSettings};
+use crate::database::schema::smtp_settings::dsl as smtp;
+use crate::error::AppError;
 use syntra_core::dto::{ApiResponse, SmtpSettingsRequest, SmtpSettingsResponse};
-use syntra_core::error::AppError;
-use syntra_core::models::{NewSmtpSettings, SmtpSettings};
-use syntra_core::schema::smtp_settings::dsl as smtp;
 
 use crate::middleware::auth::{get_user_id, get_user_role};
 
