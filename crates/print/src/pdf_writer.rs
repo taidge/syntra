@@ -306,14 +306,22 @@ fn printable_document(content: &Value) -> Result<WriterDocument, String> {
 
 pub(super) fn render(content: &Value) -> Result<PrintDocument, String> {
     let document = printable_document(content)?;
+    render_document(&document, false)
+}
+
+pub(super) fn render_document(
+    document: &WriterDocument,
+    editing: bool,
+) -> Result<PrintDocument, String> {
     let fields = pages::BodyPages::seed(false);
-    let (labels, _) = fields.evaluate(&document)?;
-    let mut plan = LayoutPlan::new(&document);
+    let (labels, _) = fields.evaluate(document)?;
+    let mut plan = LayoutPlan::new(document);
+    plan.editing = editing;
     if plan.pictures == PictureFlow::Paper {
         // A standalone reader has no separate artwork layer or page probes.
         plan.pictures = PictureFlow::Continuous;
     }
-    render_layout(&document, &plan, None, false, &fields, &labels)
+    render_layout(document, &plan, None, false, &fields, &labels)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,6 +332,7 @@ enum PictureFlow {
 }
 
 struct LayoutPlan<'a> {
+    editing: bool,
     sections: Vec<&'a DocumentSection>,
     columns: ColumnPlan,
     measured_columns: bool,
@@ -388,6 +397,7 @@ impl<'a> LayoutPlan<'a> {
         Self {
             sections,
             columns,
+            editing: false,
             measured_columns,
             shared,
             pictures: if anchors > 1 && separate_pictures {
@@ -471,6 +481,7 @@ fn render_layout(
         .map(|format| (format.block_id, format))
         .collect::<HashMap<_, _>>();
     let mut state = WriterState {
+        editing: plan.editing,
         fields: FieldLabels::collect(document, labels, fields.track_sequences)?,
         wrap_pages: fields.wrap_pages.iter(),
         physical: 1,
@@ -819,7 +830,7 @@ fn styled_field(
         )
         .unwrap();
     }
-    styled_run(run, label, out, line, metrics, None)?;
+    styled_run(run, label, out, line, metrics, None, None)?;
     if slot.is_some() {
         out.push_str("</span>");
     }
@@ -827,6 +838,7 @@ fn styled_field(
 }
 
 struct WriterState<'a> {
+    editing: bool,
     fields: FieldLabels<'a>,
     wrap_pages: std::slice::Iter<'a, bool>,
     // Initial parity for explicit breaks before PDF measurements exist.
@@ -1252,16 +1264,27 @@ impl WriterState<'_> {
                     } else {
                         ""
                     };
+                    let identity = if self.editing {
+                        format!(r#" data-writer-id="{id}""#)
+                    } else {
+                        String::new()
+                    };
                     write!(
                         out,
-                        r#"<{tag}{role}{class}{boundary}{tabs}{measure} style="{style}{extra}">"#
+                        r#"<{tag}{role}{class}{boundary}{tabs}{measure}{identity} style="{style}{extra}">"#
                     )
                     .unwrap();
                     if let Some(notes) = notes {
                         notes.row(None, out, spacing);
                     }
                     if part.first() {
-                        self.numbering(format, out, line_box.as_ref(), None);
+                        if self.editing && format.is_some_and(|f| f.numbering_label.is_some()) {
+                            out.push_str(r#"<span contenteditable="false" data-writer-marker>"#);
+                            self.numbering(format, out, line_box.as_ref(), None);
+                            out.push_str("</span>");
+                        } else {
+                            self.numbering(format, out, line_box.as_ref(), None);
+                        }
                     }
                     self.runs(content, out, line_box.as_ref(), part)?;
                     if tag == "p"
@@ -1269,7 +1292,7 @@ impl WriterState<'_> {
                         && part.last()
                         && content.iter().all(|run| run.text.is_empty())
                     {
-                        out.push_str("&#160;");
+                        out.push_str(if self.editing { "<br>" } else { "&#160;" });
                     }
                     write!(out, "</{tag}>").unwrap();
                 }
@@ -1458,7 +1481,18 @@ impl WriterState<'_> {
                     "<li style=\"list-style:none\"><{tag}{role}{tabs} style=\"{style}\">"
                 ));
                 self.numbering(Some(&layout.format), out, line_box.as_ref(), Some(layout));
+                if self.editing {
+                    write!(
+                        out,
+                        r#"<span data-writer-id="{}" data-list-item>"#,
+                        layout.format.block_id
+                    )
+                    .unwrap();
+                }
                 self.runs(&item.runs, out, line_box.as_ref(), Default::default())?;
+                if self.editing {
+                    out.push_str("</span>");
+                }
                 write!(out, "</{tag}>").unwrap();
             } else {
                 let tabs = tab_attributes(&item.runs, None);
@@ -2223,7 +2257,7 @@ impl<'a> NoteLayout<'a> {
                         if left < 0. { Frame::Paper } else { Frame::Note },
                     )?;
                 } else {
-                    styled_run(run, text, out, None, self.metrics, marker)?;
+                    styled_run(run, text, out, None, self.metrics, marker, None)?;
                 }
             }
             // Count only pictures in this fragment. A zero-width float reserves
@@ -2260,12 +2294,19 @@ impl WriterState<'_> {
     ) -> Result<(), String> {
         let metrics = &self.professional.font_metrics;
         for (j, run, text) in part.runs(runs) {
+            if self.editing && run.is_object() {
+                write!(
+                    out,
+                    r#"<span contenteditable="false" data-writer-object="{j}">"#
+                )
+                .unwrap();
+            }
             if run.field.is_some() {
                 if part.measure {
                     write!(out, r#"<span data-writer-run="{j}" data-writer-counter>"#).unwrap();
                 }
                 styled_field(run, &self.fields, out, line, metrics)?;
-                if part.measure {
+                if part.measure || self.editing {
                     out.push_str("</span>");
                 }
                 continue;
@@ -2275,6 +2316,9 @@ impl WriterState<'_> {
                     plan.reference(note, metrics, &self.fields, out)?;
                 } else {
                     writer_note_html(note, out);
+                }
+                if self.editing {
+                    out.push_str("</span>");
                 }
                 continue;
             }
@@ -2330,9 +2374,17 @@ impl WriterState<'_> {
                 };
                 picture_frame(picture, run.link.as_deref(), out, mode)?;
             } else {
-                styled_run(run, text, out, line, metrics, None)?;
+                styled_run(
+                    run,
+                    text,
+                    out,
+                    line,
+                    metrics,
+                    None,
+                    self.editing.then_some(j),
+                )?;
             }
-            if measure {
+            if measure || (self.editing && run.picture.is_some()) {
                 out.push_str("</span>");
             }
         }
@@ -2347,6 +2399,7 @@ fn styled_run(
     line: Option<&FontLineBox>,
     metrics: &std::collections::BTreeMap<String, FontMetrics>,
     marker: Option<(&mut pagination::Markers<'_>, usize, usize)>,
+    editable_run: Option<usize>,
 ) -> Result<(), String> {
     if let Some(picture) = &run.picture {
         return writer_picture_html(picture, run.link.as_deref(), out);
@@ -2381,7 +2434,15 @@ fn styled_run(
     } else {
         ""
     };
-    out.push_str(&format!("<span style=\"{direction}{family}{size}color:{};background:{};font-weight:{};font-style:{};text-decoration:{decoration};vertical-align:{}{baseline}\">",color(run.color.as_deref(),"inherit"),color(run.background_color.as_deref(),"transparent"),if run.bold {"bold"} else {"normal"},if run.italic {"italic"} else {"normal"},if run.superscript {"super"} else if run.subscript {"sub"} else {"baseline"}));
+    out.push_str("<span");
+    if let Some(index) = editable_run {
+        write!(
+            out,
+            r#" class="writer-surface-run" data-writer-run="{index}""#
+        )
+        .unwrap();
+    }
+    out.push_str(&format!(" style=\"{direction}{family}{size}color:{};background:{};font-weight:{};font-style:{};text-decoration:{decoration};vertical-align:{}{baseline}\">",color(run.color.as_deref(),"inherit"),color(run.background_color.as_deref(),"transparent"),if run.bold {"bold"} else {"normal"},if run.italic {"italic"} else {"normal"},if run.superscript {"super"} else if run.subscript {"sub"} else {"baseline"}));
     if let Some((markers, i, j)) = marker {
         markers.text(i, j, text, out);
     } else {

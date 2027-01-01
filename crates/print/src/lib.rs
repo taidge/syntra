@@ -14,6 +14,8 @@ mod slide_text;
 pub use slide_text::slide_text_html;
 #[path = "pdf_writer.rs"]
 mod writer;
+#[cfg(feature = "writer-editor")]
+pub mod writer_editor;
 mod writer_tabs;
 pub use writer::{
     Artwork, PageProbe, PageProbes, Printed, RunningLine, WRITER_CSS, bind_page_fields,
