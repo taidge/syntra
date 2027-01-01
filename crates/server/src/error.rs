@@ -24,6 +24,9 @@ pub enum AppError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    #[error("{0}")]
+    Format(#[from] syntra_core::diagnostic::Diagnostic),
+
     /// 408 - The request body stopped making progress or exceeded its deadline.
     #[error("Request timeout: {0}")]
     Timeout(String),
@@ -77,7 +80,7 @@ impl AppError {
             AppError::Auth(_) => 401,
             AppError::NotFound(_) => 404,
             AppError::Forbidden(_) => 403,
-            AppError::Validation(_) => 400,
+            AppError::Validation(_) | AppError::Format(_) => 400,
             AppError::Timeout(_) => 408,
             AppError::Conflict(_) => 409,
             AppError::RateLimit(_) => 429,
@@ -94,6 +97,10 @@ impl AppError {
             code: self.status_code(),
             message: self.to_string(),
             details: None,
+            diagnostics: match self {
+                Self::Format(diagnostic) => vec![diagnostic.clone()],
+                _ => Vec::new(),
+            },
         }
     }
 }
@@ -101,11 +108,5 @@ impl AppError {
 impl From<diesel::result::Error> for AppError {
     fn from(e: diesel::result::Error) -> Self {
         Self::database(e)
-    }
-}
-
-impl From<horme::Error> for AppError {
-    fn from(error: horme::Error) -> Self {
-        Self::database(error)
     }
 }

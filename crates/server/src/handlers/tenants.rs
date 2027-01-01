@@ -1,6 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -68,13 +68,7 @@ pub async fn create_tenant(req: &mut Request, depot: &mut Depot, res: &mut Respo
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Check domain uniqueness if provided.
     if let Some(ref domain) = body.domain {
@@ -146,13 +140,7 @@ pub async fn list_tenants(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let offset_val = ((page.saturating_sub(1)) * per_page) as i64;
     let limit_val = per_page as i64;
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match t::tenants
         .order(t::created_at.desc())
@@ -185,13 +173,7 @@ pub async fn get_tenant(req: &mut Request, depot: &mut Depot, res: &mut Response
     let state = crate::require_app_state!(depot, res);
     let tenant_id: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match t::tenants
         .filter(t::id.eq(&tenant_id))
@@ -202,7 +184,7 @@ pub async fn get_tenant(req: &mut Request, depot: &mut Depot, res: &mut Response
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(tenant_to_json(&tenant))));
         }
-        Err(horme::Error::Query(diesel::result::Error::NotFound)) => {
+        Err(diesel::result::Error::NotFound) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
                 AppError::NotFound("Tenant not found".into()).to_response(),
@@ -250,13 +232,7 @@ pub async fn update_tenant(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now().to_rfc3339();
 
@@ -334,7 +310,7 @@ pub async fn update_tenant(req: &mut Request, depot: &mut Depot, res: &mut Respo
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(tenant_to_json(&tenant))));
         }
-        Err(horme::Error::Query(diesel::result::Error::NotFound)) => {
+        Err(diesel::result::Error::NotFound) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
                 AppError::NotFound("Tenant not found".into()).to_response(),
@@ -359,13 +335,7 @@ pub async fn deactivate_tenant(req: &mut Request, depot: &mut Depot, res: &mut R
     let state = crate::require_app_state!(depot, res);
     let tenant_id: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now().to_rfc3339();
 
@@ -405,13 +375,7 @@ pub async fn list_tenant_users(req: &mut Request, depot: &mut Depot, res: &mut R
     let state = crate::require_app_state!(depot, res);
     let tenant_id: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify tenant exists.
     let tenant_exists: i64 = t::tenants
@@ -493,13 +457,7 @@ pub async fn tenant_stats(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let state = crate::require_app_state!(depot, res);
     let tenant_id: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify tenant exists and fetch it.
     let tenant: Tenant = match t::tenants
@@ -508,7 +466,7 @@ pub async fn tenant_stats(req: &mut Request, depot: &mut Depot, res: &mut Respon
         .await
     {
         Ok(ten) => ten,
-        Err(horme::Error::Query(diesel::result::Error::NotFound)) => {
+        Err(diesel::result::Error::NotFound) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
                 AppError::NotFound("Tenant not found".into()).to_response(),

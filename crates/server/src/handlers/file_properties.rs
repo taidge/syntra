@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -31,13 +31,7 @@ pub async fn list_properties(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let file_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match crate::handlers::access::load_accessible_file(&mut conn, &file_id_param, &uid, "viewer")
         .await

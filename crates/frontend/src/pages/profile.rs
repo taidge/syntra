@@ -140,9 +140,40 @@ pub fn Profile(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
             )),
         )),
     ));
+    let region = scope.cage(state::writer_region(&auth.get()));
+    let separators = sapid::native_select("writer-region")
+        .theme(theme())
+        .unstyled()
+        .class("form-select")
+        .label(crate::i18n::t("profile.writer_region"))
+        .value(region.map(|v| Some(v.clone())))
+        .options(
+            std::iter::once(sapid::select_option(
+                "auto",
+                crate::i18n::t("profile.writer_auto"),
+            ))
+            .chain(state::WRITER_REGIONS.map(|(id, decimal, list)| {
+                sapid::select_option(id, format!("SUM(1{decimal}5{list} 2)"))
+            })),
+        )
+        .on_value_change(move |selected| {
+            let Some(value) = selected else { return };
+            if let Some((storage, key)) = state::writer_preference(&auth.get())
+                && storage.set_item(&key, &value).is_ok()
+            {
+                set(region, value);
+                set(feedback, String::new());
+            } else {
+                set(feedback, crate::i18n::t("profile.writer_storage_error"));
+            }
+        });
     let content = view().class("profile-container").fill((
         heading(crate::i18n::t("profile.title")),
         account,
+        view().class("profile-section").fill((
+            separators,
+            text().content(crate::i18n::t("profile.writer_fallback")),
+        )),
         view().class("profile-section").fill((
             text()
                 .kind(TextKind::Heading(2))

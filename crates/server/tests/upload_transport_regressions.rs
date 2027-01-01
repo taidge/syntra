@@ -567,3 +567,43 @@ async fn concurrent_session_reservations_limit_other_writes_and_cancellation_rel
     .await;
     assert_eq!(quota["data"]["storage_used"], 61);
 }
+
+#[tokio::test]
+async fn saturated_uploads_reject_only_their_own_server_and_recover() {
+    async fn upload(server: &TestServer, token: &str, status: u16) {
+        let part = reqwest::multipart::Part::bytes(b"payload".to_vec()).file_name("sample.txt");
+        let response = server
+            .client
+            .post(server.url("/api/v1/files/upload"))
+            .bearer_auth(token)
+            .multipart(reqwest::multipart::Form::new().part("file", part))
+            .send()
+            .await
+            .unwrap();
+        let body = json_response(response, status).await;
+        if status == 429 {
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Upload capacity")
+            );
+        } else {
+            assert_eq!(body["data"]["size"], 7);
+        }
+    }
+    let first = TestServer::new().await;
+    let second = TestServer::new().await;
+    let (a, _) = first
+        .register("first", "first@example.test", "UploadTest!2026")
+        .await;
+    let (b, _) = second
+        .register("second", "second@example.test", "UploadTest!2026")
+        .await;
+    let busy = first.state.capacity.uploads.try_acquire_many(4).unwrap();
+    upload(&first, &a, 429).await;
+    upload(&second, &b, 201).await;
+    assert_eq!(inventory_count(&first).await, 0);
+    drop(busy);
+    upload(&first, &a, 201).await;
+}

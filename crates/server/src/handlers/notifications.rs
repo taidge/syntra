@@ -1,6 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 
 use crate::database::models::NotificationType;
@@ -28,13 +28,7 @@ pub async fn list_notifications(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match n::notifications
         .filter(n::user_id.eq(&uid))
@@ -102,13 +96,7 @@ pub async fn mark_read(req: &mut Request, depot: &mut Depot, res: &mut Response)
 
     let notif_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::update(
         n::notifications
@@ -155,13 +143,7 @@ pub async fn mark_all_read(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::update(
         n::notifications
@@ -205,13 +187,7 @@ pub async fn delete_notification(req: &mut Request, depot: &mut Depot, res: &mut
 
     let notif_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(
         n::notifications

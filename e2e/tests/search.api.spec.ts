@@ -4,7 +4,7 @@ import { registerUser, authHeaders, createDocument, uniqueEmail, uniqueUsername 
 
 function withParagraph(model: Record<string, unknown>, runs: { text: string; bold?: boolean }[]) {
   return { ...model, body: [{
-    type: 'Paragraph', id: randomUUID(), runs, alignment: 'Left', indent_level: 0,
+    type: 'Paragraph', id: randomUUID(), runs, alignment: 'Left',
     spacing: { before: 0, after: 8, line_height: 1.15 },
   }] };
 }

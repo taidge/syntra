@@ -37,12 +37,12 @@ fn openapi_document() -> serde_json::Value {
             "/documents":{"post":{"summary":"Create document","responses":{"201":{"description":"Created"}}}},
             "/documents/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"get":{"summary":"Get document","responses":{"200":{"description":"Document"}}},"put":{"summary":"Save document","responses":{"200":{"description":"Saved"}}}},
             "/documents/{id}/export/{format}":{"post":{"summary":"Export document",
-                "parameters":[{"name":"sheet_id","in":"query","description":"CSV worksheet ID. Defaults to the first worksheet.","schema":{"type":"string","format":"uuid"}}],
+                "parameters":[{"name":"sheet_id","in":"query","description":"CSV worksheet ID. Defaults to the first visible worksheet.","schema":{"type":"string","format":"uuid"}}],
                 "responses":{"200":{"description":"Export payload","headers":{"X-Syntra-Warning":{"schema":{"type":"string"}}}}}}},
             "/convert":{"get":{"summary":"List durable conversion jobs","responses":{"200":{"description":"Jobs"}}},"post":{"summary":"Enqueue conversion",
                 "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["file_id","target_format"],"properties":{
                     "file_id":{"type":"string","format":"uuid"},"target_format":{"type":"string"},
-                    "sheet_id":{"type":"string","format":"uuid","description":"CSV only. Defaults to the first worksheet."}
+                    "sheet_id":{"type":"string","format":"uuid","description":"CSV only. Defaults to the first visible worksheet."}
                 }}}}},
                 "responses":{"201":{"description":"Queued"}}}},
             "/convert/{id}":{"get":{"summary":"Get conversion status","responses":{"200":{"description":"Job"}}}},

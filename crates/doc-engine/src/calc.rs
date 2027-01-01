@@ -1,11 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod array;
+mod spill;
+pub use spill::is_sequence_formula;
 #[path = "calc_format.rs"]
 mod display_format;
+pub use array::ArrayFormula;
 mod lookup;
+mod named;
+pub use named::{
+    NameShape, NamedArea, NamedRange, NamedReference, ReferenceArgument, ReferenceFunction,
+    ReferenceRead,
+};
 mod sheet_edit;
 pub use sheet_edit::{SheetEdit, SheetEditError};
 mod pivot;
@@ -15,11 +24,16 @@ pub use display_format::{
     format_display_value,
 };
 use workbook_eval::{CellKey, FormulaEvaluator, WorkbookView};
-pub use workbook_eval::{evaluate_cells, recalculate_sheets};
+pub use workbook_eval::{evaluate_cells, recalculate_sheets, recalculate_with_names};
+mod filter;
+pub use filter::{
+    AutoFilter, ColorFilter, Comparison, DateGroup, FilterMask, FilterRule, Predicate,
+};
 mod structure;
 use structure::adjust_formula_refs;
 pub use structure::{
-    AxisEdit, AxisTransform, SheetAxis, formula_sheet_targets, rename_sheet_references,
+    AxisEdit, AxisTransform, SheetAxis, excel_formula, formula_sheet_targets,
+    rename_sheet_references,
 };
 
 // ---------------------------------------------------------------------------
@@ -89,7 +103,7 @@ fn worksheet_names_reserve_suffix_space_and_ignore_case() {
 }
 
 /// A Calc workbook — spreadsheet similar to Excel / Google Sheets.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workbook {
     pub id: Uuid,
     pub title: String,
@@ -104,24 +118,37 @@ pub struct Workbook {
 /// Workbook-level metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkbookMetadata {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub comment_people: BTreeMap<Uuid, CommentPerson>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_properties: Option<Box<crate::ExtendedProperties>>,
     pub author: Option<String>,
     #[serde(default)]
     pub date1904: bool,
-    #[serde(default)]
-    pub xlsx_import_revision: u32,
+    /// Normal style metrics used for implicit cell fonts and column widths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_font: Option<NormalFont>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_warnings: Vec<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub modified_at: chrono::DateTime<chrono::Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NormalFont {
+    pub family: String,
+    pub points: f32,
+}
+
 impl Default for WorkbookMetadata {
     fn default() -> Self {
         let now = chrono::Utc::now();
         Self {
+            extended_properties: None,
             author: None,
+            comment_people: BTreeMap::new(),
             date1904: false,
-            xlsx_import_revision: 0,
+            normal_font: None,
             import_warnings: Vec::new(),
             created_at: now,
             modified_at: now,
@@ -130,19 +157,30 @@ impl Default for WorkbookMetadata {
 }
 
 impl Workbook {
-    pub fn validate_sheet_names(&self) -> Result<(), String> {
+    /// Validate the sheet list and return the first selectable tab.
+    pub fn validate_sheets(&self) -> Result<usize, String> {
         let mut names = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
         for sheet in &self.sheets {
+            if !ids.insert(sheet.id) {
+                return Err("Duplicate worksheet ID".into());
+            }
+            if let Some(filter) = &sheet.auto_filter {
+                filter.validate()?;
+            }
             if !valid_sheet_name(&sheet.name) || !names.insert(sheet.name.to_lowercase()) {
                 return Err("Invalid or duplicate worksheet name".into());
             }
         }
-        Ok(())
+        self.sheets
+            .iter()
+            .position(Sheet::is_visible)
+            .ok_or_else(|| "Workbook must contain a visible worksheet".into())
     }
 
     /// Refresh formula caches with references resolved across all worksheets.
     pub fn recalculate(&mut self) -> CalculationStats {
-        recalculate_sheets(&mut self.sheets)
+        recalculate_with_names(&mut self.sheets, &self.named_ranges, self.metadata.date1904)
     }
 
     /// Create a new workbook with a single default sheet named "Sheet1".
@@ -168,6 +206,13 @@ impl Workbook {
         self.try_axis_edit(sheet_id, edit).is_ok()
     }
     fn try_axis_edit(&mut self, sheet_id: Uuid, edit: AxisEdit) -> Result<(), SheetEditError> {
+        if !self
+            .sheets
+            .iter()
+            .all(|s| s.chart_ranges_fit(Some(sheet_id), edit))
+        {
+            return Err(SheetEditError::OutOfBounds);
+        }
         let Some(sheet) = self.sheets.iter_mut().find(|sheet| sheet.id == sheet_id) else {
             return Err(SheetEditError::MissingSheet);
         };
@@ -180,6 +225,7 @@ impl Workbook {
         self.pivot_tables = pivots;
         let edited_name = sheet.name.clone();
         for other in self.sheets.iter_mut().filter(|sheet| sheet.id != sheet_id) {
+            other.relocate_chart_ranges(Some(sheet_id), Some(edit));
             other.rewrite_validations(edit, &edited_name);
             for cell in other.cells.values_mut() {
                 if let Some(formula) = &mut cell.formula {
@@ -187,12 +233,8 @@ impl Workbook {
                 }
             }
         }
-        for range in self
-            .named_ranges
-            .iter_mut()
-            .filter(|r| r.sheet_id == sheet_id)
-        {
-            range.apply_axis_edit(edit);
+        for range in &mut self.named_ranges {
+            range.apply_axis_edit(sheet_id, edit);
         }
         Ok(())
     }
@@ -202,17 +244,52 @@ impl Workbook {
 // Sheet
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SheetVisibility {
+    #[default]
+    Visible,
+    Hidden,
+    VeryHidden,
+}
+
+impl SheetVisibility {
+    pub fn is_visible(&self) -> bool {
+        *self == Self::Visible
+    }
+}
+
 /// A single sheet inside a workbook.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sheet {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "SheetVisibility::is_visible")]
+    pub visibility: SheetVisibility,
     pub name: String,
     #[serde(default, with = "cell_map")]
     pub cells: HashMap<CellRef, Cell>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_column_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_row_height: Option<f32>,
+    #[serde(deserialize_with = "crate::index_map::<_, u32, f32, _>")]
     pub column_widths: HashMap<u32, f32>,
+    #[serde(deserialize_with = "crate::index_map::<_, u32, f32, _>")]
     pub row_heights: HashMap<u32, f32>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_rows: BTreeSet<u32>,
+    /// Filter exclusion is derived independently of manually hidden rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_filter: Option<AutoFilter>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_columns: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub print_areas: Vec<MergedRange>,
+    /// Inclusive, zero-based worksheet coordinates, independent of freeze panes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_title_rows: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_title_columns: Option<[u32; 2]>,
     pub frozen_rows: u32,
     pub frozen_cols: u32,
     pub merged_cells: Vec<MergedRange>,
@@ -225,12 +302,11 @@ pub struct Sheet {
     pub images: Vec<SheetImage>,
 }
 
-/// JSON cannot encode struct-valued map keys. Use stable coordinate/cell pairs,
-/// matching the editor payload, while accepting legacy empty/A1-keyed maps.
+/// The engine and editor exchange sorted coordinate/cell pairs.
 mod cell_map {
     use super::{Cell, CellRef};
     use serde::de::Error as _;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserializer, Serializer};
     use std::collections::HashMap;
 
     pub fn serialize<S: Serializer>(
@@ -239,52 +315,76 @@ mod cell_map {
     ) -> Result<S::Ok, S::Error> {
         let mut pairs = cells.iter().collect::<Vec<_>>();
         pairs.sort_by_key(|(reference, _)| (reference.row, reference.col));
-        pairs.serialize(serializer)
+        use super::ArrayFormula;
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(None)?;
+        for (point, cell) in pairs {
+            match cell.array {
+                Some(ArrayFormula::Dynamic { .. } | ArrayFormula::Spill) => {
+                    let mut input = cell.clone();
+                    if !super::spill::clear_cell(&mut input) {
+                        continue;
+                    }
+                    seq.serialize_element(&(point, input))?;
+                }
+                _ => seq.serialize_element(&(point, cell))?,
+            }
+        }
+        seq.end()
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<HashMap<CellRef, Cell>, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum WireCells {
-            Pairs(Vec<(CellRef, Cell)>),
-            Legacy(HashMap<String, Cell>),
+        struct Cells;
+        impl<'de> serde::de::Visitor<'de> for Cells {
+            type Value = HashMap<CellRef, Cell>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of coordinate/cell pairs")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut cells = HashMap::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                while let Some((point, cell)) = seq.next_element::<(CellRef, Cell)>()? {
+                    if !cell.valid_text_runs() {
+                        return Err(A::Error::custom("invalid cell text runs"));
+                    }
+                    if cells.insert(point, cell).is_some() {
+                        return Err(A::Error::custom("duplicate cell coordinate"));
+                    }
+                }
+                super::array::validate(&cells).map_err(A::Error::custom)?;
+                Ok(cells)
+            }
         }
-        // Detect aliases before collecting into a map loses the earlier cell.
-        let entries = WireCells::deserialize(deserializer)?;
-        let count = match &entries {
-            WireCells::Pairs(pairs) => pairs.len(),
-            WireCells::Legacy(map) => map.len(),
-        };
-        let cells: HashMap<_, _> = match entries {
-            WireCells::Pairs(pairs) => pairs.into_iter().collect(),
-            WireCells::Legacy(cells) => cells
-                .into_iter()
-                .map(|(key, cell)| {
-                    CellRef::from_legacy_key(&key)
-                        .map(|reference| (reference, cell))
-                        .ok_or_else(|| D::Error::custom("invalid cell reference"))
-                })
-                .collect::<Result<_, _>>()?,
-        };
-        if cells.len() != count {
-            return Err(D::Error::custom("duplicate cell coordinate"));
-        }
-        Ok(cells)
+        deserializer.deserialize_seq(Cells)
     }
 }
 
 impl Sheet {
+    pub fn is_visible(&self) -> bool {
+        self.visibility.is_visible()
+    }
+
     /// Create a new, empty sheet with the given name.
     pub fn new(name: String) -> Self {
         Self {
             id: Uuid::new_v4(),
             name,
+            visibility: SheetVisibility::Visible,
             cells: HashMap::new(),
             default_column_width: None,
+            default_row_height: None,
             column_widths: HashMap::new(),
             row_heights: HashMap::new(),
+            hidden_rows: BTreeSet::new(),
+            auto_filter: None,
+            hidden_columns: BTreeSet::new(),
+            print_areas: Vec::new(),
+            print_title_rows: None,
+            print_title_columns: None,
             frozen_rows: 0,
             frozen_cols: 0,
             merged_cells: Vec::new(),
@@ -302,6 +402,8 @@ impl Sheet {
     /// formatting is created.
     pub fn set_cell(&mut self, row: u32, col: u32, value: CellValue) {
         let cell = self.cell_mut_or_default(row, col);
+        cell.text_runs.clear();
+        cell.array = None;
         cell.formula = None;
         cell.value = value;
     }
@@ -316,21 +418,36 @@ impl Sheet {
     /// Invalidate the previous result until the next calculation pass.
     pub fn set_formula(&mut self, row: u32, col: u32, formula: String) {
         let cell = self.cell_mut_or_default(row, col);
+        cell.text_runs.clear();
+        cell.array = None;
         cell.formula = Some(formula);
         cell.value = CellValue::Empty;
     }
 
     /// Import a formula alongside a cached result already read from the file.
     pub fn import_formula(&mut self, row: u32, col: u32, formula: String) {
-        self.cell_mut_or_default(row, col).formula = Some(formula);
+        let cell = self.cell_mut_or_default(row, col);
+        cell.text_runs.clear();
+        cell.array = None;
+        cell.formula = Some(formula);
+    }
+
+    pub fn set_comment(&mut self, row: u32, col: u32, author: String, text: String) {
+        self.set_annotation(row, col, CellComment::Note(CellNote { author, text }));
+    }
+
+    pub fn set_annotation(&mut self, row: u32, col: u32, annotation: CellComment) {
+        self.cell_mut_or_default(row, col).comment = Some(Box::new(annotation));
     }
 
     fn cell_mut_or_default(&mut self, row: u32, col: u32) -> &mut Cell {
         self.cells
             .entry(CellRef::new(row, col))
             .or_insert_with(|| Cell {
+                text_runs: Vec::new(),
                 value: CellValue::Empty,
                 formula: None,
+                array: None,
                 format: CellFormat::default(),
                 comment: None,
             })
@@ -354,6 +471,8 @@ impl Sheet {
                         });
                         validate_custom_formulas(
                             std::slice::from_ref(self),
+                            &[],
+                            false,
                             [(0, CellRef::new(row, col), validation)],
                         )
                         .is_ok()
@@ -386,10 +505,11 @@ impl Sheet {
     /// Differential formats override only specified properties, retaining the
     /// cell's number format, font and geometry for unspecified properties.
     pub fn effective_format(&self, row: u32, col: u32) -> CellFormat {
-        let mut base = self
-            .get_cell(row, col)
-            .map(|c| c.format.clone())
-            .unwrap_or_default();
+        let cell = self.get_cell(row, col);
+        let mut base = cell.map(|c| c.format.clone()).unwrap_or_default();
+        base.horizontal_align = base
+            .horizontal_align
+            .resolve(cell.map_or(&CellValue::Empty, |c| &c.value));
         if let Some(range) = self
             .merged_cells
             .iter()
@@ -448,16 +568,6 @@ pub struct CellRef {
 }
 
 impl CellRef {
-    pub fn from_legacy_key(key: &str) -> Option<Self> {
-        if key.starts_with('{') {
-            serde_json::from_str(key).ok()
-        } else if let Some((row, col)) = key.split_once([':', ',']) {
-            Some(Self::new(row.parse().ok()?, col.parse().ok()?))
-        } else {
-            Self::from_a1(key)
-        }
-    }
-
     pub const WORKSHEET_ROWS: u32 = 1_048_576;
     pub const WORKSHEET_COLUMNS: u32 = 16_384;
 
@@ -546,14 +656,120 @@ pub enum CellValue {
     Error(String),
 }
 
+/// Exclusive UTF-8 byte offsets into the cell's plain text, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextRun {
+    pub end: usize,
+    pub color: RunColor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunColor {
+    Inherit,
+    Automatic,
+    Rgb([u8; 3]),
+}
+
+impl RunColor {
+    pub fn css(self) -> Option<String> {
+        match self {
+            Self::Inherit => None,
+            Self::Automatic => Some("#000000".into()),
+            Self::Rgb([r, g, b]) => Some(format!("#{r:02X}{g:02X}{b:02X}")),
+        }
+    }
+}
+
+impl TextRun {
+    pub fn valid(text: &str, runs: &[Self]) -> bool {
+        let mut start = 0;
+        runs.iter().all(|run| {
+            let ok = start < run.end && text.is_char_boundary(run.end);
+            start = run.end;
+            ok
+        }) && start == text.len()
+    }
+
+    pub fn parts<'a>(text: &'a str, runs: &'a [Self]) -> impl Iterator<Item = (&'a str, RunColor)> {
+        runs.iter().scan(0, move |start, run| {
+            let part = text.get(*start..run.end)?;
+            *start = run.end;
+            Some((part, run.color))
+        })
+    }
+}
+
+impl Cell {
+    pub fn note(&self) -> Option<&CellNote> {
+        match self.comment.as_deref()? {
+            CellComment::Note(note) => Some(note),
+            CellComment::Thread { .. } => None,
+        }
+    }
+
+    pub fn valid_text_runs(&self) -> bool {
+        self.text_runs.is_empty()
+            || (self.formula.is_none()
+                && matches!(&self.value, CellValue::Text(text) if TextRun::valid(text, &self.text_runs)))
+    }
+}
+
+/// A traditional spreadsheet note. Its address follows the owning cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellNote {
+    pub author: String,
+    pub text: String,
+}
+
+/// One cell owns either a note or a conversation. A thread's legacy
+/// placeholder is generated only when writing a spreadsheet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CellComment {
+    Note(CellNote),
+    Thread { messages: Vec<CommentMessage> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentPerson {
+    pub display_name: String,
+    pub user_id: Option<String>,
+    pub provider_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentMessage {
+    pub id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub person_id: Uuid,
+    pub created: Option<chrono::DateTime<chrono::Utc>>,
+    pub done: Option<bool>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<CommentMention>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentMention {
+    pub id: Uuid,
+    pub person_id: Uuid,
+    pub start: u32,
+    pub length: u32,
+}
+
 /// A single cell in a sheet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cell {
     pub value: CellValue,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_runs: Vec<TextRun>,
     pub formula: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub array: Option<ArrayFormula>,
     #[serde(default)]
     pub format: CellFormat,
-    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<Box<CellComment>>,
 }
 
 /// Visual formatting applied to a cell.
@@ -587,7 +803,7 @@ impl Default for CellFormat {
             underline: false,
             text_color: None,
             bg_color: None,
-            horizontal_align: HAlign::Left,
+            horizontal_align: HAlign::General,
             vertical_align: VAlign::Bottom,
             number_format: None,
             localized_short_date: false,
@@ -600,9 +816,31 @@ impl Default for CellFormat {
 /// Horizontal alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HAlign {
+    General,
     Left,
     Center,
     Right,
+}
+
+impl HAlign {
+    /// General formatting follows the current result, including recalculated formulas.
+    pub fn resolve(self, value: &CellValue) -> Self {
+        match (self, value) {
+            (Self::General, CellValue::Date(_) | CellValue::Number(_)) => Self::Right,
+            (Self::General, CellValue::Boolean(_) | CellValue::Error(_)) => Self::Center,
+            (Self::General, _) => Self::Left,
+            _ => self,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Center => "center",
+        }
+    }
 }
 
 /// Vertical alignment.
@@ -748,31 +986,6 @@ impl ConditionalRule {
     }
 }
 
-/// Workbook-scoped name pointing to a stable rectangular range.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NamedRange {
-    pub name: String,
-    pub sheet_id: Uuid,
-    pub start: CellRef,
-    pub end: CellRef,
-    /// All referenced cells were deleted or moved outside the worksheet.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub invalid_reference: bool,
-}
-
-impl NamedRange {
-    pub fn apply_axis_edit(&mut self, edit: AxisEdit) {
-        if !self.invalid_reference {
-            if let Some((start, end)) = edit.range(&self.start, &self.end) {
-                self.start = start;
-                self.end = end;
-            } else {
-                self.invalid_reference = true;
-            }
-        }
-    }
-}
-
 /// Input constraint attached to a worksheet range.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataValidation {
@@ -797,10 +1010,12 @@ pub enum ValidationRule {
 /// References are relative to the top-left cell of the validation range.
 pub fn validate_custom_formulas<'a>(
     sheets: &[Sheet],
+    names: &[NamedRange],
+    date1904: bool,
     checks: impl IntoIterator<Item = (usize, CellRef, &'a DataValidation)>,
 ) -> Result<(), String> {
     let _scope = EvaluationScope::enter();
-    let view = WorkbookView::new(sheets);
+    let view = WorkbookView::with_names(sheets, names, date1904);
     for (si, point, validation) in checks {
         let ValidationRule::CustomFormula(formula) = &validation.rule else {
             return Err("Expected a custom validation formula".into());
@@ -868,16 +1083,12 @@ pub struct SheetChart {
     pub id: Uuid,
     pub title: String,
     pub chart_type: SheetChartType,
-    pub data_start: CellRef,
-    pub data_end: CellRef,
+    pub source: ChartSource,
     pub anchor_start: CellRef,
     pub anchor_end: CellRef,
     /// Cached categories and series preserve imported literal/external chart data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_data: Option<crate::slides::ChartData>,
-    /// Same-sheet bindings refresh cached chart data when the source cells change.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub series_sources: Vec<SheetChartSource>,
     /// Pixel extents and within-cell offsets from a DrawingML anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawing: Option<SheetDrawingPosition>,
@@ -912,22 +1123,37 @@ pub const MAX_WORKBOOK_DRAWINGS: usize = 5000;
 /// than scanning every intervening row, and all drawings share the same index.
 pub struct SheetDrawingLayout {
     default_column_width: f64,
+    default_row_height: f64,
     columns: Vec<(u32, f64)>,
     rows: Vec<(u32, f64)>,
+    filter: FilterMask,
 }
 impl SheetDrawingLayout {
-    fn new(sheet: &Sheet) -> Self {
+    fn new(sheet: &Sheet, filter: FilterMask) -> Self {
         fn prefix(
             values: &HashMap<u32, f32>,
+            hidden: &BTreeSet<u32>,
+            filter: &FilterMask,
             default: f64,
             maximum: u32,
             limit: f64,
         ) -> Vec<(u32, f64)> {
             let mut out = values
                 .iter()
-                .filter(|(index, value)| **index < maximum && value.is_finite())
+                .filter(|(index, value)| {
+                    **index < maximum
+                        && value.is_finite()
+                        && !hidden.contains(index)
+                        && !filter.hidden(**index)
+                })
                 .map(|(index, value)| (*index, f64::from(*value).clamp(1., limit) - default))
                 .filter(|(_, delta)| *delta != 0.)
+                .chain(
+                    hidden
+                        .range(..maximum)
+                        .filter(|&&index| !filter.hidden(index))
+                        .map(|&index| (index, -default)),
+                )
                 .collect::<Vec<_>>();
             out.sort_by_key(|(index, _)| *index);
             let mut sum = 0.;
@@ -938,10 +1164,27 @@ impl SheetDrawingLayout {
             out
         }
         let default_column_width = sheet.default_column_width_px();
+        let default_row_height = sheet.default_row_height_px();
         Self {
             default_column_width,
-            columns: prefix(&sheet.column_widths, default_column_width, 16384, 2048.),
-            rows: prefix(&sheet.row_heights, 24., 1048576, 1000.),
+            default_row_height,
+            columns: prefix(
+                &sheet.column_widths,
+                &sheet.hidden_columns,
+                &FilterMask::default(),
+                default_column_width,
+                16384,
+                2048.,
+            ),
+            rows: prefix(
+                &sheet.row_heights,
+                &sheet.hidden_rows,
+                &filter,
+                default_row_height,
+                1048576,
+                1000.,
+            ),
+            filter,
         }
     }
     fn offset(entries: &[(u32, f64)], count: u32, default: f64) -> f64 {
@@ -956,7 +1199,9 @@ impl SheetDrawingLayout {
         Self::offset(&self.columns, count.min(16384), self.default_column_width)
     }
     pub fn row_offset(&self, count: u32) -> f64 {
-        Self::offset(&self.rows, count.min(1048576), 24.)
+        let count = count.min(CellRef::WORKSHEET_ROWS);
+        Self::offset(&self.rows, count, self.default_row_height)
+            - f64::from(self.filter.hidden_before(count)) * self.default_row_height
     }
     pub fn drawing_bounds(
         &self,
@@ -1006,8 +1251,11 @@ pub struct SheetImage {
 }
 
 impl Sheet {
-    pub fn drawing_layout(&self) -> SheetDrawingLayout {
-        SheetDrawingLayout::new(self)
+    pub fn drawing_layout(&self, date1904: bool) -> SheetDrawingLayout {
+        self.drawing_layout_with_filter(self.filter_mask(date1904))
+    }
+    pub fn drawing_layout_with_filter(&self, filter: FilterMask) -> SheetDrawingLayout {
+        SheetDrawingLayout::new(self, filter)
     }
     fn default_column_width_px(&self) -> f64 {
         self.default_column_width
@@ -1026,121 +1274,53 @@ impl Sheet {
             .unwrap_or_else(|| self.default_column_width_px())
             .clamp(1., 2048.)
     }
+    fn default_row_height_px(&self) -> f64 {
+        self.default_row_height
+            .map(f64::from)
+            .filter(|v| v.is_finite())
+            .unwrap_or(24.)
+            .clamp(1., 1000.)
+    }
     pub fn row_height_px(&self, row: u32) -> f64 {
         self.row_heights
             .get(&row)
             .copied()
             .map(f64::from)
             .filter(|v| v.is_finite())
-            .unwrap_or(24.)
+            .unwrap_or_else(|| self.default_row_height_px())
             .clamp(1., 1000.)
     }
-    pub fn drawing_bounds(
-        &self,
-        start: &CellRef,
-        position: &SheetDrawingPosition,
-    ) -> (f64, f64, f64, f64) {
-        self.drawing_layout().drawing_bounds(start, position)
-    }
-    pub fn chart_bounds(&self, chart: &SheetChart) -> (f64, f64, f64, f64) {
-        self.drawing_layout().chart_bounds(chart)
-    }
-    /// Refresh imported chart bindings using current calculated cell values.
-    pub fn chart_data(&self, chart: &SheetChart) -> crate::slides::ChartData {
-        chart.data_with(|r, c| {
-            self.get_cell(r, c)
-                .map(|cell| (&cell.value, cell.format.number_format.as_deref()))
-        })
-    }
 }
 
-impl SheetChart {
-    /// Resolve chart bindings against the caller's current calculation and number formats.
-    pub fn data_with<'a>(
-        &self,
-        cell_at: impl Fn(u32, u32) -> Option<(&'a CellValue, Option<&'a str>)>,
-    ) -> crate::slides::ChartData {
-        use crate::slides::{ChartData, Dataset};
-        let mut data = self.cached_data.clone().unwrap_or(ChartData {
-            labels: Vec::new(),
-            datasets: Vec::new(),
-            presentation: None,
-        });
-        let sources = if self.series_sources.is_empty() && self.cached_data.is_none() {
-            (self.data_start.col.saturating_add(1)
-                ..=self
-                    .data_end
-                    .col
-                    .min(self.data_start.col.saturating_add(128)))
-                .map(|col| SheetChartSource {
-                    value_start: CellRef::new(self.data_start.row.saturating_add(1), col),
-                    value_end: CellRef::new(self.data_end.row, col),
-                    label_start: Some(CellRef::new(
-                        self.data_start.row.saturating_add(1),
-                        self.data_start.col,
-                    )),
-                    label_end: Some(CellRef::new(self.data_end.row, self.data_start.col)),
-                })
-                .collect::<Vec<_>>()
-        } else {
-            self.series_sources.clone()
-        };
-        let cell_count = |start: &CellRef, end: &CellRef| {
-            let rows = u64::from(end.row.saturating_sub(start.row)) + 1;
-            let columns = u64::from(end.col.saturating_sub(start.col)) + 1;
-            rows.saturating_mul(columns)
-        };
-        for (i, source) in sources.iter().enumerate().take(128) {
-            if cell_count(&source.value_start, &source.value_end) > 10_000 {
-                continue;
-            }
-            let values = (source.value_start.row..=source.value_end.row)
-                .flat_map(|r| (source.value_start.col..=source.value_end.col).map(move |c| (r, c)))
-                .map(|(r, c)| match cell_at(r, c) {
-                    Some((CellValue::Number(n), _)) if n.is_finite() => *n,
-                    _ => 0.,
-                })
-                .collect();
-            if let Some(series) = data.datasets.get_mut(i) {
-                series.values = values
-            } else {
-                data.datasets.push(Dataset {
-                    name: format!("Series {}", i + 1),
-                    values,
-                    color: None,
-                })
-            }
-            if i == 0
-                && let Some((start, end)) =
-                    source.label_start.as_ref().zip(source.label_end.as_ref())
-                && cell_count(start, end) <= 10_000
-            {
-                data.labels = (start.row..=end.row)
-                    .flat_map(|r| (start.col..=end.col).map(move |c| (r, c)))
-                    .map(|(r, c)| {
-                        cell_at(r, c)
-                            .map(|(value, format)| format_cell_value(value, format).text)
-                            .unwrap_or_default()
-                    })
-                    .collect()
-            }
-        }
-        data.presentation = Some(self.resolved_presentation());
-        data
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SheetChartSource {
-    pub value_start: CellRef,
-    pub value_end: CellRef,
-    pub label_start: Option<CellRef>,
-    pub label_end: Option<CellRef>,
-}
+mod chart;
+pub use chart::{ChartBinding, ChartSource, ChartWorkbook, ResolvedChart, SheetChartSource};
 
 #[cfg(test)]
 mod drawing_layout_tests {
     use super::*;
+    #[test]
+    fn full_column_filter_offsets_do_not_expand_or_double_count_hidden_rows() {
+        let mut sheet = Sheet::new("Filtered".into());
+        sheet.auto_filter = Some(AutoFilter {
+            range: MergedRange {
+                start: CellRef::new(0, 0),
+                end: CellRef::new(CellRef::WORKSHEET_ROWS - 1, 0),
+            },
+            columns: [(0, FilterRule::contains("yes"))].into(),
+        });
+        for r in [2, 500_000, 999_999] {
+            sheet.set_cell(r, 0, CellValue::Text("yes".into()));
+        }
+        sheet
+            .row_heights
+            .extend([(2, 40.), (3, 100.), (500_000, 80.)]);
+        sheet.hidden_rows.extend([3, 500_000]);
+        let layout = sheet.drawing_layout(false);
+        assert_eq!(layout.row_offset(999_999), 64.);
+        assert_eq!(layout.row_offset(CellRef::WORKSHEET_ROWS), 88.);
+        assert_eq!(layout.rows.len(), 2);
+    }
+
     #[test]
     fn sparse_far_anchors_share_prepared_offsets_without_expanding_empty_rows() {
         let mut sheet = Sheet::new("Sparse".into());
@@ -1148,7 +1328,7 @@ mod drawing_layout_tests {
         sheet.row_heights.insert(999999, 30.);
         sheet.column_widths.insert(0, 120.);
         sheet.column_widths.insert(16383, 90.);
-        let layout = sheet.drawing_layout();
+        let layout = sheet.drawing_layout(false);
         let position = SheetDrawingPosition {
             offset_x: 3.,
             offset_y: 7.,
@@ -1166,7 +1346,6 @@ mod drawing_layout_tests {
                 140.
             )
         );
-        assert_eq!(sheet.drawing_bounds(&anchor, &position), bounds);
         assert_eq!((layout.rows.len(), layout.columns.len()), (2, 2));
         for offset in 0..1000 {
             let bounds = layout.drawing_bounds(&CellRef::new(1_000_000 - offset, 16383), &position);
@@ -1199,10 +1378,25 @@ pub struct PivotTable {
     pub row_field_col: u32,
     pub value_field_col: u32,
     pub aggregation: PivotAggregation,
+    pub filters: Vec<PivotFilter>,
     /// Rows in the last materialized two-column result, excluding headings.
     /// Refresh replaces this region and refuses to expand over other values.
-    #[serde(default)]
     pub output_rows: u32,
+}
+
+/// Report filters retain typed values across cache rebuilds and source reordering.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PivotFilter {
+    pub col: u32,
+    pub selection: PivotSelection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PivotSelection {
+    All,
+    Single(CellValue),
+    /// Multi-selection excludes hidden items. New items are visible by default.
+    Exclude(Vec<CellValue>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1240,7 +1434,7 @@ enum Token {
     Bool(bool),
     Ident(String),
     SheetName(String),
-    CellReference(String),
+    CellReference(CellRef),
     /// Operators / punctuation
     Plus,
     Minus,
@@ -1269,7 +1463,7 @@ impl fmt::Display for Token {
             Token::Bool(b) => write!(f, "{}", if *b { "TRUE" } else { "FALSE" }),
             Token::Ident(s) => write!(f, "{s}"),
             Token::SheetName(s) => write!(f, "'{}'!", s.replace('\'', "''")),
-            Token::CellReference(s) => write!(f, "{s}"),
+            Token::CellReference(cell) => f.write_str(&cell.to_a1()),
             Token::Plus => write!(f, "+"),
             Token::Minus => write!(f, "-"),
             Token::Star => write!(f, "*"),
@@ -1473,8 +1667,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                     tokens.push(Token::Bool(true));
                 } else if upper == "FALSE" {
                     tokens.push(Token::Bool(false));
-                } else if chars.get(i) != Some(&'(') && is_cell_ref_str(&word) {
-                    tokens.push(Token::CellReference(upper));
+                } else if chars.get(i) != Some(&'(')
+                    && let Some(cell) = structure::cell_operand(&word)
+                {
+                    tokens.push(Token::CellReference(cell));
                 } else {
                     tokens.push(Token::Ident(upper));
                 }
@@ -1489,35 +1685,49 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
-/// Check if a string looks like a cell reference (e.g. A1, $B$3, AA12).
-/// Strips optional `$` signs for absolute references before checking.
-fn is_cell_ref_str(s: &str) -> bool {
-    let stripped: String = s.chars().filter(|c| *c != '$').collect();
-    if stripped.is_empty() {
-        return false;
-    }
-    let first_digit = stripped.find(|c: char| c.is_ascii_digit());
-    match first_digit {
-        None => false,
-        Some(0) => false,
-        Some(col_end) => {
-            let col_part = &stripped[..col_end];
-            let row_part = &stripped[col_end..];
-            col_part.chars().all(|c| c.is_ascii_alphabetic())
-                && !row_part.is_empty()
-                && row_part.chars().all(|c| c.is_ascii_digit())
+// ---------------------------------------------------------------------------
+// AST
+// ---------------------------------------------------------------------------
+
+// Parse and validate calls once. The evaluator and dependency planner share
+// the same identifiers and the verification suite consumes the public catalog.
+macro_rules! functions {
+    ($($kind:ident => ($name:literal, $min:literal, $max:literal)),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Builtin { $($kind,)* Sequence, Unknown, InvalidArity }
+
+        pub const SCALAR_FUNCTIONS: &[(&str, usize, usize)] = &[$(($name, $min, $max)),*];
+
+        impl Builtin {
+            fn parse(name: &str, count: usize) -> Self {
+                match name {
+                    $($name => if ($min..=$max).contains(&count) { Self::$kind } else { Self::InvalidArity },)*
+                    "SEQUENCE" | "_XLFN.SEQUENCE" => if (1..=4).contains(&count) { Self::Sequence } else { Self::InvalidArity },
+                    _ => Self::Unknown,
+                }
+            }
         }
     }
 }
 
-/// Strip `$` signs from cell reference string so `$A$1` becomes `A1`.
-fn strip_dollars(s: &str) -> String {
-    s.chars().filter(|c| *c != '$').collect()
+functions! {
+    Sum => ("SUM",1,255), Average => ("AVERAGE",1,255), Count => ("COUNT",1,255),
+    CountA => ("COUNTA",1,255), Min => ("MIN",1,255), Max => ("MAX",1,255),
+    If => ("IF",2,3), IfError => ("IFERROR",2,2), Abs => ("ABS",1,1), Round => ("ROUND",2,2),
+    Concatenate => ("CONCATENATE",1,255), Len => ("LEN",1,1), Left => ("LEFT",1,2),
+    Right => ("RIGHT",1,2), Mid => ("MID",3,3), Upper => ("UPPER",1,1),
+    Lower => ("LOWER",1,1), Trim => ("TRIM",1,1), Now => ("NOW",0,0), Today => ("TODAY",0,0),
+    VLookup => ("VLOOKUP",3,4), CountIf => ("COUNTIF",2,2), SumIf => ("SUMIF",2,3),
 }
 
-// ---------------------------------------------------------------------------
-// AST
-// ---------------------------------------------------------------------------
+impl Builtin {
+    fn aggregate(self) -> bool {
+        matches!(
+            self,
+            Self::Sum | Self::Average | Self::Count | Self::CountA | Self::Min | Self::Max
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 enum Expr {
@@ -1525,11 +1735,13 @@ enum Expr {
     Number(f64),
     StringLit(String),
     Bool(bool),
+    Name(Option<String>, String),
     CellRef(FormulaReference),
+    Spill(FormulaReference),
     Range(FormulaReference, FormulaReference),
     UnaryMinus(Box<Expr>),
     BinaryOp(Box<Expr>, BinOp, Box<Expr>),
-    FunctionCall(String, Vec<Expr>),
+    FunctionCall(Builtin, Vec<Expr>),
 }
 
 #[derive(Debug, Clone)]
@@ -1704,19 +1916,44 @@ impl Parser {
                 Ok(Expr::Bool(b))
             }
             Some(Token::Ident(name)) => {
-                // function call: IDENT "(" ... ")"
                 self.advance();
-                self.expect(&Token::LParen)?;
+                if self.peek() != Some(&Token::LParen) {
+                    return Ok(Expr::Name(None, name.to_lowercase()));
+                }
+                self.advance();
                 let mut args = Vec::new();
                 if self.peek() != Some(&Token::RParen) {
-                    args.push(self.parse_expr()?);
+                    let optional = matches!(name.as_str(), "SEQUENCE" | "_XLFN.SEQUENCE");
+                    let argument = |parser: &mut Self| {
+                        if optional && matches!(parser.peek(), Some(Token::Comma | Token::RParen)) {
+                            Ok(Expr::Number(1.))
+                        } else {
+                            parser.parse_expr()
+                        }
+                    };
+                    args.push(argument(self)?);
                     while let Some(Token::Comma) = self.peek() {
                         self.advance();
-                        args.push(self.parse_expr()?);
+                        args.push(argument(self)?);
                     }
                 }
                 self.expect(&Token::RParen)?;
-                Ok(Expr::FunctionCall(name, args))
+                if name == "_XLFN.ANCHORARRAY" || name == "ANCHORARRAY" {
+                    return match args.as_slice() {
+                        [Expr::CellRef(start)] => Ok(Expr::Spill(start.clone())),
+                        _ => Ok(Expr::RefError),
+                    };
+                }
+                Ok(Expr::FunctionCall(Builtin::parse(&name, args.len()), args))
+            }
+            Some(Token::SheetName(sheet))
+                if matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(_))) =>
+            {
+                self.advance();
+                let Some(Token::Ident(name)) = self.advance() else {
+                    unreachable!()
+                };
+                Ok(Expr::Name(Some(sheet), name.to_lowercase()))
             }
             Some(Token::SheetName(_) | Token::CellReference(_)) => {
                 let start = self.parse_reference()?;
@@ -1743,21 +1980,64 @@ impl Parser {
             Some(Token::SheetName(sheet)) => (Some(sheet), self.advance()),
             reference => (None, reference),
         };
-        let Some(Token::CellReference(text)) = reference else {
+        let Some(Token::CellReference(cell)) = reference else {
             return Err("Expected an A1 cell reference".into());
         };
-        let cell = CellRef::from_a1(&strip_dollars(&text))
-            .ok_or_else(|| format!("Invalid cell reference: {text}"))?;
         Ok(FormulaReference { sheet, cell })
     }
 }
 
+/// Estimate synchronous evaluation work for a small formula. Names can
+/// expand to arbitrary ranges, and concatenation can expand its output.
+/// Defer both to a worker. Count all visits even for sparse ranges.
+pub fn inline_formula_cost(formula: &str) -> Option<usize> {
+    if formula.len() > 4096 || formula.contains('#') {
+        return None;
+    }
+    let mut cost = formula.len();
+    let tokens = tokenize(formula_body(formula)).ok()?;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Ampersand => return None,
+            Token::Ident(name)
+                if matches!(
+                    name.as_str(),
+                    "CONCATENATE"
+                        | "SEQUENCE"
+                        | "_XLFN.SEQUENCE"
+                        | "_XLFN.ANCHORARRAY"
+                        | "ANCHORARRAY"
+                ) || tokens.get(i + 1) != Some(&Token::LParen) =>
+            {
+                return None;
+            }
+            Token::Colon => {
+                let Token::CellReference(start) = tokens.get(i.checked_sub(1)?)? else {
+                    return None;
+                };
+                let Token::CellReference(end) = tokens.get(i + 1)? else {
+                    return None;
+                };
+                let rows = u64::from(start.row.abs_diff(end.row)) + 1;
+                let cols = u64::from(start.col.abs_diff(end.col)) + 1;
+                cost = cost.checked_add(usize::try_from(rows * cols * 4).ok()?)?;
+            }
+            _ => {}
+        }
+    }
+    Some(cost)
+}
+
 /// Parse a formula string into an AST.
-fn parse_formula(input: &str) -> Result<Expr, String> {
+fn formula_parser(input: &str) -> Result<Parser, String> {
     if input.len() > 16_384 {
         return Err("Formula exceeds calculation budget".into());
     }
-    let tokens = tokenize(input)?;
+    let tokens = if input.contains('#') {
+        tokenize(&excel_formula(input))?
+    } else {
+        tokenize(input)?
+    };
     let mut nesting = 0usize;
     for token in &tokens {
         if matches!(token, Token::LParen) {
@@ -1773,7 +2053,11 @@ fn parse_formula(input: &str) -> Result<Expr, String> {
     if tokens.is_empty() {
         return Err("Empty formula".into());
     }
-    let mut parser = Parser::new(tokens);
+    Ok(Parser::new(tokens))
+}
+
+fn parse_formula(input: &str) -> Result<Expr, String> {
+    let mut parser = formula_parser(input)?;
     let expr = parser.parse_expr()?;
     if parser.pos < parser.tokens.len() {
         return Err(format!(
@@ -1951,32 +2235,25 @@ impl Sheet {
     // Range helpers
     // -----------------------------------------------------------------------
 
-    /// Expand a range like `A1:C3` into a flat list of [`CellRef`]s (row-major).
-    pub fn expand_range(start: &CellRef, end: &CellRef) -> Vec<CellRef> {
+    /// Iterate a bounded rectangle in row-major order without allocating a coordinate list.
+    pub fn expand_range(start: &CellRef, end: &CellRef) -> impl Iterator<Item = CellRef> + use<> {
         let r_min = start.row.min(end.row);
         let r_max = start.row.max(end.row);
         let c_min = start.col.min(end.col);
         let c_max = start.col.max(end.col);
         let count = (u64::from(r_max) - u64::from(r_min) + 1)
             .checked_mul(u64::from(c_max) - u64::from(c_min) + 1);
-        let Some(count) = count.filter(|count| *count <= MAX_RANGE_CELLS) else {
-            EVALUATION.with(|slot| {
-                if let Some(pass) = slot.borrow_mut().as_mut() {
-                    pass.stats.budget_exceeded = true;
-                }
-            });
-            return Vec::new();
-        };
-        if !charge_calculation(count as usize) {
-            return Vec::new();
+        let allowed = count.is_some_and(|n| n <= MAX_RANGE_CELLS && charge_calculation(n as usize));
+        if !allowed {
+            charge_calculation(MAX_CALCULATION_STEPS + 1);
         }
-        let mut refs = Vec::with_capacity(count as usize);
-        for r in r_min..=r_max {
-            for c in c_min..=c_max {
-                refs.push(CellRef::new(r, c));
-            }
-        }
-        refs
+        (r_min..=r_max)
+            .take(if allowed {
+                (r_max - r_min) as usize + 1
+            } else {
+                0
+            })
+            .flat_map(move |row| (c_min..=c_max).map(move |col| CellRef::new(row, col)))
     }
 
     /// Collect all numeric values in a rectangular range.
@@ -2262,22 +2539,10 @@ impl FormulaEvaluator<'_> {
 
     fn range_values(&self, start: &CellRef, end: &CellRef) -> Vec<f64> {
         Sheet::expand_range(start, end)
-            .iter()
-            .filter_map(|reference| {
-                let value = self.resolve_cell(reference);
-                if matches!(value, CellValue::Empty) {
-                    None
-                } else {
-                    value.as_number()
-                }
+            .filter_map(|point| match self.resolve_cell(&point) {
+                CellValue::Number(n) => Some(n),
+                _ => None,
             })
-            .collect()
-    }
-
-    fn range_cell_values(&self, start: &CellRef, end: &CellRef) -> Vec<CellValue> {
-        Sheet::expand_range(start, end)
-            .iter()
-            .map(|reference| self.resolve_cell(reference))
             .collect()
     }
 
@@ -2329,6 +2594,14 @@ impl FormulaEvaluator<'_> {
             Expr::Number(n) => CellValue::Number(*n),
             Expr::StringLit(s) => CellValue::Text(s.clone()),
             Expr::Bool(b) => CellValue::Boolean(*b),
+            Expr::Name(..) | Expr::Range(..) | Expr::Spill(_) if self.position.is_some() => {
+                self.array_reference(expr, self.position.unwrap())
+            }
+            Expr::Name(_, _) | Expr::Spill(_) => match self.range_argument(expr, "name") {
+                Ok((sheet, start, end)) if start == end => sheet.resolve_cell(&start),
+                Ok(_) => CellValue::Error("#VALUE!".into()),
+                Err(error) => error,
+            },
             Expr::CellRef(reference) => match self.on_sheet(reference.sheet.as_deref()) {
                 Ok(sheet) => sheet.resolve_cell(&reference.cell),
                 Err(error) => error,
@@ -2345,7 +2618,7 @@ impl FormulaEvaluator<'_> {
                 }
             }
             Expr::BinaryOp(lhs, op, rhs) => self.eval_binop(lhs, *op, rhs),
-            Expr::FunctionCall(name, args) => self.eval_function(name, args),
+            Expr::FunctionCall(function, args) => self.eval_function(*function, args),
         }
     }
 
@@ -2376,8 +2649,19 @@ impl FormulaEvaluator<'_> {
         });
         let mut result = match self.view.sheets[self.index].cells.get(cr) {
             None => CellValue::Empty,
+            Some(cell)
+                if matches!(
+                    cell.array,
+                    Some(ArrayFormula::Spill | ArrayFormula::Dynamic { .. })
+                ) =>
+            {
+                cell.value.clone()
+            }
+            Some(Cell {
+                array: Some(array), ..
+            }) => self.array_cell(cr, *array),
             Some(cell) => match &cell.formula {
-                Some(formula) => self.evaluate_formula(formula),
+                Some(formula) => self.view.at(self.index).evaluate_formula(formula),
                 None => cell.value.clone(),
             },
         };
@@ -2467,58 +2751,46 @@ impl FormulaEvaluator<'_> {
     // Built-in functions
     // -----------------------------------------------------------------------
 
-    fn eval_function(&self, name: &str, args: &[Expr]) -> CellValue {
-        // These functions inspect range arguments without evaluating them.
-        // A deleted range is an error operand, rather than a malformed range.
-        if matches!(name, "COUNTIF" | "SUMIF" | "VLOOKUP")
+    fn eval_function(&self, function: Builtin, args: &[Expr]) -> CellValue {
+        use Builtin::*;
+        if matches!(function, CountIf | SumIf | VLookup)
             && args.iter().any(|arg| matches!(arg, Expr::RefError))
         {
             return CellValue::Error("#REF!".into());
         }
-        match name {
-            "SUM" => self.fn_sum(args),
-            "AVG" | "AVERAGE" => self.fn_average(args),
-            "COUNT" => self.fn_count(args),
-            "COUNTA" => self.fn_counta(args),
-            "MIN" => self.fn_min(args),
-            "MAX" => self.fn_max(args),
-            "IF" => self.fn_if(args),
-            "IFERROR" => self.fn_iferror(args),
-            "ABS" => self.eval_scalars(args, Self::fn_abs),
-            "ROUND" => self.eval_scalars(args, Self::fn_round),
-            "CONCATENATE" => self.fn_concatenate(args),
-            "LEN" => self.eval_scalars(args, Self::fn_len),
-            "LEFT" => self.eval_scalars(args, Self::fn_left),
-            "RIGHT" => self.eval_scalars(args, Self::fn_right),
-            "MID" => self.eval_scalars(args, Self::fn_mid),
-            "UPPER" => self.eval_scalars(args, Self::fn_upper),
-            "LOWER" => self.eval_scalars(args, Self::fn_lower),
-            "TRIM" => self.eval_scalars(args, Self::fn_trim),
-            "NOW" => self.fn_now(args),
-            "TODAY" => self.fn_today(args),
-            "VLOOKUP" => self.fn_vlookup(args),
-            "COUNTIF" => self.fn_countif(args),
-            "SUMIF" => self.fn_sumif(args),
-            _ => CellValue::Error(format!("Unknown function: {name}")),
+        match function {
+            Sum | Average | Min | Max | Count | CountA => self.aggregate(function, args),
+            Sequence => self.sequence_element(args),
+            If => self.fn_if(args),
+            IfError => self.fn_iferror(args),
+            Abs => self.eval_scalars(args, Self::fn_abs),
+            Round => self.eval_scalars(args, Self::fn_round),
+            Concatenate => self.fn_concatenate(args),
+            Len => self.eval_scalars(args, Self::fn_len),
+            Left => self.eval_scalars(args, Self::fn_left),
+            Right => self.eval_scalars(args, Self::fn_right),
+            Mid => self.eval_scalars(args, Self::fn_mid),
+            Upper => self.eval_scalars(args, Self::fn_upper),
+            Lower => self.eval_scalars(args, Self::fn_lower),
+            Trim => self.eval_scalars(args, Self::fn_trim),
+            Now => CellValue::Number(self.view.now_serial()),
+            Today => CellValue::Number(self.view.now_serial().floor()),
+            VLookup => self.fn_vlookup(args),
+            CountIf => self.fn_countif(args),
+            SumIf => self.fn_sumif(args),
+            Unknown => CellValue::Error("#NAME?".into()),
+            InvalidArity => CellValue::Error("#VALUE!".into()),
         }
     }
 
     fn fn_iferror(&self, args: &[Expr]) -> CellValue {
-        let [value, fallback] = args else {
-            return CellValue::Error("IFERROR requires 2 arguments".into());
-        };
-        match self.eval_expr(value) {
-            CellValue::Error(_) => self.eval_expr(fallback),
+        match self.eval_expr(&args[0]) {
+            CellValue::Error(_) => self.eval_expr(&args[1]),
             value => value,
         }
     }
 
     fn eval_scalars(&self, args: &[Expr], apply: fn(&[CellValue]) -> CellValue) -> CellValue {
-        // The scalar builtins accept at most three arguments. Let each one
-        // report its own arity error without evaluating an oversized input.
-        if args.len() > 3 {
-            return apply(&[]);
-        }
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
             let value = self.eval_expr(arg);
@@ -2530,123 +2802,116 @@ impl FormulaEvaluator<'_> {
         apply(&values)
     }
 
-    /// Collect all CellValues from a mixed list (ranges are expanded).
-    fn collect_values(&self, args: &[Expr]) -> Vec<CellValue> {
-        let mut vals = Vec::new();
-        for arg in args {
-            match arg {
-                Expr::Range(start, end) => match self.range_sheet(start, end) {
-                    Ok(sheet) => vals.extend(sheet.range_cell_values(&start.cell, &end.cell)),
-                    Err(error) => vals.push(error),
+    /// References keep their stored types. Only explicit scalar arguments
+    /// coerce logical values and numeric text. Do not materialize range values.
+    fn aggregate(&self, function: Builtin, args: &[Expr]) -> CellValue {
+        use Builtin::*;
+        let mut count = 0usize;
+        let mut result = 0.0_f64;
+        let mut push = |value: CellValue, reference: bool| -> Result<(), CellValue> {
+            if function == CountA {
+                count += usize::from(!matches!(value, CellValue::Empty));
+                return Ok(());
+            }
+            let number = match value {
+                CellValue::Number(n) => n,
+                CellValue::Error(_) if function != Count => return Err(value),
+                CellValue::Empty => return Ok(()),
+                _ if reference => return Ok(()),
+                _ => match value.as_number() {
+                    Some(n) => n,
+                    None if function == Count => return Ok(()),
+                    None => return Err(CellValue::Error("#VALUE!".into())),
                 },
-                _ => {
-                    vals.push(self.eval_expr(arg));
+            };
+            result = match function {
+                Min | Max if count == 0 => number,
+                Min => result.min(number),
+                Max => result.max(number),
+                Count => result,
+                _ => result + number,
+            };
+            count += 1;
+            Ok(())
+        };
+        for arg in args {
+            if let Expr::FunctionCall(Builtin::Sequence, params) = arg {
+                let seq = match self.sequence(params) {
+                    Ok(seq) => seq,
+                    Err(e) => return e,
+                };
+                if !charge_calculation(seq.count()) {
+                    return budget_error();
                 }
-            }
-        }
-        vals
-    }
-
-    /// Numeric aggregates propagate errors instead of silently dropping them.
-    /// COUNT retains its separate collection semantics.
-    fn collect_numbers_or_error(&self, args: &[Expr]) -> Result<Vec<f64>, CellValue> {
-        let mut numbers = Vec::new();
-        for value in self.collect_values(args) {
-            if matches!(value, CellValue::Error(_)) {
-                return Err(value);
-            }
-            if !matches!(value, CellValue::Empty)
-                && let Some(number) = value.as_number()
-            {
-                numbers.push(number);
-            }
-        }
-        Ok(numbers)
-    }
-
-    fn fn_sum(&self, args: &[Expr]) -> CellValue {
-        let nums = match self.collect_numbers_or_error(args) {
-            Ok(numbers) => numbers,
-            Err(error) => return error,
-        };
-        CellValue::Number(nums.iter().sum())
-    }
-
-    fn fn_average(&self, args: &[Expr]) -> CellValue {
-        let nums = match self.collect_numbers_or_error(args) {
-            Ok(numbers) => numbers,
-            Err(error) => return error,
-        };
-        if nums.is_empty() {
-            CellValue::Error("#DIV/0!".into())
-        } else {
-            let sum: f64 = nums.iter().sum();
-            CellValue::Number(sum / nums.len() as f64)
-        }
-    }
-
-    fn fn_count(&self, args: &[Expr]) -> CellValue {
-        let count: usize = args
-            .iter()
-            .map(|arg| match arg {
-                Expr::Range(start, end) => self
-                    .range_sheet(start, end)
-                    .map(|sheet| sheet.range_values(&start.cell, &end.cell).len())
-                    .unwrap_or(0),
-                _ => {
-                    let value = self.eval_expr(arg);
-                    usize::from(!matches!(value, CellValue::Empty) && value.as_number().is_some())
+                for index in 0..seq.count() {
+                    if let Err(error) = push(seq.element(index), true) {
+                        return error;
+                    }
                 }
-            })
-            .sum();
-        CellValue::Number(count as f64)
-    }
-
-    fn fn_counta(&self, args: &[Expr]) -> CellValue {
-        let vals = self.collect_values(args);
-        let count = vals
-            .iter()
-            .filter(|v| !matches!(v, CellValue::Empty))
-            .count();
-        CellValue::Number(count as f64)
-    }
-
-    fn fn_min(&self, args: &[Expr]) -> CellValue {
-        let nums = match self.collect_numbers_or_error(args) {
-            Ok(numbers) => numbers,
-            Err(error) => return error,
-        };
-        match nums.iter().cloned().reduce(f64::min) {
-            Some(n) => CellValue::Number(n),
-            None => CellValue::Number(0.0),
+            } else if let Expr::Name(owner, name) = arg {
+                let range = match self.named(owner.as_deref(), name) {
+                    Ok(range) => range,
+                    Err(error) => return error,
+                };
+                let areas = match self.name_areas(range) {
+                    Ok(areas) => areas,
+                    Err(error) => return error,
+                };
+                for area in areas {
+                    let sheet = match self.on_id(area.sheet_id) {
+                        Ok(s) => s,
+                        Err(error) => return error,
+                    };
+                    for point in Sheet::expand_range(&area.range.start, &area.range.end) {
+                        if let Err(error) = push(sheet.resolve_cell(&point), true) {
+                            return error;
+                        }
+                    }
+                }
+            } else if matches!(arg, Expr::Range(..) | Expr::Spill(_)) {
+                let (sheet, start, end) = match self.range_argument(arg, "aggregate") {
+                    Ok(range) => range,
+                    Err(error) => return error,
+                };
+                for point in Sheet::expand_range(&start, &end) {
+                    if let Err(error) = push(sheet.resolve_cell(&point), true) {
+                        return error;
+                    }
+                }
+            } else if self.position.is_some() {
+                let mut last = CellRef::new(0, 0);
+                self.array_extent(arg, &mut last);
+                for point in Sheet::expand_range(&CellRef::new(0, 0), &last) {
+                    let element = Self {
+                        position: Some((point.row, point.col)),
+                        ..*self
+                    };
+                    if let Err(error) = push(
+                        element.eval_expr(arg),
+                        matches!(arg, Expr::CellRef(_)) || last.row > 0 || last.col > 0,
+                    ) {
+                        return error;
+                    }
+                }
+            } else if let Err(error) = push(self.eval_expr(arg), matches!(arg, Expr::CellRef(_))) {
+                return error;
+            }
         }
-    }
-
-    fn fn_max(&self, args: &[Expr]) -> CellValue {
-        let nums = match self.collect_numbers_or_error(args) {
-            Ok(numbers) => numbers,
-            Err(error) => return error,
-        };
-        match nums.iter().cloned().reduce(f64::max) {
-            Some(n) => CellValue::Number(n),
-            None => CellValue::Number(0.0),
+        match function {
+            Count | CountA => CellValue::Number(count as f64),
+            Average if count == 0 => CellValue::Error("#DIV/0!".into()),
+            Average => CellValue::Number(result / count as f64),
+            _ => CellValue::Number(result),
         }
     }
 
     fn fn_if(&self, args: &[Expr]) -> CellValue {
-        if args.is_empty() || args.len() > 3 {
-            return CellValue::Error("IF requires 1 to 3 arguments".into());
-        }
         let cond = self.eval_expr(&args[0]);
         if matches!(cond, CellValue::Error(_)) {
             return cond;
         }
         if cond.is_truthy() {
-            if args.len() >= 2 {
-                self.eval_expr(&args[1])
-            } else {
-                CellValue::Boolean(true)
-            }
+            self.eval_expr(&args[1])
         } else if args.len() >= 3 {
             self.eval_expr(&args[2])
         } else {
@@ -2655,9 +2920,6 @@ impl FormulaEvaluator<'_> {
     }
 
     fn fn_abs(args: &[CellValue]) -> CellValue {
-        if args.len() != 1 {
-            return CellValue::Error("ABS requires 1 argument".into());
-        }
         match args[0].as_number() {
             Some(n) => CellValue::Number(n.abs()),
             None => CellValue::Error("#VALUE!".into()),
@@ -2665,23 +2927,27 @@ impl FormulaEvaluator<'_> {
     }
 
     fn fn_round(args: &[CellValue]) -> CellValue {
-        if args.is_empty() || args.len() > 2 {
-            return CellValue::Error("ROUND requires 1 or 2 arguments".into());
-        }
         let n = match args[0].as_number() {
             Some(v) => v,
             None => return CellValue::Error("#VALUE!".into()),
         };
-        let digits = if args.len() == 2 {
-            match args[1].as_number() {
-                Some(d) => d as i32,
-                None => return CellValue::Error("#VALUE!".into()),
-            }
-        } else {
-            0
+        let Some(digits) = args[1].as_number() else {
+            return CellValue::Error("#VALUE!".into());
         };
+        let digits = digits as i32;
+        if digits > 308 {
+            return CellValue::Number(n);
+        }
+        if digits < -308 {
+            return CellValue::Number(0.0);
+        }
         let factor = 10f64.powi(digits);
-        CellValue::Number((n * factor).round() / factor)
+        let scaled = n * factor;
+        CellValue::Number(if scaled.is_finite() {
+            scaled.round() / factor
+        } else {
+            n
+        })
     }
 
     fn fn_concatenate(&self, args: &[Expr]) -> CellValue {
@@ -2701,23 +2967,17 @@ impl FormulaEvaluator<'_> {
     }
 
     fn fn_len(args: &[CellValue]) -> CellValue {
-        if args.len() != 1 {
-            return CellValue::Error("LEN requires 1 argument".into());
-        }
         let s = args[0].as_text();
         // Excel LEN counts characters, not UTF-8 bytes.
         CellValue::Number(s.chars().count() as f64)
     }
 
     fn fn_left(args: &[CellValue]) -> CellValue {
-        if args.is_empty() || args.len() > 2 {
-            return CellValue::Error("LEFT requires 1 or 2 arguments".into());
-        }
         let s = args[0].as_text();
         let n = if args.len() == 2 {
             match args[1].as_number() {
-                Some(v) => v.max(0.0) as usize,
-                None => return CellValue::Error("#VALUE!".into()),
+                Some(v) if v >= 0.0 => v as usize,
+                _ => return CellValue::Error("#VALUE!".into()),
             }
         } else {
             1
@@ -2727,14 +2987,11 @@ impl FormulaEvaluator<'_> {
     }
 
     fn fn_right(args: &[CellValue]) -> CellValue {
-        if args.is_empty() || args.len() > 2 {
-            return CellValue::Error("RIGHT requires 1 or 2 arguments".into());
-        }
         let s = args[0].as_text();
         let n = if args.len() == 2 {
             match args[1].as_number() {
-                Some(v) => v.max(0.0) as usize,
-                None => return CellValue::Error("#VALUE!".into()),
+                Some(v) if v >= 0.0 => v as usize,
+                _ => return CellValue::Error("#VALUE!".into()),
             }
         } else {
             1
@@ -2746,68 +3003,40 @@ impl FormulaEvaluator<'_> {
     }
 
     fn fn_mid(args: &[CellValue]) -> CellValue {
-        if args.len() != 3 {
-            return CellValue::Error("MID requires 3 arguments".into());
-        }
         let s = args[0].as_text();
-        let start = match args[1].as_number() {
-            Some(v) => (v.max(1.0) as usize).saturating_sub(1), // 1-based
-            None => return CellValue::Error("#VALUE!".into()),
+        let (Some(start), Some(n)) = (args[1].as_number(), args[2].as_number()) else {
+            return CellValue::Error("#VALUE!".into());
         };
-        let n = match args[2].as_number() {
-            Some(v) => v.max(0.0) as usize,
-            None => return CellValue::Error("#VALUE!".into()),
-        };
+        if start < 1.0 || n < 0.0 {
+            return CellValue::Error("#VALUE!".into());
+        }
+        let (start, n) = (start as usize - 1, n as usize);
         let result: String = s.chars().skip(start).take(n).collect();
         CellValue::Text(result)
     }
 
     fn fn_upper(args: &[CellValue]) -> CellValue {
-        if args.len() != 1 {
-            return CellValue::Error("UPPER requires 1 argument".into());
-        }
         CellValue::Text(args[0].as_text().to_uppercase())
     }
 
     fn fn_lower(args: &[CellValue]) -> CellValue {
-        if args.len() != 1 {
-            return CellValue::Error("LOWER requires 1 argument".into());
-        }
         CellValue::Text(args[0].as_text().to_lowercase())
     }
 
     fn fn_trim(args: &[CellValue]) -> CellValue {
-        if args.len() != 1 {
-            return CellValue::Error("TRIM requires 1 argument".into());
-        }
         // Excel TRIM removes leading/trailing spaces and collapses internal
         // runs of spaces to a single space.
         let s = args[0].as_text();
-        let trimmed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed: String = s
+            .split(' ')
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         CellValue::Text(trimmed)
-    }
-
-    fn fn_now(&self, args: &[Expr]) -> CellValue {
-        if !args.is_empty() {
-            return CellValue::Error("NOW takes no arguments".into());
-        }
-        let now = chrono::Utc::now();
-        CellValue::Date(now.to_rfc3339())
-    }
-
-    fn fn_today(&self, args: &[Expr]) -> CellValue {
-        if !args.is_empty() {
-            return CellValue::Error("TODAY takes no arguments".into());
-        }
-        let today = chrono::Utc::now().date_naive();
-        CellValue::Date(today.to_string())
     }
 
     fn fn_countif(&self, args: &[Expr]) -> CellValue {
         // COUNTIF(range, criteria)
-        if args.len() != 2 {
-            return CellValue::Error("COUNTIF requires 2 arguments".into());
-        }
         let (sheet, start, end) = match self.range_argument(&args[0], "COUNTIF 1st") {
             Ok(range) => range,
             Err(error) => return error,
@@ -2816,20 +3045,14 @@ impl FormulaEvaluator<'_> {
         if matches!(criteria, CellValue::Error(_)) {
             return criteria;
         }
-        let values = sheet.range_cell_values(start, end);
-
-        let count = values
-            .iter()
-            .filter(|v| match_criteria(v, &criteria))
+        let count = Sheet::expand_range(&start, &end)
+            .filter(|point| match_criteria(&sheet.resolve_cell(point), &criteria))
             .count();
         CellValue::Number(count as f64)
     }
 
     fn fn_sumif(&self, args: &[Expr]) -> CellValue {
         // SUMIF(range, criteria, [sum_range])
-        if args.len() < 2 || args.len() > 3 {
-            return CellValue::Error("SUMIF requires 2 or 3 arguments".into());
-        }
         let (criteria_sheet, start, end) = match self.range_argument(&args[0], "SUMIF 1st") {
             Ok(range) => range,
             Err(error) => return error,
@@ -2845,7 +3068,7 @@ impl FormulaEvaluator<'_> {
                 Err(error) => return error,
             }
         } else {
-            (criteria_sheet, start, end)
+            (criteria_sheet, start.clone(), end.clone())
         };
 
         let top = start.row.min(end.row);
@@ -2855,7 +3078,7 @@ impl FormulaEvaluator<'_> {
         let sum_top = sum_start.row.min(sum_end.row);
         let sum_left = sum_start.col.min(sum_end.col);
         let mut total = 0.0;
-        for cr in Sheet::expand_range(start, end) {
+        for cr in Sheet::expand_range(&start, &end) {
             let val = criteria_sheet.resolve_cell(&cr);
             if match_criteria(&val, &criteria) {
                 let sum_row = sum_top.checked_add(cr.row - top);
@@ -2867,7 +3090,7 @@ impl FormulaEvaluator<'_> {
                 if matches!(sum, CellValue::Error(_)) {
                     return sum;
                 }
-                if let Some(n) = sum.as_number() {
+                if let CellValue::Number(n) = sum {
                     total += n;
                 }
             }
@@ -2932,6 +3155,11 @@ fn compare_cell_values(a: &CellValue, b: &CellValue) -> std::cmp::Ordering {
 /// - A string starting with an operator like `">5"`, `"<>hello"`
 fn match_criteria(value: &CellValue, criteria: &CellValue) -> bool {
     if let CellValue::Text(s) = criteria {
+        if matches!(s.as_str(), "" | "=" | "<>") {
+            let blank = matches!(value, CellValue::Empty)
+                || matches!(value, CellValue::Text(t) if t.is_empty());
+            return blank != (s == "<>");
+        }
         let s = s.trim();
         // Check for operator prefix
         if let Some(rest) = s.strip_prefix(">=") {
@@ -3035,8 +3263,8 @@ mod tests {
     #[test]
     fn test_tokenize_cell_refs() {
         let tokens = tokenize("A1+B2").unwrap();
-        assert!(matches!(&tokens[0], Token::CellReference(s) if s == "A1"));
-        assert!(matches!(&tokens[2], Token::CellReference(s) if s == "B2"));
+        assert!(matches!(&tokens[0], Token::CellReference(s) if s == &CellRef::new(0,0)));
+        assert!(matches!(&tokens[2], Token::CellReference(s) if s == &CellRef::new(1,1)));
     }
 
     #[test]
@@ -3671,7 +3899,7 @@ mod tests {
 
     #[test]
     fn test_expand_range() {
-        let refs = Sheet::expand_range(&CellRef::new(0, 0), &CellRef::new(2, 1));
+        let refs: Vec<_> = Sheet::expand_range(&CellRef::new(0, 0), &CellRef::new(2, 1)).collect();
         assert_eq!(refs.len(), 6); // 3 rows x 2 cols
         assert_eq!(refs[0], CellRef::new(0, 0));
         assert_eq!(refs[5], CellRef::new(2, 1));
@@ -3862,20 +4090,38 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_now_returns_date() {
-        let sheet = Sheet::new("T".into());
-        match sheet.evaluate_formula("=NOW()") {
-            CellValue::Date(_) => {} // success
-            other => panic!("Expected Date, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_today_returns_date() {
-        let sheet = Sheet::new("T".into());
-        match sheet.evaluate_formula("=TODAY()") {
-            CellValue::Date(_) => {}
-            other => panic!("Expected Date, got {other:?}"),
+    fn volatile_functions_share_one_numeric_clock_and_respect_epoch() {
+        let mut book = Workbook::new("Clock".into());
+        book.sheets[0].set_formula(0, 0, "=NOW()".into());
+        book.sheets[0].set_formula(1, 0, "=TODAY()+1".into());
+        book.add_sheet("Other".into())
+            .set_formula(0, 0, "=NOW()-Sheet1!A1".into());
+        for epoch in [false, true] {
+            book.metadata.date1904 = epoch;
+            let before = chrono::Utc::now();
+            book.recalculate();
+            let after = chrono::Utc::now();
+            let base = chrono::NaiveDate::from_ymd_opt(
+                if epoch { 1904 } else { 1899 },
+                if epoch { 1 } else { 12 },
+                if epoch { 1 } else { 30 },
+            )
+            .unwrap();
+            let serial = |at: chrono::DateTime<chrono::Utc>| {
+                (at.naive_utc() - base.and_hms_opt(0, 0, 0).unwrap()).num_milliseconds() as f64
+                    / 86_400_000.
+            };
+            let CellValue::Number(now) = book.sheets[0].get_cell(0, 0).unwrap().value else {
+                panic!()
+            };
+            assert!((serial(before) - 1e-9..=serial(after) + 1e-9).contains(&now));
+            assert!(
+                matches!(book.sheets[0].get_cell(1,0).unwrap().value,CellValue::Number(n) if n == now.floor()+1.)
+            );
+            assert!(matches!(
+                book.sheets[1].get_cell(0, 0).unwrap().value,
+                CellValue::Number(0.)
+            ));
         }
     }
 
@@ -3887,7 +4133,7 @@ mod tests {
     fn test_unknown_function() {
         let sheet = Sheet::new("T".into());
         match sheet.evaluate_formula("=FOOBAR(1)") {
-            CellValue::Error(e) => assert!(e.contains("Unknown function")),
+            CellValue::Error(e) => assert_eq!(e, "#NAME?"),
             other => panic!("Expected error, got {other:?}"),
         }
     }
@@ -3996,6 +4242,7 @@ mod tests {
             row_field_col: 0,
             value_field_col: 1,
             aggregation: PivotAggregation::Sum,
+            filters: vec![],
             output_rows: 0,
         });
         workbook.refresh_pivot(pivot_id).unwrap();

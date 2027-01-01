@@ -105,7 +105,7 @@ test.describe('Dashboard workflows @ui', () => {
     const marker = 'Agenda item from the original template';
     content.body = [{
       type: 'Paragraph', id: 'fd645c22-0f37-4d0b-a17f-19bec6e6c241',
-      alignment: 'Left', indent_level: 0, spacing: { before: 0, after: 8, line_height: 1.15 },
+      alignment: 'Left', spacing: { before: 0, after: 8, line_height: 1.15 },
       runs: [{ text: marker, bold: false, italic: false, underline: false, strikethrough: false,
         font_family: 'Arial', font_size: 12, color: '#000000', background_color: null,
         link: null, superscript: false, subscript: false }],
@@ -145,14 +145,17 @@ test.describe('Dashboard workflows @ui', () => {
     const persisted = await request.get('/api/v1/documents/' + copyId, { headers });
     expect(persisted.ok()).toBe(true);
     const copy = (await persisted.json()).data;
-    expect(copy.content).toEqual(content);
+    expect(copy.id).toBe(copyId);
     expect(copy.id).not.toBe(source.body.data.id);
+    expect(copy.content.id).toMatch(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/);
+    expect(copy.content.id).not.toBe(content.id);
+    expect(copy.content).toEqual({ ...content, id: copy.content.id });
     await expect(page.locator('.editor-title')).toHaveText('Friday agenda');
     const editor = page.getByRole('textbox', { name: 'Document body', exact: true });
     await expect(editor).toContainText(marker);
     const download = await request.get('/api/v1/files/' + copy.file_id + '/download', { headers });
     expect(download.ok()).toBe(true);
-    expect(await download.json()).toEqual(content);
+    expect(await download.json()).toEqual(copy.content);
     expect(await storageUsed()).toBe(usageBefore + (await download.body()).length);
 
     await editor.click();

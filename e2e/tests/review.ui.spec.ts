@@ -1,8 +1,58 @@
-import { test, expect, APIRequestContext, Page } from '@playwright/test';
+import { sampleUtc, waitForCalcPeer } from './calc-timing';
+import { test, chooseOffice, recordOfficeEnvironment } from './office-inputs';
+import { expect, APIRequestContext, Page } from '@playwright/test';
 import { resolve } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { registerUser, createDocument, uniqueEmail, uniqueUsername } from './helpers';
+import { performance as driverClock } from 'node:perf_hooks';
+import { readExportedSheet, registerUser, createDocument, uniqueEmail, uniqueUsername } from './helpers';
+// Bind outside the measured actions. Windows CPU time advances in ticks
+// coarser than a save, so keep the native cycle count in its own unit.
+type ThreadSample = () => Record<string, number | string>;
+const saveTest = test.extend<{sampleThread: ThreadSample}>({
+  sampleThread: async ({}, use, info) => {
+    if (!/^calc-ui-[a-f0-9]{32}$/.test(info.config.metadata.benchmark?.batch)) {
+      return use(() => ({}));
+    }
+    if (process.platform !== 'win32') {
+      return use(() => {
+        const {user, system} = process.threadCpuUsage();
+        return {cpuUs:user + system};
+      });
+    }
+    const kernel = require('koffi').load('kernel32.dll');
+    const threadId = kernel.func('uint32_t __stdcall GetCurrentThreadId()');
+    const thread = kernel.func('intptr_t __stdcall GetCurrentThread()')();
+    const query = kernel.func('int __stdcall QueryThreadCycleTime(intptr_t, _Out_ uint64_t *)');
+    const enable = kernel.func('uint32_t __stdcall EnableThreadProfiling(intptr_t, uint32_t, uint64_t, _Out_ intptr_t *)');
+    const read = kernel.func('uint32_t __stdcall ReadThreadProfilingData(intptr_t, uint32_t, void *)');
+    const disable = kernel.func('uint32_t __stdcall DisableThreadProfiling(intptr_t)');
+    // winnt.h PERFORMANCE_DATA v1 has a 32-byte header and 16 hardware
+    // counter slots. Request only dispatch data on this worker's thread.
+    const data = Buffer.alloc(32 + 16 * 16);
+    data.writeUInt16LE(data.length);
+    data[2] = 1;
+    const count = [0], handle = [0];
+    const status = enable(thread, 1, 0, handle);
+    if (status) throw Error('Cannot enable driver thread profiling: ' + status);
+    try {
+      await use(() => {
+        const tid = threadId();
+        if (!query(thread, count)) throw Error('Cannot read Calc driver thread cycles');
+        const error = read(handle[0], 1, data);
+        if (error) throw Error('Cannot read driver context switches: ' + error);
+        // WaitReasonBitMap covers the interval since the previous read.
+        // Preserve all 64 bits even when a reason has no local name.
+        const waitMask = data.readBigUInt64LE(8).toString(16).padStart(16, '0');
+        return {tid, cycles:count[0], switches:data.readUInt32LE(4), waitMask, ...sampleUtc()};
+      });
+    } finally {
+      const error = disable(handle[0]);
+      if (error) throw Error('Cannot stop driver thread profiling: ' + error);
+    }
+  },
+});
+
 const BASE = (process.env.API_URL || 'http://localhost:3000').replace(/\/$/, '');
 async function authenticate(page: Page, token: string, user: unknown) {
   await page.addInitScript(({token,user}) => { localStorage.setItem('syntra.auth', JSON.stringify({token,user})); localStorage.setItem('locale','en'); }, {token,user});
@@ -22,7 +72,7 @@ test.describe('Review browser regressions @ui', () => {
     const endpoint = `/api/v1/documents/${body.data.id}`;
     const current = (await (await request.get(endpoint, { headers })).json()).data;
     current.content.body = ['Alpha', 'Beta'].map(text => ({
-      id: randomUUID(), type: 'Paragraph', runs: [{ text }], alignment: 'Left', indent_level: 0,
+      id: randomUUID(), type: 'Paragraph', runs: [{ text }], alignment: 'Left',
       spacing: { before: 0, after: 8, line_height: 1.15 },
     }));
     expect((await request.put(endpoint, { headers, data: {
@@ -151,7 +201,62 @@ test.describe('Review browser regressions @ui', () => {
     expect(await readFile(path!, 'utf8')).toBe('1,"quoted, ""text""",#DIV/0!,#DIV/0!,#DIV/0!\r\n2,"quoted, ""text""",#DIV/0!,#DIV/0!,#DIV/0!\r\n3,6,,#DIV/0!,7\r\n,,,42,43\r\n');
   });
 
+  async function openCalcPair(page: Page, request: APIRequestContext) {
+    const auth=await registerUser(request,uniqueUsername(),uniqueEmail(),'Test@12345');
+    const user=(await (await request.get('/api/v1/auth/me',{headers:{Authorization:`Bearer ${auth.token}`}})).json()).data;
+    const {body}=await createDocument(request,auth.token,'Row conflict','calc');
+    const id=body.data.id;
+    const peer=await page.context().newPage();
+    for (const editor of [page,peer]) {
+      await authenticate(editor,auth.token,user);
+      await editor.goto(`${BASE}/calc/${id}`);
+      await expect(editor.getByText('Connected',{exact:true})).toBeVisible({timeout:20_000});
+      await expect(editor.locator('.save-status')).toHaveText('Saved');
+    }
+    return { id, peer };
+  }
+
+  test('two browser sessions explain why undo cannot remove a peer value', async ({page, request}) => {
+    test.setTimeout(90_000);
+    const {peer} = await openCalcPair(page, request);
+    const cell = (editor: Page, name: string) => editor.getByRole('button',{name,exact:true});
+    await editCell(page, 'A2', 'anchor');
+    await cell(page,'A2').click();
+    await cell(page,'Insert row').first().click();
+    await cell(page,'Save').click();
+    await expect(cell(peer,'A3')).toHaveText('anchor', {timeout:15_000});
+    await expect(page.locator('.calc-history-notice')).toHaveCount(0);
+    await editCell(peer, 'B2', 'peer edit');
+    await cell(peer,'Save').click();
+    await expect(cell(page,'B2')).toHaveText('peer edit', {timeout:15_000});
+    await expect(page.locator('.calc-history-notice')).toContainText('History shortened to preserve');
+    await cell(page,'A3').click();
+    await page.keyboard.press('Control+z');
+    await expect(cell(page,'A3')).toHaveText('anchor');
+    await expect(cell(page,'B2')).toHaveText('peer edit');
+  });
+
+  test('two browser sessions locate a deleted row and the unsaved cell it intersects', async ({page, request}) => {
+    test.setTimeout(60_000);
+    const {id,peer} = await openCalcPair(page, request);
+    let release!:()=>void;
+    const hold=new Promise<void>(resolve=>release=resolve);
+    await page.route(`**/api/v1/documents/${id}`,async route=>{
+      if(route.request().method()==='PUT') await hold;
+      await route.continue();
+    });
+    try {
+      await editCell(page,'A2','unsaved');
+      await peer.getByRole('button',{name:'A2',exact:true}).click();
+      await peer.getByRole('button',{name:'Delete row',exact:true}).first().click();
+      await peer.getByRole('button',{name:'Save',exact:true}).click();
+      await expect(page.locator('.editor-conflict')).toContainText(/server (.+) delete rows 2:2 affects \1!A2/);
+      await expect(page.getByRole('button',{name:'A2',exact:true})).toHaveText('unsaved');
+    } finally { release(); }
+  });
+
   test('two browser sessions keep local dirty edits until a persistent snapshot conflict is resolved', async ({browser, request}) => {
+    test.setTimeout(90_000); // Two WASM editors plus three independent document round trips.
     const auth=await registerUser(request,uniqueUsername(),uniqueEmail(),'Test@12345');
     const user=(await (await request.get('/api/v1/auth/me',{headers:{Authorization:`Bearer ${auth.token}`}})).json()).data;
     const {body}=await createDocument(request,auth.token,'Two browsers','calc');
@@ -160,9 +265,16 @@ test.describe('Review browser regressions @ui', () => {
     let release:()=>void=()=>{};
     try {
       const local=await first.newPage(); const peer=await second.newPage();
+      let connections=0;
+      let disconnect:()=>Promise<void>;
+      await local.routeWebSocket('**/api/v1/ws/collab/**', socket=>{
+        const upstream=socket.connectToServer();
+        connections++;
+        disconnect=async()=>{await socket.close({code:4001}); await upstream.close();};
+      });
       await authenticate(local,auth.token,user); await authenticate(peer,auth.token,user);
       await local.goto(`${BASE}/calc/${id}`); await peer.goto(`${BASE}/calc/${id}`);
-      await expect(local.locator('.sheet-grid')).toBeVisible(); await expect(peer.locator('.sheet-grid')).toBeVisible();
+      await expect(local.locator('.sheet-grid')).toBeVisible({timeout:20_000}); await expect(peer.locator('.sheet-grid')).toBeVisible({timeout:20_000});
       await expect(local.locator('.save-status')).toHaveText('Saved'); await expect(peer.locator('.save-status')).toHaveText('Saved');
       await expect(local.getByText('Connected',{exact:true})).toBeVisible(); await expect(peer.getByText('Connected',{exact:true})).toBeVisible();
       const gate=new Promise<void>(resolve=>release=resolve); let blocked=false;
@@ -178,15 +290,78 @@ test.describe('Review browser regressions @ui', () => {
       release(); await expect(local.locator('.save-status')).toContainText('Save failed');
       await expect(local.getByRole('button',{name:'A1',exact:true})).toHaveText('local pending');
       await expect(local.locator('.editor-conflict')).toContainText('!A1');
+      const previousConnections=connections;
+      await disconnect!();
+      await expect.poll(()=>connections,{timeout:15_000}).toBeGreaterThan(previousConnections);
+      await expect(local.getByText('Connected',{exact:true})).toBeVisible();
+      await expect(local.getByRole('button',{name:'A1',exact:true})).toHaveText('local pending');
       const recovery = local.waitForEvent('download');
       await local.getByRole('button',{name:'Download both versions',exact:true}).click();
-      const archive = JSON.parse(await readFile(await (await recovery).path(), 'utf8'));
+      const archivePath = await (await recovery).path();
+      const recoveryBytes = await readFile(archivePath);
+      const archive = JSON.parse(recoveryBytes.toString('utf8'));
       expect(archive.remote_version).toBeGreaterThan(archive.base_version);
       expect(JSON.stringify(archive.local)).toContain('local pending');
       expect(JSON.stringify(archive.remote)).toContain('remote committed');
       expect(JSON.stringify(archive.base)).not.toMatch(/local pending|remote committed/);
+      const choose = local.waitForEvent('filechooser');
+      await local.getByText('Import recovery',{exact:true}).click();
+      await test.info().attach('conflict.json', {body:recoveryBytes,contentType:'application/json'});
+      await recordOfficeEnvironment(local);
+      const inputPath = test.info().outputPath('conflict.json');
+      await writeFile(inputPath, recoveryBytes);
+      await chooseOffice(await choose, inputPath);
+      const headers = { Authorization: `Bearer ${auth.token}` };
+      const load = async (docId:string) => (await (await request.get(`/api/v1/documents/${docId}`, { headers })).json()).data;
+      const original = await load(id);
+      const invalidCells = [
+        {A1: archive.local.sheets[0].cells[0][1]},
+        [...archive.local.sheets[0].cells, archive.local.sheets[0].cells[0]],
+        [[{row:0, col:0}, {value:{type:'Text',value:'x'},text_runs:[{end:2,color:'Automatic'}]}]],
+      ];
+      for (const [kind, workbook] of [
+        ['writer', archive.local], ['calc', {sheets: []}],
+        ...invalidCells.map(cells => ['calc', {...archive.local, sheets:[{...archive.local.sheets[0],cells}]}]),
+      ]) {
+        const invalid = await request.post('/api/v1/documents', {
+          headers, data: {name:'Invalid recovery',document_type:kind,initial_content:workbook}
+        });
+        expect(invalid.status()).toBe(400);
+      }
+      const copies = new Map([[id,"original"]]);
+      for (const [label, branch] of [['Copy base','base'], ['Copy local','local'], ['Copy server','remote']]) {
+        const created = local.waitForResponse(r => r.url().endsWith('/api/v1/documents') && r.request().method() === 'POST');
+        await local.getByRole('button',{name:label,exact:true}).click();
+        const response = await created;
+        expect(response.ok(), await response.text()).toBeTruthy();
+        const next = (await response.json()).data.id;
+        expect(copies.has(next)).toBe(false);
+        copies.set(next,branch);
+        await expect(local.getByRole('link',{name:'Open recovered copy'})).toHaveAttribute('href',`/calc/${next}`);
+        const saved = await load(next);
+        expect(saved.content.id).not.toBe(archive[branch].id);
+        expect(saved.content.sheets).toEqual(archive[branch].sheets);
+        expect(saved.content.collaboration_structure).toBeUndefined();
+      }
+      expect((await load(id)).version).toBe(original.version);
+      await expect(local.getByRole('button',{name:'A1',exact:true})).toHaveText('local pending');
       await local.getByRole('button',{name:'Use server version',exact:true}).click();
       await expect(local.getByRole('button',{name:'A1',exact:true})).toHaveText('remote committed');
+      for (const value of ['saved once','saved twice']) {
+        await editCell(local,'A1',value);
+        const saved = local.waitForResponse(r=>r.url().endsWith(`/documents/${id}`) && r.request().method()==='PUT');
+        await local.getByRole('button',{name:'Save',exact:true}).click();
+        expect((await saved).ok()).toBeTruthy();
+        await expect(local.locator('.save-status')).toHaveText('Saved');
+      }
+      for (const [next, branch] of copies) {
+        if (next===id) continue;
+        expect((await load(next)).content.sheets).toEqual(archive[branch].sheets);
+        const output = await request.post(`/api/v1/documents/${next}/export/xlsx`, {headers});
+        expect(output.ok()).toBeTruthy();
+        const expected = {base:undefined, local:'local pending', remote:'remote committed'};
+        expect(readExportedSheet(await output.body()).texts.A1).toBe(expected[branch as keyof typeof expected]);
+      }
     } finally { release(); await first.close(); await second.close(); }
   });
 
@@ -226,7 +401,7 @@ test.describe('Review browser regressions @ui', () => {
     const picker=page.waitForEvent('filechooser');
     await page.getByRole('button',{name:'Upload',exact:true}).click();
     const uploaded=page.waitForResponse(response=>response.url().endsWith('/api/v1/files/upload')&&response.request().method()==='POST');
-    await (await picker).setFiles(resolve(__dirname,'../../crates/export/tests/fixtures/external-rich-reordered.pptx'));
+    await chooseOffice(await picker, resolve(__dirname,'../../crates/export/tests/fixtures/external-rich-reordered.pptx'));
     expect((await uploaded).status()).toBe(201);
     await expect(page.locator('.import-warning')).toContainText('External media');
     const download=page.waitForEvent('download');
@@ -246,13 +421,14 @@ test.describe('Review browser regressions @ui', () => {
     const background=page.getByAltText('Slide preview',{exact:true});
     await expect.poll(()=>background.evaluate((image:HTMLImageElement)=>[image.naturalWidth,image.naturalHeight])).toEqual([1280,720]);
     const textObject=page.locator('.slide-canvas img[alt="TextBox"]').first();
-    await expect.poll(async () => {
-      const source = await textObject.getAttribute('src');
-      return source ? Buffer.from(source.split(',')[1], 'base64').toString() : '';
-    }).toContain('font-family="Georgia"');
-    const svg=await textObject.getAttribute('src');
-    const xml=Buffer.from(svg!.split(',')[1],'base64').toString();
-    expect(xml).toContain('font-family="Georgia"');expect(xml).toContain('font-weight="bold"');expect(xml).toContain('#336699');
+    await expect.poll(() => textObject.evaluate((image: HTMLImageElement) => {
+      const svg = new DOMParser().parseFromString(atob(image.src.split(',')[1]), 'image/svg+xml');
+      const runs = Array.from(svg.querySelectorAll<HTMLElement>('foreignObject span'));
+      const rich = runs.find(run => run.textContent?.trim() === 'Rich');
+      if (!rich) return null;
+      const { fontFamily, fontWeight, color } = rich.style;
+      return [fontFamily.split(',')[0].replace(/['"]/g, ''), fontWeight, color];
+    })).toEqual(['Georgia', 'bold', 'rgb(51, 102, 153)']);
     await expect(page.locator('.slide-canvas img[alt="Chart"]')).toHaveCount(1);
 
   });
@@ -267,7 +443,12 @@ test.describe('Ambiguous document saves @ui', () => {
   };
   const unconfirmed = /Save could not be confirmed/;
 
-  async function openEditor(page: Page, request: APIRequestContext, kind: 'writer' | 'calc') {
+  async function afterPaint(page: Page) {
+    await page.evaluate(() => new Promise<void>(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  }
+
+  async function openEditor(page: Page, request: APIRequestContext, kind: 'writer' | 'calc', slot?: number) {
     const auth = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Test@12345');
     const headers = { Authorization: `Bearer ${auth.token}` };
     const user = (await (await request.get('/api/v1/auth/me', { headers })).json()).data;
@@ -276,9 +457,11 @@ test.describe('Ambiguous document saves @ui', () => {
     await authenticate(page, auth.token, user);
     // The actual REST write must be verified even when no collaboration echo arrives.
     await page.routeWebSocket('**/api/v1/ws/collab/**', () => {});
+    const round = slot == null ? null : await waitForCalcPeer(slot, 'load');
+    const started = performance.now();
     await page.goto(`${BASE}/${kind}/${body.data.id}`);
     await expect(page.locator('.save-status')).toHaveText(kind === 'writer' ? 'All changes saved' : 'Saved', { timeout: 30_000 });
-    return { document: body.data, headers, endpoint: `/api/v1/documents/${body.data.id}` };
+    return { started, round, document: body.data, headers, endpoint: `/api/v1/documents/${body.data.id}` };
   }
 
   test('Calc export commits the formula draft before downloading the confirmed revision', async ({ page, request }) => {
@@ -288,6 +471,11 @@ test.describe('Ambiguous document saves @ui', () => {
       if (req.url().includes(endpoint) && ['PUT', 'POST'].includes(req.method()))
         requests.push(req.method() + ' ' + req.url().split(endpoint)[1]);
     });
+    const capabilities = (await (await request.get('/api/v1/capabilities')).json()).data.features.exports.calc;
+    expect(capabilities).toEqual({server: ['xlsx', 'csv', 'pdf', 'json'], browser: []});
+    for (const ext of capabilities.server) {
+      await expect(page.getByRole('button', { name: 'Export ' + ext, exact: true })).toBeVisible();
+    }
     await expect(page.getByRole('button', { name: 'Export ods', exact: true })).toHaveCount(0);
     await page.getByRole('textbox', { name: 'Formula', exact: true }).fill('=6*7');
     const download = page.waitForEvent('download');
@@ -296,30 +484,125 @@ test.describe('Ambiguous document saves @ui', () => {
     expect(requests).toEqual(['PUT ', 'POST /export/csv?expected_version=2&sheet_id=' + document.content.sheets[0].id]);
   });
 
-  test('Calc CSV keeps the selected sheet while a save is pending', async ({ page, request }) => {
-    const { endpoint } = await openEditor(page, request, 'calc');
+  saveTest('Calc CSV keeps the selected sheet while a save is pending', async ({ page, request, sampleThread }, info) => {
+    const benchmark = /^calc-ui-[a-f0-9]{32}$/.test(info.config.metadata.benchmark?.batch);
+    sampleThread(); // Warm up native bindings before the first measured action.
+    const before = benchmark ? sampleUtc() : null;
+    const { endpoint, started, round } = await openEditor(page, request, 'calc', info.parallelIndex);
+    const formula = page.getByRole('textbox', { name: 'Formula', exact: true });
+    await expect(formula).toBeEnabled();
+    await afterPaint(page);
+    const loaded = performance.now();
+    // Finish the structural edit before timing the formula save. Otherwise
+    // the sheet autosave can be intercepted while Export queues a second PUT.
+    const setup = page.waitForResponse(res => res.request().method() === 'PUT' && res.url().endsWith(endpoint));
     await page.getByRole('button', { name: 'Add sheet', exact: true }).click();
     await expect(page.locator('.sheet-tab')).toHaveCount(2);
-    await page.getByRole('textbox', { name: 'Formula', exact: true }).fill('=6*7');
+    expect((await setup).status()).toBe(200);
+    await expect(page.locator('.save-status')).toHaveText('Saved');
     const saving = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith(endpoint));
     const download = page.waitForEvent('download');
     let resume!: () => void;
     const paused = new Promise<void>(resolve => { resume = resolve; });
+    // Bracket the driver's cumulative time in the I/O poller. A callback
+    // can be descheduled during the read, so retain both clock readings.
+    function sampleDriver() {
+      const at = driverClock.now();
+      const {idle} = driverClock.eventLoopUtilization();
+      return {at, idle, ...sampleThread(), end:driverClock.now()};
+    }
+    let sent!: ReturnType<typeof sampleDriver>;
+    let continued!: Promise<ReturnType<typeof sampleDriver>>;
+    let puts = 0;
     await page.route('**' + endpoint, async route => {
-      if (route.request().method() === 'PUT') await paused;
-      await route.continue();
+      if (route.request().method() !== 'PUT') return route.continue();
+      if (++puts !== 1) return route.continue();
+      await paused;
+      sent = sampleDriver();
+      continued = route.continue().then(sampleDriver);
+      await continued;
     });
+    await formula.fill('=6*7');
     await page.getByRole('button', { name: 'Export csv', exact: true }).click();
-    const id = (await saving).postDataJSON().content.sheets[1].id;
-    const exported = page.waitForRequest(req => req.url().includes(endpoint + '/export/csv'));
+    const save = await saving;
+    const sheet = save.postDataJSON().content.sheets[1];
+    expect(sheet.cells).toContainEqual([expect.objectContaining({row:0,col:0}),
+      expect.objectContaining({formula:'=6*7'})]);
+    const id = sheet.id;
+    const headers = page.waitForResponse(res => res.request() === save)
+      .then(response => ({response, received:sampleDriver()}));
+    const saved = page.waitForEvent('requestfinished', req => req === save).then(() => performance.now());
+    const exported = page.waitForRequest(req => req.url().includes(endpoint + '/export/csv'))
+      .then(req => ({ url: new URL(req.url()), time: performance.now() }));
+    let saveStart: number, switchStart: number, switched: number;
+    let saveRound: number | null;
     try {
+      expect(await waitForCalcPeer(info.parallelIndex, 'switch')).toBe(round);
+      switchStart = performance.now();
       await page.locator('.sheet-tab').first().click();
       await expect(page.locator('.sheet-tab').first()).toHaveClass(/\bactive\b/);
+      await expect(formula).toHaveValue('');
+      await afterPaint(page);
+      switched = performance.now();
+      saveRound = await waitForCalcPeer(info.parallelIndex, 'save');
     } finally {
+      saveStart = performance.now();
       resume();
     }
-    expect(new URL((await exported).url()).searchParams.get('sheet_id')).toBe(id);
-    expect(await readFile((await (await download).path())!, 'utf8')).toBe('42\r\n');
+    const exportRequest = await exported;
+    expect(saveRound).toBe(round);
+    expect(exportRequest.url.searchParams.get('sheet_id')).toBe(id);
+    const path = await (await download).path();
+    const downloaded = performance.now();
+    expect(puts, 'Only the formula PUT belongs to the measurement').toBe(1);
+    const utcSamples = before && [before, sampleUtc()];
+    expect(await readFile(path!, 'utf8')).toBe('42\r\n');
+    const {response, received} = await headers;
+    expect(response.status()).toBe(200);
+    const requestId = await response.headerValue('x-request-id');
+    // Read the server trace only after download, outside the measured actions.
+    if (benchmark) {
+      const log = await readFile(resolve(process.env.SYNTRA_E2E_ARTIFACTS!, '../server.stdout.log'), 'utf8');
+      expect(log.includes('HTTP write interval'), 'Unexpected database tracing during Calc timing').toBe(false);
+      const matches = log.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).filter(line =>
+        line.includes('HTTP request completed') && line.includes('request_id=' + requestId));
+      expect(matches).toHaveLength(1);
+      const trace = Object.fromEntries(Array.from(matches[0].matchAll(/\b([a-z_]+)="?([a-z0-9_-]+)"?/g),
+        ([,key,value]) => [key,/^\d+$/.test(value) ? Number(value) : value]));
+      await info.attach('calc-save-trace', {body:Buffer.from(JSON.stringify(trace)), contentType:'application/json'});
+    }
+    // Chromium and Firefox include different parts of the interception
+    // pause in request timing. Compare only the two network timestamps.
+    const {requestStart, responseStart} = save.timing();
+    // The page brackets each driver timestamp, so the estimates require
+    // no common clock origin or assumption about symmetric message delays.
+    // All probes run after download, outside the measured actions.
+    await page.exposeFunction('calcDriverNow', () => performance.now());
+    const {resource, clocks} = await page.evaluate(async url => {
+      const entries = performance.getEntriesByName(url, 'resource') as PerformanceResourceTiming[];
+      const {requestStart, responseStart, responseEnd} = entries.at(-1)!;
+      const driver = window as typeof window & {calcDriverNow: () => Promise<number>};
+      const clocks = [];
+      for (let i = 0; i < 4; i++) {
+        const before = performance.now();
+        const now = await driver.calcDriverNow();
+        clocks.push([before, now, performance.now()]);
+      }
+      return {resource: {requestStart, responseStart, responseEnd}, clocks};
+    }, save.url());
+    const timing = JSON.stringify({
+      requestId, driver: {sent, continued:await continued, received, pid:process.pid},
+      network: {requestStart, responseStart}, resource, clocks, utcSamples,
+      project: info.project.name, browser: page.context().browser()?.version(),
+      profile: process.env.SYNTRA_E2E_PROFILE, repeat: info.repeatEachIndex,
+      round, timeOrigin: performance.timeOrigin,
+      actions: {
+        loadMs: [started, loaded], switchMs: [switchStart, switched],
+        saveMs: [saveStart, await saved], downloadMs: [exportRequest.time, downloaded],
+      },
+    });
+    await info.attach('calc-ui-timing', { body: Buffer.from(timing), contentType: 'application/json' });
+    console.log(timing);
   });
 
   test('Clean Writer export skips PUT and pins the displayed revision', async ({ page, request }) => {

@@ -2,54 +2,6 @@
 //! the first data rows. Their headings live immediately above those addresses.
 use super::*;
 
-// Distinguish a previously untracked output from an explicitly empty one.
-// Infer ownership while loading, before edits can change the source groups.
-impl<'de> Deserialize<'de> for Workbook {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct StoredPivot {
-            output_rows: Option<u32>,
-            #[serde(flatten)]
-            pivot: PivotTable,
-        }
-        #[derive(Deserialize)]
-        struct StoredWorkbook {
-            id: Uuid,
-            title: String,
-            sheets: Vec<Sheet>,
-            #[serde(default)]
-            named_ranges: Vec<NamedRange>,
-            #[serde(default)]
-            pivot_tables: Vec<StoredPivot>,
-            metadata: WorkbookMetadata,
-        }
-        let saved = StoredWorkbook::deserialize(deserializer)?;
-        // Bound total legacy work, including repeated sparse source ranges.
-        let mut remaining = CellRef::WORKSHEET_ROWS;
-        let pivot_tables = saved
-            .pivot_tables
-            .into_iter()
-            .map(|stored| {
-                let mut pivot = stored.pivot;
-                if let Some(rows) = stored.output_rows {
-                    pivot.output_rows = rows;
-                } else {
-                    pivot.recover_output(&saved.sheets, &mut remaining);
-                }
-                pivot
-            })
-            .collect();
-        Ok(Self {
-            id: saved.id,
-            title: saved.title,
-            sheets: saved.sheets,
-            named_ranges: saved.named_ranges,
-            pivot_tables,
-            metadata: saved.metadata,
-        })
-    }
-}
-
 impl Workbook {
     /// Refresh a pivot using the current values, including cached formula results.
     pub fn refresh_pivot(&mut self, pivot_id: Uuid) -> Result<(), String> {
@@ -74,64 +26,13 @@ impl Workbook {
 }
 
 impl PivotTable {
-    fn recover_output(&mut self, sheets: &[Sheet], remaining: &mut u32) {
-        let Some(rows) = self
-            .source_end
-            .row
-            .checked_sub(self.source_start.row)
-            .and_then(|n| n.checked_add(1))
-            .filter(|n| *n <= *remaining)
-        else {
-            return;
-        };
-        *remaining -= rows;
-        let Some(source) = sheets.iter().find(|s| s.id == self.source_sheet_id) else {
-            return;
-        };
-        let Some(target) = sheets.iter().find(|s| s.id == self.target_sheet_id) else {
-            return;
-        };
-        let CellRef { mut row, col } = self.target;
-        if row >= CellRef::WORKSHEET_ROWS || col >= CellRef::WORKSHEET_COLUMNS - 1 {
-            return;
+    /// Report filters stack above a spacer and the heading row.
+    pub fn heading_rows(&self) -> u32 {
+        if self.filters.is_empty() {
+            1
+        } else {
+            self.filters.len() as u32 + 2
         }
-        let literal = |row, col| {
-            target
-                .get_cell(row, col)
-                .filter(|cell| cell.formula.is_none())
-                .map(|cell| &cell.value)
-        };
-        // Early editor summaries pointed at their headings rather than their first group.
-        if row == 0
-            && matches!(literal(row, col), Some(CellValue::Text(s)) if s == "Group")
-            && matches!(literal(row, col + 1), Some(CellValue::Text(s)) if s == "Sum")
-        {
-            row += 1;
-        }
-        let mut candidate = self.clone();
-        if row != self.target.row
-            && self.source_start.row < self.source_end.row
-            && matches!(source.get_cell(self.source_start.row, self.value_field_col).map(|c| &c.value),
-                        Some(CellValue::Text(value)) if value.parse::<f64>().is_err())
-        {
-            candidate.source_start.row += 1;
-        }
-        let Ok(expected) = candidate.aggregate(source) else {
-            return;
-        };
-        // Never walk into neighbouring data just because it looks like another summary row.
-        // An ambiguous range stays unowned and must pass the normal collision check.
-        for (offset, (key, total)) in expected.iter().enumerate() {
-            let r = row + offset as u32;
-            if !matches!(literal(r, col), Some(CellValue::Text(s)) if s == key)
-                || !matches!(literal(r, col + 1), Some(CellValue::Number(n)) if n == total)
-            {
-                return;
-            }
-        }
-        self.source_start = candidate.source_start;
-        self.target.row = row;
-        self.output_rows = expected.len() as u32;
     }
 
     /// The selection includes a text header row and at least one data row.
@@ -170,6 +71,7 @@ impl PivotTable {
             target_sheet_id: target.id,
             target: CellRef::new(1, 0),
             aggregation: PivotAggregation::Sum,
+            filters: vec![],
             output_rows: 0,
         };
         let result = pivot.aggregate(source)?;
@@ -177,43 +79,88 @@ impl PivotTable {
         Ok((pivot, target))
     }
 
-    fn aggregate(&self, source: &Sheet) -> Result<Vec<(String, f64)>, String> {
+    pub fn validate_source(&self) -> Result<(), String> {
+        let cols = self.source_start.col..=self.source_end.col;
+        let mut used = BTreeSet::from([self.row_field_col, self.value_field_col]);
+        if self.source_end.row >= self.source_start.row
+            && (u64::from(self.source_end.row - self.source_start.row) + 1)
+                * (2 + self.filters.len() as u64)
+                > 2_100_000
+        {
+            return Err("Pivot projection exceeds the cell lookup budget".into());
+        }
         if self.source_start.row > self.source_end.row
-            || self.source_end.row >= 1_048_576
-            || self.source_start.col > self.source_end.col
-            || self.source_end.col >= 16_384
-            || self.row_field_col < self.source_start.col
-            || self.row_field_col > self.source_end.col
-            || self.value_field_col < self.source_start.col
-            || self.value_field_col > self.source_end.col
+            || self.source_end.row >= CellRef::WORKSHEET_ROWS
+            || self.source_end.col >= CellRef::WORKSHEET_COLUMNS
+            || !cols.contains(&self.row_field_col)
+            || !cols.contains(&self.value_field_col)
+            || self
+                .filters
+                .iter()
+                .any(|f| !cols.contains(&f.col) || !used.insert(f.col))
         {
             return Err("Invalid pivot source bounds or fields".into());
         }
+        Ok(())
+    }
+
+    /// Compile once per refresh/export. Never compare a number with a display string.
+    pub fn item_visible(&self) -> impl Fn(u32, &CellValue) -> bool + '_ {
+        let rules = self
+            .filters
+            .iter()
+            .map(|filter| {
+                let keys: BTreeSet<_> = filter.selection.values().iter().map(key).collect();
+                (
+                    filter.col,
+                    (matches!(filter.selection, PivotSelection::Single(_)), keys),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        move |col, value| {
+            rules
+                .get(&col)
+                .is_none_or(|(include, keys)| keys.contains(&key(value)) == *include)
+        }
+    }
+
+    fn aggregate(&self, source: &Sheet) -> Result<Vec<(String, f64)>, String> {
+        self.project(|row, col| {
+            Ok(source
+                .get_cell(row, col)
+                .map_or(&CellValue::Empty, |cell| &cell.value))
+        })
+    }
+
+    /// Read only the grouping, measure and filter columns. The editor can
+    /// supply live worker results without building a second sheet.
+    pub fn project<'a>(
+        &self,
+        read: impl Fn(u32, u32) -> Result<&'a CellValue, String>,
+    ) -> Result<Vec<(String, f64)>, String> {
+        self.validate_source()?;
+        let visible = self.item_visible();
         let mut groups: std::collections::BTreeMap<String, (f64, u64, u64)> =
             std::collections::BTreeMap::new();
-        for row in self.source_start.row..=self.source_end.row {
-            let key = source
-                .get_cell(row, self.row_field_col)
-                .map(|cell| cell_value_text(&cell.value))
-                .unwrap_or_default();
+        'rows: for row in self.source_start.row..=self.source_end.row {
+            for f in &self.filters {
+                if !visible(f.col, read(row, f.col)?) {
+                    continue 'rows;
+                }
+            }
+            let key = Self::group_label(read(row, self.row_field_col)?);
             if key.is_empty() {
                 continue;
             }
-            let cell = source.get_cell(row, self.value_field_col).map(|c| &c.value);
+            let cell = read(row, self.value_field_col)?;
             let entry = groups.entry(key).or_default();
-            let number = match cell {
-                Some(CellValue::Number(value)) => Some(*value),
-                // Preserve Calc's existing sum semantics for numeric text.
-                Some(CellValue::Text(text)) if self.aggregation == PivotAggregation::Sum => {
-                    text.parse().ok()
-                }
-                _ => None,
-            };
-            if let Some(value) = number.filter(|value| value.is_finite()) {
+            if let CellValue::Number(value) = cell
+                && value.is_finite()
+            {
                 entry.0 += value;
                 entry.1 += 1;
             }
-            if cell.is_some_and(|v| !matches!(v, CellValue::Empty)) {
+            if !matches!(cell, CellValue::Empty) {
                 entry.2 += 1;
             }
         }
@@ -231,12 +178,11 @@ impl PivotTable {
             .collect())
     }
 
-    fn write_result(
-        &mut self,
-        target: &mut Sheet,
-        values: Vec<(String, f64)>,
+    pub fn validate_output(
+        &self,
+        rows: u32,
+        occupied: impl Fn(u32, u32) -> bool,
     ) -> Result<(), String> {
-        let rows = values.len() as u32;
         let CellRef { row, col } = self.target;
         let extent = rows.max(self.output_rows);
         if row
@@ -246,7 +192,7 @@ impl PivotTable {
         {
             return Err("Pivot output exceeds worksheet bounds".into());
         }
-        if self.source_sheet_id == target.id
+        if self.source_sheet_id == self.target_sheet_id
             && row <= self.source_end.row
             && row + extent > self.source_start.row.saturating_sub(1)
             && col <= self.source_end.col
@@ -257,13 +203,28 @@ impl PivotTable {
         // Validate the full expansion before modifying any row of the old result.
         for r in row + self.output_rows..row + rows {
             for c in col..=col + 1 {
-                if target.get_cell(r, c).is_some_and(|cell| {
-                    cell.formula.is_some() || !matches!(cell.value, CellValue::Empty)
-                }) {
+                if occupied(r, c) {
                     return Err("Pivot output would overwrite existing data".into());
                 }
             }
         }
+        Ok(())
+    }
+
+    fn write_result(
+        &mut self,
+        target: &mut Sheet,
+        values: Vec<(String, f64)>,
+    ) -> Result<(), String> {
+        let rows = values.len() as u32;
+        self.validate_output(rows, |r, c| {
+            target.get_cell(r, c).is_some_and(|cell| {
+                cell.formula.is_some()
+                    || cell.array.is_some()
+                    || !matches!(cell.value, CellValue::Empty)
+            })
+        })?;
+        let CellRef { row, col } = self.target;
         for r in row + rows..row + self.output_rows {
             for c in col..=col + 1 {
                 let key = CellRef::new(r, c);
@@ -287,12 +248,46 @@ impl PivotTable {
     }
 }
 
-fn cell_value_text(value: &CellValue) -> String {
+impl PivotSelection {
+    pub fn values(&self) -> &[CellValue] {
+        match self {
+            Self::All => &[],
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Exclude(values) => values,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Key<'a> {
+    Empty,
+    Text(&'a str),
+    Number(u64),
+    Boolean(bool),
+    Date(&'a str),
+    Error(&'a str),
+}
+fn key(value: &CellValue) -> Key<'_> {
     match value {
-        CellValue::Empty => String::new(),
-        CellValue::Text(value) | CellValue::Date(value) | CellValue::Error(value) => value.clone(),
-        CellValue::Number(value) => value.to_string(),
-        CellValue::Boolean(value) => value.to_string(),
+        CellValue::Empty => Key::Empty,
+        CellValue::Text(v) => Key::Text(v),
+        CellValue::Number(v) => Key::Number(if *v == 0. { 0 } else { v.to_bits() }),
+        CellValue::Boolean(v) => Key::Boolean(*v),
+        CellValue::Date(v) => Key::Date(v.strip_suffix("T00:00:00").unwrap_or(v)),
+        CellValue::Error(v) => Key::Error(v),
+    }
+}
+
+impl PivotTable {
+    pub fn group_label(value: &CellValue) -> String {
+        match value {
+            CellValue::Empty => String::new(),
+            CellValue::Text(value) | CellValue::Date(value) | CellValue::Error(value) => {
+                value.clone()
+            }
+            CellValue::Number(value) => value.to_string(),
+            CellValue::Boolean(value) => value.to_string(),
+        }
     }
 }
 
@@ -324,29 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_outputs_are_recovered_before_source_edits_without_claiming_neighbours() {
-        let mut book = example();
-        book.sheets[1].set_cell(3, 0, CellValue::Text("Other".into()));
-        book.sheets[1].set_cell(3, 1, CellValue::Number(7.));
-        let mut saved = serde_json::json!(book);
-        let pivot = saved["pivot_tables"][0].as_object_mut().unwrap();
-        pivot.remove("output_rows");
-        // Early editor snapshots pointed at the headers of both ranges.
-        pivot["target"]["row"] = 0.into();
-        pivot["source_start"]["row"] = 0.into();
-        let mut restored: Workbook = serde_json::from_value(saved).unwrap();
-        assert_eq!(restored.pivot_tables[0].output_rows, 2);
-        assert_eq!(restored.pivot_tables[0].source_start.row, 1);
-        assert_eq!(restored.pivot_tables[0].target.row, 1);
-        restored.sheets[0].set_cell(2, 0, CellValue::Text("A".into()));
-        restored.refresh_pivot(book.pivot_tables[0].id).unwrap();
-        assert!(restored.sheets[1].get_cell(2, 0).is_none());
-        assert!(matches!(&restored.sheets[1].get_cell(3, 0).unwrap().value,
-            CellValue::Text(key) if key == "Other"));
-    }
-
-    #[test]
-    fn explicit_zero_and_unverifiable_legacy_outputs_cannot_overwrite_data() {
+    fn empty_or_unknown_extent_cannot_overwrite_data() {
         let mut book = example();
         let id = book.pivot_tables[0].id;
         book.pivot_tables[0].output_rows = 0;
@@ -357,10 +330,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("output_rows");
-        saved["sheets"][1]["cells"][3][1]["formula"] = "=7".into();
-        let mut restored: Workbook = serde_json::from_value(saved).unwrap();
-        assert_eq!(restored.pivot_tables[0].output_rows, 0);
-        assert!(restored.refresh_pivot(id).is_err());
+        assert!(serde_json::from_value::<Workbook>(saved).is_err());
     }
 
     #[test]

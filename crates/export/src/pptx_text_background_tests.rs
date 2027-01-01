@@ -1,12 +1,15 @@
 use super::*;
+use std::collections::BTreeSet;
 
 #[test]
 fn theme_background_resolves_style_index_placeholder_color_and_color_map() {
     let root = xml::parse(r#"<theme><clrScheme><dk1><srgbClr val="111111"/></dk1><lt1><srgbClr val="EEEEEE"/></lt1><accent1><srgbClr val="123456"/></accent1></clrScheme><fmtScheme><fillStyleLst><solidFill><srgbClr val="ABCDEF"/></solidFill></fillStyleLst><bgFillStyleLst><solidFill><schemeClr val="phClr"/></solidFill><gradFill><gsLst><gs pos="0"><schemeClr val="phClr"/></gs><gs pos="100000"><srgbClr val="FFFFFF"/></gs></gsLst><lin ang="5400000"/></gradFill></bgFillStyleLst></fmtScheme></theme>"#).unwrap();
     let mut theme = theme(Some(&root));
-    let mapping = xml::parse(r#"<clrMap bg1="dk1" tx1="lt1"/>"#).unwrap();
-    apply_color_map(&mut theme, Some(&mapping));
-    assert_eq!(theme.colors["bg1"], "#111111");
+    let mut attrs = BTreeMap::from(ColorMap::default());
+    attrs.insert("bg1".into(), "dk1".into());
+    attrs.insert("tx1".into(), "lt1".into());
+    theme.mapping = attrs.try_into().unwrap();
+    assert_eq!(theme.colors[theme.mapping.target("bg1")], "#111111");
     let background =
         xml::parse(r#"<bg><bgRef idx="1002"><schemeClr val="accent1"/></bgRef></bg>"#).unwrap();
     let (background, resolved) = theme_background(&background, &theme).unwrap();
@@ -27,7 +30,7 @@ fn theme_background_resolves_style_index_placeholder_color_and_color_map() {
 #[test]
 fn text_body_preserves_wrapping_anchor_insets_and_paragraph_spacing() {
     let node = xml::parse(r#"<sp><txBody><bodyPr wrap="square" anchor="ctr" lIns="0" tIns="9525" rIns="19050" bIns="28575"/><p><pPr algn="r"><lnSpc><spcPct val="125000"/></lnSpc><spcAft><spcPts val="1200"/></spcAft><defRPr sz="2000"/></pPr><r><t>First paragraph</t></r></p><p><pPr algn="ctr"/><r><t>Second paragraph</t></r></p></txBody></sp>"#).unwrap();
-    let layout = text_layout(&node, None).unwrap();
+    let layout = text_layout(&node, Inheritance::default());
     assert!(layout.wrap);
     assert_eq!(layout.vertical_alignment, "center");
     assert_eq!(
@@ -42,7 +45,9 @@ fn text_body_preserves_wrapping_anchor_insets_and_paragraph_spacing() {
     let runs = runs(
         &node,
         None,
+        &TextLevels::new(),
         &Theme::default(),
+        &PresentationTheme::default(),
         &BTreeMap::new(),
         &mut Vec::new(),
     );
@@ -115,4 +120,27 @@ fn imported_reused_background_fixture_keeps_text_layout() {
     assert_eq!(paragraph.alignment, "right");
     assert_eq!(paragraph.line_height, Some(1.25));
     assert_eq!(paragraph.space_after_points, Some(12.));
+}
+
+#[test]
+fn opacity_transforms_compose_in_order_and_saturate_before_the_next_step() {
+    let root = xml::parse(r#"<theme><clrScheme><accent1><srgbClr val="335577"><alpha val="75000"/></srgbClr></accent1></clrScheme></theme>"#).unwrap();
+    let theme = theme(Some(&root));
+    for (ops, expected) in [
+        (r#"<alphaMod val="200000"/><alphaOff val="-25000"/>"#, 75000),
+        (
+            r#"<alphaOff val="-25000"/><alphaMod val="200000"/>"#,
+            100000,
+        ),
+        (r#"<alpha val="12.345%"/>"#, 12345),
+        (r#"<alpha val="0"/>"#, 0),
+    ] {
+        let node = xml::parse(&format!(r#"<schemeClr val="accent1">{ops}</schemeClr>"#)).unwrap();
+        let css = color(&node, &theme).unwrap();
+        let parsed = DrawingColor::from_css(&css).unwrap();
+        assert_eq!(parsed.rgb, [51, 85, 119]);
+        assert_eq!(parsed.alpha, expected);
+        let exported = xml::parse(&super::super::plain_color_xml(&css)).unwrap();
+        assert_eq!(color(&exported, &theme), Some(css));
+    }
 }

@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { registerUser, uniqueEmail, uniqueUsername } from './helpers';
 
-test('package smoke: real login saves and reloads Writer and Calc Worker results @ui', async ({page,request})=>{
+test('package smoke: real login saves and reloads Writer and Calc Worker results @ui', { tag: '@package' }, async ({page,request})=>{
   test.setTimeout(60_000);
   const email=uniqueEmail();const password='PackageSmoke@12345';
   await registerUser(request,uniqueUsername(),email,password);

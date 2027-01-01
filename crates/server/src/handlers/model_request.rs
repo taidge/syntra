@@ -3,8 +3,8 @@ use crate::error::AppError;
 use crate::state::AppState;
 use salvo::prelude::{Request, Response};
 use serde::Deserialize;
-use std::sync::{Arc, LazyLock};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub(super) const ENVELOPE_BYTES: usize = 64 * 1024;
 
@@ -26,14 +26,20 @@ pub(super) async fn read<R: Send + 'static>(
     state: &AppState,
     prepare: impl FnOnce(&[u8]) -> Result<R, AppError> + Send + 'static,
 ) -> Result<(R, Arc<OwnedSemaphorePermit>), AppError> {
-    static CAPACITY: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
-    let capacity = Arc::new(CAPACITY.clone().try_acquire_owned().map_err(|_| {
-        crate::middleware::request_observability::record_failure(
-            "document_save_capacity",
-            "capacity_exhausted",
-        );
-        AppError::RateLimit("Document save capacity is busy; retry later".into())
-    })?);
+    let capacity = Arc::new(
+        state
+            .capacity
+            .saves
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                crate::middleware::request_observability::record_failure(
+                    "document_save_capacity",
+                    "capacity_exhausted",
+                );
+                AppError::RateLimit("Document save capacity is busy; retry later".into())
+            })?,
+    );
     const REQUEST_BYTES: usize = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES + ENVELOPE_BYTES;
     const REJECTION_BYTES: usize = REQUEST_BYTES + 1024 * 1024;
     let retained = RetainedBody::install_with_timeouts(

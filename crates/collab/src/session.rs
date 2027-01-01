@@ -91,14 +91,23 @@ const USER_COLORS: &[&str] = &[
 /// Both receivers and the initial roster are captured under one session lock.
 /// A slow consumer sees only the latest document, independently of cursor traffic.
 pub struct Subscription {
+    pub connection: Connection,
     pub snapshots: watch::Receiver<Option<Arc<CollabMessage>>>,
     pub presence: broadcast::Receiver<CollabMessage>,
     pub roster: Vec<UserCursor>,
 }
 
+/// Server-issued handle. Never reconstructed from an incoming cursor.
+#[derive(Clone, Copy)]
+pub struct Connection {
+    user: Uuid,
+    tab: Uuid,
+}
+
+// Most recently moved live tab is last, independent of clock precision.
+#[derive(Default)]
 struct Participant {
-    cursor: UserCursor,
-    connections: usize,
+    tabs: Vec<(Uuid, UserCursor)>,
 }
 
 pub(crate) struct CollabSession {
@@ -137,74 +146,96 @@ impl CollabSession {
         }
     }
 
-    pub fn subscribe(&self, user_id: Uuid) -> Subscription {
+    pub(crate) fn roster(&self, exclude: Uuid) -> Vec<UserCursor> {
+        self.participants
+            .iter()
+            .filter(|(id, _)| **id != exclude)
+            .filter_map(|(_, peer)| peer.tabs.last().map(|(_, cursor)| cursor.clone()))
+            .collect()
+    }
+
+    pub fn subscribe(&self, connection: Connection) -> Subscription {
         Subscription {
+            connection,
             snapshots: self.snapshots.subscribe(),
             presence: self.presence.subscribe(),
-            roster: self
-                .participants
-                .values()
-                .filter(|participant| participant.cursor.user_id != user_id)
-                .map(|participant| participant.cursor.clone())
-                .collect(),
+            roster: self.roster(connection.user),
         }
     }
 
     pub fn join(&mut self, user_id: Uuid, username: String) -> Subscription {
-        if let Some(peer) = self.participants.get_mut(&user_id) {
-            peer.connections += 1;
-        } else {
-            let color = USER_COLORS[self.color_index].to_owned();
-            self.color_index = (self.color_index + 1) % USER_COLORS.len();
-            let cursor = UserCursor {
-                user_id,
-                username: username.clone(),
-                color: color.clone(),
-                position: CursorPosition {
-                    path: vec![],
-                    offset: 0,
+        let connection = Connection {
+            user: user_id,
+            tab: Uuid::new_v4(),
+        };
+        let peer = self.participants.entry(user_id).or_default();
+        let (username, color) = match peer.tabs.last() {
+            Some((_, cursor)) => (cursor.username.clone(), cursor.color.clone()),
+            None => {
+                let color = USER_COLORS[self.color_index].to_owned();
+                self.color_index = (self.color_index + 1) % USER_COLORS.len();
+                let _ = self.presence.send(CollabMessage::UserJoined {
+                    user_id,
+                    username: username.clone(),
+                    color: color.clone(),
+                });
+                (username, color)
+            }
+        };
+        peer.tabs.insert(
+            0,
+            (
+                connection.tab,
+                UserCursor {
+                    user_id,
+                    username,
+                    color,
+                    position: CursorPosition {
+                        path: vec![],
+                        offset: 0,
+                    },
+                    selection: None,
+                    last_active: Utc::now(),
                 },
-                selection: None,
-                last_active: Utc::now(),
-            };
-            self.participants.insert(
-                user_id,
-                Participant {
-                    cursor,
-                    connections: 1,
-                },
-            );
-            let _ = self.presence.send(CollabMessage::UserJoined {
-                user_id,
-                username,
-                color,
-            });
-        }
-        self.subscribe(user_id)
+            ),
+        );
+        self.subscribe(connection)
     }
 
-    pub fn leave(&mut self, user_id: Uuid) {
+    pub fn leave(&mut self, connection: Connection) {
+        let user_id = connection.user;
         let Some(peer) = self.participants.get_mut(&user_id) else {
             return;
         };
-        peer.connections -= 1;
-        if peer.connections == 0 {
+        let Some(index) = peer.tabs.iter().position(|(id, _)| *id == connection.tab) else {
+            return;
+        };
+        peer.tabs.remove(index);
+        if peer.tabs.is_empty() {
             self.participants.remove(&user_id);
             let _ = self.presence.send(CollabMessage::UserLeft { user_id });
+        } else if index == peer.tabs.len() {
+            let _ = self
+                .presence
+                .send(CollabMessage::CursorUpdate(peer.tabs[index - 1].1.clone()));
         }
     }
 
-    pub fn update_cursor(&mut self, cursor: UserCursor) {
-        let Some(peer) = self.participants.get_mut(&cursor.user_id) else {
+    pub fn update_cursor(&mut self, connection: Connection, cursor: UserCursor) {
+        let Some(peer) = self.participants.get_mut(&connection.user) else {
             return;
         };
-        // Identity and styling come from the authenticated join, never a cursor payload.
-        peer.cursor.position = cursor.position;
-        peer.cursor.selection = cursor.selection;
-        peer.cursor.last_active = Utc::now();
+        let Some(index) = peer.tabs.iter().position(|(id, _)| *id == connection.tab) else {
+            return;
+        };
+        let (tab, mut current) = peer.tabs.remove(index);
+        current.position = cursor.position;
+        current.selection = cursor.selection;
+        current.last_active = Utc::now();
         let _ = self
             .presence
-            .send(CollabMessage::CursorUpdate(peer.cursor.clone()));
+            .send(CollabMessage::CursorUpdate(current.clone()));
+        peer.tabs.push((tab, current));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -229,24 +260,63 @@ mod tests {
         assert!(
             matches!(a.presence.try_recv(), Ok(CollabMessage::UserJoined { user_id, .. }) if user_id == bob)
         );
-        let mut cursor = session.subscribe(alice).roster.remove(0);
+        let mut cursor = session.roster(alice).remove(0);
         cursor.position.offset = 12;
         cursor.username = "changed".into();
-        session.update_cursor(cursor);
+        session.update_cursor(b.connection, cursor);
         assert!(
             matches!(a.presence.try_recv(), Ok(CollabMessage::CursorUpdate(peer)) if peer.username == "Bob")
         );
-        session.join(bob, "Second tab".into());
-        session.leave(bob);
+        let second = session.join(bob, "Second tab".into());
+        session.leave(second.connection);
         assert!(a.presence.try_recv().is_err());
-        let peers = session.subscribe(alice).roster;
+        let peers = session.roster(alice);
         assert_eq!(peers[0].username, "Bob");
         assert_eq!(peers[0].position.offset, 12);
-        session.leave(bob);
+        session.leave(b.connection);
         assert!(
             matches!(a.presence.try_recv(), Ok(CollabMessage::UserLeft {user_id}) if user_id == bob)
         );
-        assert!(session.subscribe(alice).roster.is_empty());
+        assert!(session.roster(alice).is_empty());
+    }
+
+    #[test]
+    fn closing_the_active_tab_restores_the_last_live_cursor_even_after_lag() {
+        let mut session = CollabSession::new();
+        let mut observer = session.join(Uuid::new_v4(), "Observer".into());
+        let bob = Uuid::new_v4();
+        let first = session.join(bob, "Bob".into()).connection;
+        let second = session.join(bob, "Bob".into()).connection;
+        let mut cursor = session.roster(observer.connection.user).remove(0);
+        cursor.user_id = Uuid::nil();
+        for i in 0..160 {
+            cursor.position.offset = i;
+            session.update_cursor(if i % 2 == 0 { first } else { second }, cursor.clone());
+        }
+        assert!(matches!(
+            observer.presence.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let mut fresh = session.subscribe(observer.connection);
+        assert_eq!(fresh.roster.len(), 1);
+        assert_eq!(fresh.roster[0].position.offset, 159);
+        session.leave(second);
+        session.leave(second);
+        session.update_cursor(second, cursor);
+        assert!(
+            matches!(fresh.presence.try_recv(), Ok(CollabMessage::CursorUpdate(c)) if c.user_id == bob && c.position.offset == 158)
+        );
+        assert!(fresh.presence.try_recv().is_err());
+        assert_eq!(
+            session.subscribe(observer.connection).roster[0]
+                .position
+                .offset,
+            158
+        );
+        session.leave(first);
+        assert!(
+            matches!(fresh.presence.try_recv(), Ok(CollabMessage::UserLeft {user_id}) if user_id == bob)
+        );
     }
 
     #[test]
@@ -256,17 +326,17 @@ mod tests {
         let bob = Uuid::new_v4();
         let mut a = session.join(alice, "Alice".into());
         for _ in 0..150 {
-            session.join(bob, "Bob".into());
-            session.leave(bob);
+            let b = session.join(bob, "Bob".into());
+            session.leave(b.connection);
         }
-        session.join(bob, "Bob".into());
+        let b = session.join(bob, "Bob".into());
         assert!(matches!(
             a.presence.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(_))
         ));
-        let mut recovered = session.subscribe(alice);
+        let mut recovered = session.subscribe(a.connection);
         assert_eq!(recovered.roster[0].user_id, bob);
-        session.leave(bob);
+        session.leave(b.connection);
         assert!(
             matches!(recovered.presence.try_recv(), Ok(CollabMessage::UserLeft {user_id}) if user_id == bob)
         );

@@ -25,7 +25,7 @@ import urllib.request
 import uuid
 
 
-def request(base, method, path, token=None, body=None, timeout=30):
+def request(base, method, path, token=None, body=None, timeout=30, *, receipt=None):
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -36,6 +36,8 @@ def request(base, method, path, token=None, body=None, timeout=30):
     # An isolated loopback fixture must not inherit system HTTP proxies.
     try:
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as response:
+            if receipt is not None:
+                receipt["id"] = str(uuid.UUID(response.headers["X-Request-Id"]))
             payload = json.loads(response.read())
             return payload.get("data", payload)
     except urllib.error.HTTPError as error:
@@ -97,6 +99,75 @@ def resident_bytes(pid):
     return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()) * 1024
 
 
+def check_write_queue(instance, base, token, docs):
+    """Hold a real external write lock until the next HTTP writer times out."""
+    import runpy
+    import sqlite3
+    from contextlib import closing
+
+    log = instance / "stdout.log"
+    parse = runpy.run_path(str(Path(__file__).with_name("inspect-writer-save.py")))["write_intervals"]
+
+    def save(doc, receipt):
+        content = copy.deepcopy(doc["content"])
+        content["title"] = "PrivateWriteProbe"
+        return request(base, "PUT", "/documents/" + doc["id"], token,
+                       {"content": content, "expected_version": doc["version"]}, receipt=receipt)
+
+    def wait_for(marker):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            text = log.read_text(encoding="utf8")
+            if marker in text:
+                return text
+            time.sleep(.05)
+        raise TimeoutError("missing monitor evidence: " + marker)
+
+    first, retry = {}, {}
+    with concurrent.futures.ThreadPoolExecutor(1) as executor, closing(sqlite3.connect(
+            (instance / "data/benchmark.db").as_uri() + "?mode=rw", uri=True)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        try:
+            owner = executor.submit(save, docs[0], first)
+            wait_for('outcome="in_flight"')
+            try:
+                save(docs[1], {})
+            except RuntimeError as error:
+                if getattr(error.__cause__, "code", None) != 503:
+                    raise
+                blocked = failure_correlation(error)["request_id"]
+            else:
+                raise AssertionError("queued writer succeeded while the first was blocked")
+        finally:
+            lock.rollback()
+        owner.result()
+    # This request never obtained a writer permit. A retry with the original
+    # expected version must succeed after the first transaction finishes.
+    save(docs[1], retry)
+    text = wait_for('outcome="finished_slow"')
+    if "PrivateWriteProbe" in text or token in text:
+        raise AssertionError("private values leaked to the log")
+    rows = parse(text.splitlines())
+    acquired = rows[first["id"]]
+    failed = rows[blocked]
+    recovered = rows[retry["id"]]
+    if [row["status"] for row in (acquired, failed, recovered)] != [200, 503, 200]:
+        raise AssertionError("wrong request outcomes")
+    tx, = [e for e in acquired["intervals"] if e["kind"] == "transaction" and e["stage"] == "blob_reservation"]
+    wait, = [e for e in failed["intervals"] if e["kind"] == "writer_queue"]
+    if (failed.get("cause") != "writer_queue_timeout"
+            or wait["success"] or wait["stage"] != "blob_write_reservation"
+            or not tx["start_us"] <= wait["start_us"] <= wait["end_us"] <= tx["end_us"]
+            or any(e["kind"] == "file_create" for e in failed["intervals"])):
+        raise AssertionError("queue wait not contained in the blocked reservation")
+    live, done = tx["monitor"]
+    if (live["outcome"] != "in_flight" or live["phase"] != "write_begin_wait"
+            or done["outcome"] != "finished_slow" or done["phase"] != "write_commit_wait"
+            or done["elapsed_us"] != tx["end_us"] - tx["start_us"]):
+        raise AssertionError("missing or inconsistent SQLite monitor reports")
+    return {key: rows[key] for key in (first["id"], blocked, retry["id"])}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -105,6 +176,8 @@ def main():
     parser.add_argument("--requests-per-worker", type=int, default=100)
     parser.add_argument("--hot-exports", type=int, default=30)
     parser.add_argument("--hot-title-bytes", type=int, default=32 * 1024)
+    parser.add_argument("--check-write-queue", action="store_true",
+                        help="run the two-writer SQLite pressure control instead of throughput tests")
     args = parser.parse_args()
     if min(args.workers, args.requests_per_worker, args.hot_exports, args.hot_title_bytes) < 1:
         parser.error("all load parameters must be positive")
@@ -127,6 +200,10 @@ def main():
                    if not key.upper().startswith(("SYNTRA_", "\x43ONTRIX_")) and key.upper() not in ("APP_ENV", "JWT_SECRET")}
     environment.update(SYNTRA_ENV="development", SYNTRA_SERVER_PORT=str(port),
                        SYNTRA_DATABASE_URL="sqlite://data/benchmark.db", RUST_LOG="warn")
+    if args.check_write_queue:
+        with (instance / "config/development.toml").open("a", encoding="utf8") as config:
+            config.write("[database]\ncheckout_timeout_ms=1600\nbusy_timeout_ms=11000\n")
+        environment["RUST_LOG"] += ",syntra_server::middleware::request_observability=trace"
     result = {"schema": 1, "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "binary": str(source), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
               "binary_mtime_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(source.stat().st_mtime)),
@@ -136,6 +213,8 @@ def main():
                        "hot_exports": args.hot_exports, "hot_title_bytes": args.hot_title_bytes,
                        "warmup_reads_per_document": 5},
               "transport": "HTTP/1 loopback; fresh urllib connection per request; system proxies disabled"}
+    if args.check_write_queue:
+        result["load"] = {"workers": 2, "mix": "SQLite writer queue control"}
     stdout = (instance / "stdout.log").open("wb")
     stderr = (instance / "stderr.log").open("wb")
     process = subprocess.Popen([str(binary)], cwd=instance, env=environment, stdout=stdout, stderr=stderr,
@@ -170,7 +249,12 @@ def main():
             "email": uuid.uuid4().hex + "@benchmark.test", "password": "BenchA!9" + secrets.token_hex(12)})
         token = registration["token"]
         docs = [request(base, "POST", "/documents", token,
-                        {"name": f"Worker {index}", "document_type": "writer"}) for index in range(args.workers)]
+                        {"name": f"Worker {index}", "document_type": "writer"}) for index in range(result["load"]["workers"])]
+        if args.check_write_queue:
+            result["writes"] = check_write_queue(instance, base, token, docs)
+            result["success"] = True
+            print("Verified blocked writer, 503 and recovery:", output)
+            return 0
         for doc in docs:
             for _ in range(5):
                 request(base, "GET", "/documents/" + doc["id"], token)

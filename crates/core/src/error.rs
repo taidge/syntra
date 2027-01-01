@@ -9,4 +9,6 @@ pub struct ErrorResponse {
     pub message: String,
     /// Optional additional context or field-level details
     pub details: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<crate::diagnostic::Diagnostic>,
 }

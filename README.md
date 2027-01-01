@@ -57,6 +57,7 @@ A full-featured, open-source office suite built entirely in Rust. Syntra Office 
 
 - Real-time collaborative editing via WebSocket
 - Durable versioned snapshots and operational transformation, with explicit conflict recovery that preserves local edits
+- In a Calc conflict, **Download both versions** saves the common base, local edits and server snapshot in one JSON file. Choose **Import recovery** in Calc, then **Copy base**, **Copy local** or **Copy server** to create an independent document. Only the selected workbook is uploaded. Resolve unsaved edits in the current document before following **Open recovered copy**.
 - Live cursor presence — see other users editing
 - User awareness (who's viewing/editing)
 - Comments and annotations with @mentions
@@ -91,10 +92,18 @@ A full-featured, open-source office suite built entirely in Rust. Syntra Office 
 | DOCX     | Both | — | — | — |
 | XLSX     | — | Both | — | — |
 | PPTX     | — | — | Element import/export (subset) | — |
-| PNG      | —      | —    | —      | Export     |
-| SVG      | —      | —    | —      | Export     |
+| PNG      | —      | —    | —      | Browser export |
+| SVG      | —      | —    | —      | Browser export |
 
-Calc exports the active sheet to CSV. Use `POST /api/v1/documents/{id}/export/csv?sheet_id={uuid}` or pass `file_id`, `target_format: "csv"` and `sheet_id` in the JSON body of `POST /api/v1/convert`. Omitting the sheet ID selects only the first sheet and returns an `X-Syntra-Warning` download header or a job `warning`. A missing target sheet fails the export. CSV contains recalculated values. Use XLSX to keep formulas and multiple sheets.
+`GET /api/v1/capabilities` lists export extensions for each editor under `data.features.exports`. Use the `server` list for document export requests. The `browser` list covers local toolbar actions.
+
+Calc exports the active sheet to CSV. Use `POST /api/v1/documents/{id}/export/csv?sheet_id={uuid}` or pass `file_id`, `target_format: "csv"` and `sheet_id` in the JSON body of `POST /api/v1/convert`. Omitting the sheet ID selects only the first visible sheet and returns an `X-Syntra-Warning` download header or a job `warning`. A missing target sheet fails the export. CSV contains recalculated values. Use XLSX to keep formulas and multiple sheets.
+
+### Native copies and Writer text exports
+
+To import a JSON export, send its parsed object as `initial_content` in `POST /api/v1/documents`, together with `name` and the matching `document_type` (`writer`, `calc`, `slides` or `whiteboard`). Omit the field to create a blank document. A copy gets a new document ID and starts at version 1. Internal IDs stay intact so references still resolve. Calc structural collaboration history belongs to the original. The server rejects explicit nulls, invalid snapshots and mismatched types.
+
+Writer TXT, HTML and Markdown downloads show the final text with pending changes accepted for that download. The source remains unchanged. Use DOCX or JSON to retain tracked changes. TXT includes list numbers and link destinations. The Markdown reader must allow inline HTML to display styled text, merged cells and nested tables.
 
 ### PDF support
 
@@ -132,7 +141,7 @@ The authenticated PDF API is `GET/PUT /api/v1/files/{id}/pdf` (use `If-Match` fo
 |-------|-----------|---------|
 | Backend | [Salvo](https://salvo.rs) | High-performance Rust web framework |
 | Frontend | [Glory](https://glory.rs) + [Sapid](https://github.com/sapid-ui/sapid) | Semantic Rust widgets and WebAssembly browser host |
-| Database | Diesel + Horme + SQLite | Short asynchronous query leases and transactions |
+| Database | Diesel + diesel-async + SQLite | Short asynchronous query leases and transactions |
 | Auth | JWT + Argon2 | Stateless authentication + secure hashing |
 | Real-time | WebSocket + durable versions and conditional commits | Online synchronization and explicit conflict recovery |
 | Search | SQLite | Transactionally consistent name/content search |
@@ -150,6 +159,7 @@ syntra/
 │   ├── frontend/               # Glory + Sapid web frontend
 │   ├── doc-engine/             # Document models (Writer, Calc, Slides, Whiteboard)
 │   ├── collab/                 # Real-time collaboration engine (CRDT/OT)
+│   ├── print/                  # Shared browser print and PDF layout
 │   └── export/                 # Export/import (HTML, Markdown, CSV, etc.)
 ├── config/                     # Configuration files (default.toml, production.toml)
 ├── static/                     # Static assets
@@ -180,17 +190,25 @@ pwsh ./scripts/dev.ps1
 
 Open `http://localhost:3000`. The server serves the API and browser app from the same origin.
 Builds respect the caller's environment and normal Cargo configuration. Scripts do not redirect CARGO_HOME, target, or TEMP/TMP.
-They discover artifacts with cargo metadata in this workspace; generated browser assets default to its target_directory/syntra-web.
+The scripts use this workspace's Cargo metadata to find `target_directory`. Browser assets go into `syntra-web` for debug builds and `syntra-web-release` for release builds. Run `node crates/frontend/web-manifest.mjs <web-root>` to verify the paths and SHA-256 digests against the build manifest.
 Build separately with pwsh ./scripts/build-frontend.ps1, then pwsh ./scripts/dev.ps1 -SkipFrontendBuild.
 -OutputDirectory selects browser asset output without changing compiler caches or temporary directories.
 Install wasm-bindgen-cli matching Cargo.lock before running the scripts.
 
 Office import and export use standard OOXML parts. Native document snapshots are stored separately as JSON.
+
+Editing a Strict DOCX, XLSX or PPTX produces a Transitional file. Syntra retains company, manager, template name, presentation format and hyperlink base where present. Check these fields before sharing a copy. Syntra regenerates sheet titles and slide and notes counts for files with extended properties. Keep the original for signatures, source application details and other statistics. See the [LibreOffice round-trip checks](tests/office/README.md#strict-扩展属性) for differences after saving in another application.
+
+After uploading a DOCX, XLSX or PPTX file, check `data.document_id` to confirm that an editable copy exists. If import fails or the file uses an [original-only format](tests/office/README.md), download the original bytes from `data.original_download_url`. Inspect `data.diagnostics` for errors, approximations and omissions. Successful exports with warnings include a Base64-encoded UTF-8 JSON array in the `X-Syntra-Diagnostics` header.
 External DOCX preserves explicit page breaks, table shading/column widths/cell margins/vertical alignment/horizontal and vertical merges, inline image paragraph alignment, running header/footer text with page numbers, and separate Latin/CJK fonts. Theme fonts respect document theme languages and override explicit fallback names; default text languages survive standard export. Imported paragraph and list spacing uses available font metrics in the editor and PDF export; unsupported fonts fall back to the existing layout. Standard DOCX export carries these supported properties without relying on the native custom part.
 
-External PPTX imports actual slide order and page dimensions, inherited placeholder bounds and master/layout decorations, styled text runs and safe hyperlinks, positioned shapes/groups, embedded images with crop/rotation, native tables with merged cells/borders/fills/alignment, supported chart data and titles/legends/axes/data labels, notes, transitions and basic animation timing. The editor and PDF export share chart rendering, and representable content is exported through standard Office parts. Embedded video media and geometry are retained for export; the editing canvas shows a placeholder and does not play the full PowerPoint animation timeline. Complex paragraph layout, custom paths, mirroring, SmartArt/OLE and unsupported visual effects may be approximated or omitted, with specific import warnings and the uploaded original available for download.
+External PPTX imports actual slide order and page dimensions, inherited placeholder bounds and master/layout decorations, styled text runs and safe hyperlinks, positioned shapes/groups, embedded images with crop/rotation, native tables with merged cells/borders/fills/alignment, supported chart data and titles/legends/axes/data labels, notes, transitions and basic animation timing. For embedded WAV transition sounds, the editor can toggle looping, remove a sound or stop the preceding slide’s sound. [Playback checks](tests/office/README.md#转场声音) distinguish the exported instructions from the behavior of the slideshow application. The editor and PDF export share chart rendering, and representable content is exported through standard Office parts. Embedded video media and geometry are retained for export; the editing canvas shows a placeholder and does not play the full PowerPoint animation timeline. Complex paragraph layout, custom paths, mirroring, SmartArt/OLE and unsupported visual effects may be approximated or omitted, with specific import warnings and the uploaded original available for download.
 
-External XLSX imports cell styles/theme colors, ISO and serial dates, row/column dimensions, frozen panes, rectangular named ranges, supported validation/conditional-format rules, anchored bitmap images/charts and simple pivots. The Calc grid displays common Office number-format codes (including currency, percentages, dates and negative sections), wrapping, vertical alignment, border styles and drawing overlays. PDF printing uses the same pixel dimensions and drawing anchors. Chart bindings refresh from same-sheet rectangular ranges; other bindings retain cached series with warnings. Pivots support one row field and one value field with sum/count/average and write standard cache/table parts; complex or filtered pivots retain worksheet values and an import warning. Standard pivot export requires a source header row and a target heading row before their data. Custom validation formulas are retained for Office export but are not enforced by the editor. Unsupported vector drawings/table/filter/visibility/print/rich-text features produce warnings when encountered.
+Calc supports dynamic arrays rooted at `SEQUENCE` and spill references such as `SUM(C2#)`. Recalculation expands up to 100,000 cells across a workbook. Occupied cells and merged ranges cause `#SPILL!`. Removing the obstruction restores the results. XLSX carries dynamic array metadata and cached values. The cache uses `#VALUE!` for `#SPILL!` and `#CALC!` until recalculation. Other dynamic array functions do not resize automatically.
+
+XLSX preserves plain-text notes and threaded conversations when cells move. Reply links, reviewer identities, resolution state and mentions survive a Syntra export and reimport. Calc does not edit replies or send notifications. Note boxes are regenerated. Keep the original file for custom note formatting and positioning. See the [threaded comment checks](tests/office/README.md#xlsx-线程批注) for losses observed after saving in LibreOffice.
+
+External XLSX imports cell styles/theme colors, ISO and serial dates, row/column dimensions, frozen panes, rectangular named ranges, supported validation/conditional-format rules, anchored bitmap images/charts and simple pivots. The Calc grid displays common Office number-format codes (including currency, percentages, dates and negative sections), wrapping, vertical alignment, border styles and drawing overlays. PDF printing uses the same pixel dimensions and drawing anchors. Chart bindings refresh from same-sheet rectangular ranges; other bindings retain cached series with warnings. Pivot reports support one row field, one measure (sum, count or average) and multiple single- or multi-select page filters. Use Tools → Data tools → Refresh pivot on the report sheet, or select the full source including the headings and appended rows to refresh linked reports. Unsupported axes and calculated filters retain cached worksheet values with an import warning. Standard pivot export requires a source header row and a target heading row before their data. Calc evaluates custom validation formulas against proposed values before writing, including relative, absolute and cross-sheet references. Formula errors reject the entire batch. Unsupported vector drawings/table/filter/visibility/print/rich-text features produce warnings when encountered.
 
 External media is never fetched automatically. Embedded media is limited to 2 MiB per object and 8 MiB per imported presentation before base64 encoding; document JSON is limited to 20 MiB. ZIP/XML expansion, chart-point expansion and numeric geometry also have explicit budgets. The original upload retains content outside this supported subset.
 Document saves and version restores require expected_version; conflicts return 409. Chunk uploads require an explicit chunk_index starting at 1.
@@ -199,6 +217,8 @@ Collaboration does not provide offline CRDT merging.
 Run pwsh ./scripts/package.ps1 to generate a complete ZIP containing the server, configuration samples and browser assets under metadata's target_directory/dist.
 Run pwsh ./scripts/test-package.ps1 -BrowserTests to verify the ZIP from a source-free directory, including login, saving, and recovery after a process restart.
 Run pwsh ./scripts/test-e2e.ps1 for the full HTTP and browser suite after installing the e2e dependencies and Playwright Chromium. Each run uses its own database, storage and loopback port beneath the workspace target directory.
+
+Run `pwsh ./scripts/test-e2e.ps1 -Project ui-tests -Grep "two browser sessions" -Seed 2718` to shuffle the two-session tests and run them sequentially against one server. The same test list and seed reproduce the order recorded in `order-2718.txt` under the artifacts directory. Omit the seed for normal parallel execution.
 
 
 ### Storage maintenance
@@ -223,7 +243,7 @@ Use `cargo update -p glory -p sapid` to update within the versions allowed by `C
 
 ### Configuration
 
-Database queries use Diesel, Diesel-async's SQLite adapter, and Horme. Request handlers
+Database queries use Diesel and diesel-async's SQLite adapter. Request handlers
 keep cheap provider handles; each SQL operation leases a connection only while it runs.
 Explicit transactions share one lease. SQLite work runs on blocking workers, and cancelled
 or timed-out work retains its bounded admission until cleanup finishes.
@@ -425,6 +445,10 @@ cargo clippy --locked --workspace --all-targets --no-deps --features syntra-fron
 
 The server embeds [the schema](crates/server/src/baseline.sql) and applies pending [migration batches](crates/server/src/migrations.rs) in one transaction at startup. Append new batches without editing published SQL. Back up unversioned databases before upgrading. Only an exact schema match is adopted automatically. Import older data into a new database.
 
+Batch 6 enforces unique usernames. Before upgrading, check for duplicates with
+`SELECT username, COUNT(*) FROM users GROUP BY username HAVING COUNT(*) > 1`.
+If any exist, back up the database and resolve each duplicate with the account owners before starting the server. The migration rolls back on a conflict and leaves all account IDs and names intact.
+
 ## Architecture
 
 ### Backend (Salvo)
@@ -495,5 +519,5 @@ You may choose either license at your option.
 
 - [Salvo](https://salvo.rs) — Fast and flexible Rust web framework
 - [Glory](https://glory.rs) + [Sapid](https://github.com/sapid-ui/sapid) — Cross-platform UI framework for Rust
-- [Diesel](https://diesel.rs/) — Typed SQL for Rust; Horme provides asynchronous query leases
+- [Diesel](https://diesel.rs/) — Typed SQL for Rust
 - Inspired by [Collabora Online](https://www.collaboraoffice.com/) and [ONLYOFFICE](https://www.onlyoffice.com/)

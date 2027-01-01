@@ -3,18 +3,6 @@ use crate::{database::Database, handlers::access::load_accessible_file, services
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
-pub async fn prepare_document(
-    db: &Database,
-    storage: &StorageBackend,
-    user: &str,
-    serialized: String,
-) -> Result<String, String> {
-    let mut content: Value = serde_json::from_str(&serialized)
-        .map_err(|error| format!("Invalid document content: {error}"))?;
-    inline_images(db, storage, user, &mut content).await?;
-    serde_json::to_string(&content).map_err(|error| error.to_string())
-}
-
 fn escape_pointer(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }

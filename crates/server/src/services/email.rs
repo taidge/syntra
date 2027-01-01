@@ -1,4 +1,5 @@
-use horme::prelude::*;
+use crate::database::RunQueryDsl;
+use diesel::prelude::*;
 use std::result::Result;
 
 use lettre::message::header::ContentType;
@@ -22,9 +23,7 @@ impl EmailService {
         body_html: &str,
     ) -> Result<(), String> {
         let cfg = {
-            let mut conn = pool
-                .get()
-                .map_err(|e| format!("failed to get db connection: {e}"))?;
+            let mut conn = pool.clone();
             smtp::smtp_settings
                 .first::<SmtpSettings>(&mut conn)
                 .await

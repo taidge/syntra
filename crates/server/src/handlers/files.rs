@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -68,13 +67,7 @@ pub async fn list_files(req: &mut Request, depot: &mut Depot, res: &mut Response
     let offset_val = i64::from(page.saturating_sub(1)) * i64::from(per_page);
     let limit_val = per_page as i64;
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if let Some(parent) = parent_id_param.as_deref() {
         match load_accessible_folder(&mut conn, parent, &uid, "viewer").await {
@@ -142,9 +135,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
         )));
         return;
     };
-    static UPLOAD_CAPACITY: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
-    let upload_capacity = match UPLOAD_CAPACITY.clone().try_acquire_owned() {
+    let upload_capacity = match state.capacity.uploads.clone().try_acquire_owned() {
         Ok(permit) => std::sync::Arc::new(permit),
         Err(_) => {
             res.status_code(StatusCode::TOO_MANY_REQUESTS);
@@ -255,6 +246,21 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
     let content_type = file_part.content_type().map(|m| m.to_string());
 
     let temporary_path = file_part.path().to_owned();
+    let mut writer_defaults = syntra_doc_engine::writer::FieldSymbols::default();
+    if file_name.to_ascii_lowercase().ends_with(".docx")
+        && let Some(raw) = req.form::<String>("writer_field_symbols").await
+    {
+        match serde_json::from_str::<syntra_doc_engine::writer::FieldSymbols>(&raw) {
+            Ok(symbols) if symbols.validate().is_ok() => writer_defaults = symbols,
+            _ => {
+                res.status_code(StatusCode::BAD_REQUEST);
+                res.render(Json(ApiResponse::<()>::err(
+                    AppError::Validation("Invalid Writer field separators".into()).to_response(),
+                )));
+                return;
+            }
+        }
+    }
     let read_capacity = upload_capacity.clone();
     let read = tokio::spawn(async move {
         let _capacity = read_capacity;
@@ -298,13 +304,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let room_id_for_new_file = if let Some(parent_id) = parent_id_param.as_deref() {
         match load_accessible_target_folder(&mut conn, parent_id, &uid, "editor").await {
@@ -416,10 +416,40 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
         sort_order: 0,
     };
 
-    let imported_format = std::path::Path::new(&file_name)
+    let extension = std::path::Path::new(&file_name)
         .extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "docx" | "xlsx" | "pptx"));
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    use syntra_export::ExportFormat::{self, Docx, Pptx, Xlsx};
+    let editable = ExportFormat::from_extension(&extension)
+        .filter(|format| matches!(format, Docx | Xlsx | Pptx));
+    let original_only = matches!(
+        extension.as_str(),
+        "doc"
+            | "xls"
+            | "ppt"
+            | "docm"
+            | "xlsm"
+            | "pptm"
+            | "xlsb"
+            | "dot"
+            | "dotx"
+            | "dotm"
+            | "xlt"
+            | "xltx"
+            | "xltm"
+            | "pot"
+            | "potx"
+            | "potm"
+            | "pps"
+            | "ppsx"
+            | "ppsm"
+            | "odt"
+            | "ods"
+            | "odp"
+    );
+    let retain_original = editable.is_some() || original_only;
     let commit_owner = uid.clone();
     let commit_parent = parent_id_param.clone();
     let source_version = crate::database::models::NewFileVersion {
@@ -475,7 +505,7 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                     connection,
                 )?;
                 crate::services::persistence::adjust_quota(connection, &commit_owner, size_val)?;
-                if imported_format {
+                if retain_original {
                     diesel::RunQueryDsl::execute(
                         diesel::insert_into(crate::database::schema::file_versions::table)
                             .values(&source_version),
@@ -496,7 +526,8 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
 
     // Generate thumbnail for image uploads.
     let mut thumbnail_path_val: Option<String> = None;
-    if let Some(ref ct) = content_type
+    if !retain_original
+        && let Some(ref ct) = content_type
         && ct.starts_with("image/")
         && let Some(ref thumb_svc) = state.thumbnail
     {
@@ -536,61 +567,96 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
     .await;
 
     let mut imported_doc_id: Option<Uuid> = None;
-    let mut import_warnings: Vec<String> = Vec::new();
-    let ext = std::path::Path::new(&file_name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    if let Some(ext) = ext.filter(|ext| matches!(ext.as_str(), "docx" | "xlsx" | "pptx")) {
-        static IMPORT_WORKERS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-            std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
-        let permit = IMPORT_WORKERS.clone().acquire_owned().await;
+    use syntra_core::diagnostic::{Category, Diagnostic};
+    let mut diagnostics = Vec::<Diagnostic>::new();
+    if original_only {
+        let notice = Diagnostic::new(
+            Category::Unsupported,
+            &extension,
+            "format",
+            "Original file retained for download. This format cannot be edited.",
+        );
+        diagnostics.push(notice);
+    } else if let Some(format) = editable
+        && let Some(mime) = content_type.as_deref()
+        && !matches!(
+            mime.split(';').next().unwrap_or_default().trim(),
+            "application/octet-stream" | "application/zip" | "application/x-zip-compressed"
+        )
+        && ExportFormat::from_mime(mime) != Some(format)
+    {
+        let notice = Diagnostic::new(
+            Category::InvalidPackage,
+            &extension,
+            "Content-Type",
+            format!(
+                "Upload declares {mime}, expected {}. Original retained for download.",
+                format.mime_type()
+            ),
+        );
+        diagnostics.push(notice);
+    } else if let Some(format) = editable {
+        let ext = format.extension();
+        let permit = state.capacity.imports.clone().acquire_owned().await;
         let parse_capacity = upload_capacity.clone();
         let parse_result = match permit {
             Ok(permit) => tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _capacity = parse_capacity;
-                match ext.as_str() {
-                    "docx" => syntra_export::docx::docx_to_writer(&data)
-                        .and_then(|document| {
-                            serde_json::to_value(document).map_err(|e| e.to_string())
-                        })
-                        .map(|value| (value, crate::database::models::DocumentType::Writer)),
-                    "xlsx" => syntra_export::xlsx::xlsx_to_workbook(&data)
-                        .and_then(|document| {
-                            serde_json::to_value(document).map_err(|e| e.to_string())
-                        })
-                        .map(|value| (value, crate::database::models::DocumentType::Calc)),
-                    _ => syntra_export::pptx::pptx_to_presentation(&data)
-                        .and_then(|document| {
-                            serde_json::to_value(document).map_err(|e| e.to_string())
-                        })
-                        .map(|value| (value, crate::database::models::DocumentType::Slides)),
-                }
-                .and_then(|(value, kind)| {
-                    let raw = value.to_string();
-                    crate::services::persistence::validate_snapshot(kind, &raw)
-                        .map_err(|error| error.to_string())?;
-                    Ok((value, kind, raw))
-                })
+                use crate::database::models::DocumentType;
+                let invalid = |msg: String| Diagnostic::new(Category::InvalidModel, ext, "/", msg);
+                let notices;
+                let (value, kind) = match format {
+                    Docx => {
+                        let document = syntra_export::docx::docx_to_writer_with_defaults(
+                            &data,
+                            writer_defaults,
+                        )?;
+                        notices = document.metadata.import_diagnostics.clone();
+                        (serde_json::to_string(&document), DocumentType::Writer)
+                    }
+                    Xlsx => {
+                        let book = syntra_export::xlsx::xlsx_to_workbook(&data)?;
+                        notices = super::convert::export::import_notices(
+                            DocumentType::Calc,
+                            &book.metadata.import_warnings,
+                        );
+                        (serde_json::to_string(&book), DocumentType::Calc)
+                    }
+                    Pptx => {
+                        let deck = syntra_export::pptx::pptx_to_presentation(&data)?;
+                        notices = super::convert::export::import_notices(
+                            DocumentType::Slides,
+                            &deck.metadata.import_warnings,
+                        );
+                        (serde_json::to_string(&deck), DocumentType::Slides)
+                    }
+                    _ => unreachable!("filtered to Office packages"),
+                };
+                let raw = value.map_err(|e| invalid(e.to_string()))?;
+                crate::services::persistence::validate_snapshot(kind, &raw)
+                    .map_err(|e| invalid(e.to_string()))?;
+                Ok((kind, raw, notices))
             })
             .await
-            .map_err(|e| e.to_string())
-            .and_then(|result| result),
-            Err(error) => Err(error.to_string()),
+            .unwrap_or_else(|_| {
+                Err(Diagnostic::new(
+                    Category::Worker,
+                    "/",
+                    "import",
+                    "Import worker failed",
+                ))
+            }),
+            Err(_) => Err(Diagnostic::new(
+                Category::Worker,
+                "/",
+                "import",
+                "Import worker unavailable",
+            )),
         };
         match parse_result {
-            Ok((content, doc_type, raw)) => {
-                import_warnings = content
-                    .pointer("/metadata/import_warnings")
-                    .and_then(|value| value.as_array())
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| item.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+            Ok((doc_type, raw, notices)) => {
+                diagnostics = notices;
                 let new_doc_id = Uuid::new_v4();
                 let document = crate::database::models::NewDocument {
                     id: new_doc_id.to_string(),
@@ -644,13 +710,11 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
                     Ok(()) => imported_doc_id = Some(new_doc_id),
                     Err(error) => {
                         tracing::warn!(%file_id_val,%error,"Document import skipped after source changed or became unavailable");
-                        import_warnings.push("Import could not be committed because the source changed or became unavailable. Refresh the file state before editing.".into());
+                        diagnostics.push(Diagnostic::new(Category::Worker, format.extension(), "commit", "Import could not be committed because the source changed or became unavailable. Refresh the file state before editing."));
                     }
                 }
             }
-            Err(error) => import_warnings.push(format!(
-                "Import failed: {error}. The original upload is retained for download."
-            )),
+            Err(error) => diagnostics.push(error),
         }
     }
 
@@ -673,14 +737,12 @@ pub async fn upload_file(req: &mut Request, depot: &mut Depot, res: &mut Respons
     };
 
     res.status_code(StatusCode::CREATED);
-    let mut response = serde_json::to_value(file_resp).expect("FileResponse serializes");
-    response["import_warnings"] = serde_json::json!(import_warnings);
-    if imported_format {
-        response["original_file_id"] = serde_json::json!(file_id_val);
-        response["original_download_url"] = serde_json::json!(format!(
-            "/api/v1/files/{file_id_val}/download?original=true"
-        ));
-    }
+    let response = syntra_core::dto::UploadResponse {
+        file: file_resp,
+        diagnostics,
+        original_download_url: retain_original
+            .then(|| format!("/api/v1/files/{file_id_val}/download?original=true")),
+    };
     res.render(Json(ApiResponse::ok(response)));
 }
 
@@ -704,13 +766,7 @@ pub async fn get_file(req: &mut Request, depot: &mut Depot, res: &mut Response) 
 
     let file_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match load_accessible_file(&mut conn, &file_id_param, &uid, "viewer").await {
         Ok(Some(row)) => match super::file_listing::get(&mut conn, &row.id, &uid).await {
@@ -1031,13 +1087,7 @@ pub async fn download_file(req: &mut Request, depot: &mut Depot, res: &mut Respo
 
     let file_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let file_row = match load_accessible_file(&mut conn, &file_id_param, &uid, "viewer").await {
         Ok(Some(row)) if !row.is_folder => row,
@@ -1088,7 +1138,7 @@ pub async fn download_file(req: &mut Request, depot: &mut Depot, res: &mut Respo
         };
         state.storage.read_file(&path).await.map(|bytes| {
             (
-                bytes,
+                super::convert::export::Output::clean(bytes),
                 file_row
                     .mime_type
                     .clone()
@@ -1105,6 +1155,8 @@ pub async fn download_file(req: &mut Request, depot: &mut Depot, res: &mut Respo
             return;
         }
     };
+    super::convert::export::headers(res, &data.diagnostics);
+    let data = data.data;
     res.status_code(StatusCode::OK);
     res.headers_mut().insert(
         "content-type",
@@ -1178,13 +1230,7 @@ pub async fn set_file_order(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let target = match load_accessible_file(&mut conn, &file_id_param, &uid, "editor").await {
         Ok(Some(row)) => row,

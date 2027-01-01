@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -30,13 +29,7 @@ pub async fn list_settings(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match us::user_settings
         .filter(us::user_id.eq(&uid))
@@ -86,13 +79,7 @@ pub async fn get_setting(req: &mut Request, depot: &mut Depot, res: &mut Respons
 
     let key_param: String = req.param("key").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match us::user_settings
         .filter(us::user_id.eq(&uid))
@@ -161,13 +148,7 @@ pub async fn set_setting(req: &mut Request, depot: &mut Depot, res: &mut Respons
 
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Check if setting already exists.
     let existing = us::user_settings
@@ -256,13 +237,7 @@ pub async fn delete_setting(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let key_param: String = req.param("key").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(
         us::user_settings
@@ -308,13 +283,7 @@ pub async fn delete_all_settings(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(us::user_settings.filter(us::user_id.eq(&uid)))
         .execute(&mut conn)

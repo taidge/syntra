@@ -20,8 +20,8 @@ pub async fn health_check(depot: &mut Depot, res: &mut Response) {
 pub async fn ready_check(depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
     let probe = async {
+        use crate::database::RunQueryDsl;
         use diesel::prelude::*;
-        use horme::RunQueryDsl;
         let mut db = state.db.clone();
         let _: i32 = diesel::select(1.into_sql::<diesel::sql_types::Integer>())
             .get_result(&mut db)

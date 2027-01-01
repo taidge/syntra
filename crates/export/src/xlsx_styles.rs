@@ -1,39 +1,114 @@
 //! OOXML style table. Deduplicate whole formats.
 use super::{XlsxExportStats, differential_format_xml, escape_xml};
 use std::collections::BTreeMap;
-use syntra_doc_engine::calc::{Border, BorderStyle, CellFormat, HAlign, VAlign, Workbook};
+use syntra_doc_engine::calc::{
+    Border, BorderStyle, CellFormat, ColorFilter, FilterRule, VAlign, Workbook,
+};
+
+// SpreadsheetML widths use the maximum digit width of the Normal font.
+// SimSun's Latin digits occupy half an em, rounded to device pixels.
+pub(super) fn digit_width(workbook: &Workbook) -> f64 {
+    if let Some(font) = &workbook.metadata.normal_font
+        && (font.family.eq_ignore_ascii_case("SimSun")
+            || font.family.eq_ignore_ascii_case("NSimSun")
+            || matches!(font.family.as_str(), "宋体" | "新宋体"))
+    {
+        return ((f64::from(font.points) * 96. / 72.).round() / 2.)
+            .round()
+            .max(1.);
+    }
+    7.
+}
+
+fn color_xml_dxf(color: ColorFilter) -> String {
+    let Some([r, g, b]) = color.rgb else {
+        return if color.font {
+            r#"<dxf><font><color auto="1"/></font></dxf>"#
+        } else {
+            r#"<dxf><fill><patternFill patternType="none"/></fill></dxf>"#
+        }
+        .into();
+    };
+    // Calc resolves the criterion from the solid swatch even for font filters.
+    // The filter's cellColor flag alone selects which cell property to test.
+    let hex = format!("#{r:02X}{g:02X}{b:02X}");
+    differential_format_xml(&CellFormat {
+        text_color: color.font.then(|| hex.clone()),
+        bg_color: Some(hex),
+        ..Default::default()
+    })
+}
 
 pub(super) struct Styles {
+    pub digit_width: f64,
+    pub required: bool,
     formats: Vec<CellFormat>,
     indices: BTreeMap<String, usize>,
+    differentials: BTreeMap<String, usize>,
 }
 impl Styles {
     pub(super) fn new(workbook: &Workbook, stats: &mut XlsxExportStats) -> Self {
-        let unique: BTreeMap<_, _> = workbook
+        let plain = CellFormat::default();
+        let mut unique = BTreeMap::new();
+        for cell in workbook
             .sheets
             .iter()
-            .flat_map(|s| s.cells.values())
-            .map(|c| {
-                stats.style_cell_visits += 1;
-                (
-                    serde_json::to_string(&c.format).expect("format serializes"),
-                    c.format.clone(),
-                )
-            })
-            .collect();
-        let mut formats = Vec::new();
-        let mut indices = BTreeMap::new();
-        for (key, format) in unique {
-            indices.insert(key, formats.len() + 1);
-            formats.push(format);
+            .flat_map(|sheet| sheet.cells.values())
+        {
+            stats.style_cell_visits += 1;
+            if cell.format != plain {
+                unique
+                    .entry(serde_json::to_string(&cell.format).expect("format serializes"))
+                    .or_insert(&cell.format);
+            }
         }
-        Self { formats, indices }
+        let mut indices = BTreeMap::new();
+        let mut formats = Vec::with_capacity(unique.len());
+        for (key, format) in unique {
+            formats.push(format.clone());
+            indices.insert(key, formats.len());
+        }
+        // Deduplicate the serialized DXFs shared by all sheets and filters.
+        let mut differentials = BTreeMap::new();
+        for sheet in &workbook.sheets {
+            for cf in &sheet.conditional_formats {
+                differentials.insert(differential_format_xml(&cf.format), 0);
+            }
+            if let Some(filter) = &sheet.auto_filter {
+                for rule in filter.columns.values() {
+                    if let FilterRule::Color(color) = rule {
+                        differentials.insert(color_xml_dxf(*color), 0);
+                    }
+                }
+            }
+        }
+        for (i, id) in differentials.values_mut().enumerate() {
+            *id = i;
+        }
+        let required = !formats.is_empty()
+            || workbook.metadata.normal_font.is_some()
+            || !differentials.is_empty();
+        Self {
+            formats,
+            indices,
+            required,
+            differentials,
+            digit_width: digit_width(workbook),
+        }
     }
-    pub(super) fn index(&self, format: &CellFormat) -> usize {
+    pub(super) fn conditional_id(&self, format: &CellFormat) -> usize {
+        self.differentials[&differential_format_xml(format)]
+    }
+    pub(super) fn color_id(&self, color: ColorFilter) -> usize {
+        self.differentials[&color_xml_dxf(color)]
+    }
+    pub(super) fn index(&self, format: &CellFormat) -> Option<usize> {
+        if *format == CellFormat::default() {
+            return None;
+        }
         self.indices
             .get(&serde_json::to_string(format).expect("format serializes"))
             .copied()
-            .unwrap_or(0)
     }
     pub(super) fn xml(&self, workbook: &Workbook) -> String {
         let mut xml = String::from(
@@ -55,17 +130,14 @@ impl Styles {
             ));
         }
         xml.push_str("</numFmts>");
-        xml.push_str(&format!(
-            "<fonts count=\"{}\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font>",
-            formats.len() + 1
-        ));
-        for f in formats {
+        let (family, points) = workbook
+            .metadata
+            .normal_font
+            .as_ref()
+            .map_or(("Calibri", 11.), |font| (font.family.as_str(), font.points));
+        xml.push_str(&format!("<fonts count=\"{}\">", formats.len() + 1));
+        for f in std::iter::once(&CellFormat::default()).chain(formats) {
             xml.push_str("<font>");
-            xml.push_str(&format!(
-                "<sz val=\"{}\"/><name val=\"{}\"/>",
-                f.font_size.filter(|n| n.is_finite()).unwrap_or(11.0),
-                escape_xml(f.font_family.as_deref().unwrap_or("Calibri"))
-            ));
             if f.bold {
                 xml.push_str("<b/>");
             }
@@ -75,10 +147,17 @@ impl Styles {
             if f.underline {
                 xml.push_str("<u/>");
             }
+            xml.push_str(&format!(
+                r#"<sz val="{}"/>"#,
+                f.font_size.filter(|n| n.is_finite()).unwrap_or(points)
+            ));
             if let Some(color) = &f.text_color {
                 xml.push_str(&format!("<color rgb=\"{}\"/>", color_xml(color)));
             }
-            xml.push_str("</font>");
+            xml.push_str(&format!(
+                r#"<name val="{}"/></font>"#,
+                escape_xml(f.font_family.as_deref().unwrap_or(family))
+            ));
         }
         xml.push_str(&format!("</fonts><fills count=\"{}\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>",formats.len()+2));
         for f in formats {
@@ -103,11 +182,7 @@ impl Styles {
         }
         xml.push_str(&format!("</borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"{}\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>",formats.len()+1));
         for (i, f) in formats.iter().enumerate() {
-            let horizontal = match f.horizontal_align {
-                HAlign::Left => "left",
-                HAlign::Center => "center",
-                HAlign::Right => "right",
-            };
+            let horizontal = f.horizontal_align.as_str();
             let vertical = match f.vertical_align {
                 VAlign::Top => "top",
                 VAlign::Middle => "center",
@@ -122,13 +197,11 @@ impl Styles {
             };
             xml.push_str(&format!("<xf numFmtId=\"{num_fmt}\" fontId=\"{}\" fillId=\"{}\" borderId=\"{}\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment horizontal=\"{horizontal}\" vertical=\"{vertical}\" wrapText=\"{}\"/></xf>",i+1,i+2,i+1,if f.wrap_text {1}else{0}));
         }
-        let differentials: Vec<_> = workbook
-            .sheets
-            .iter()
-            .flat_map(|s| &s.conditional_formats)
-            .map(|f| differential_format_xml(&f.format))
-            .collect();
-        xml.push_str(&format!("</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles><dxfs count=\"{}\">{}</dxfs></styleSheet>",differentials.len(),differentials.join("")));
+        xml.push_str(&format!(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles><dxfs count="{}">"#, self.differentials.len()));
+        for dxf in self.differentials.keys() {
+            xml.push_str(dxf);
+        }
+        xml.push_str("</dxfs></styleSheet>");
         xml
     }
 }

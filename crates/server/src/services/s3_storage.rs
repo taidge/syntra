@@ -17,8 +17,7 @@ pub struct S3Storage {
     access_key: String,
     secret_key: String,
     endpoint: String,
-    #[cfg(test)]
-    bypass_proxy_for_tests: bool,
+    client: reqwest::Client,
     pub(crate) registry: std::sync::OnceLock<crate::state::DbPool>,
 }
 
@@ -40,8 +39,7 @@ impl S3Storage {
             access_key: access_key.to_string(),
             secret_key: secret_key.to_string(),
             endpoint: endpoint.to_string(),
-            #[cfg(test)]
-            bypass_proxy_for_tests: false,
+            client: reqwest::Client::new(),
             registry: std::sync::OnceLock::new(),
         }
     }
@@ -84,10 +82,9 @@ impl S3Storage {
 
     // -- internal helpers ----------------------------------------------------
 
-    /// Keep a loopback unit-test fixture independent of the host's proxy setup.
-    #[cfg(test)]
-    pub(crate) fn without_proxy_for_tests(mut self) -> Self {
-        self.bypass_proxy_for_tests = true;
+    /// Use the supplied transport for every operation on this backend.
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
         self
     }
 
@@ -111,18 +108,6 @@ impl S3Storage {
         } else {
             format!("{}/{}", self.endpoint, self.bucket)
         }
-    }
-
-    /// Build a shared `reqwest::Client`.
-    fn client(&self) -> reqwest::Client {
-        #[cfg(test)]
-        if self.bypass_proxy_for_tests {
-            return reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .expect("build direct client for loopback unit-test fixture");
-        }
-        reqwest::Client::new()
     }
 
     async fn send_signed(
@@ -177,7 +162,7 @@ impl S3Storage {
         );
 
         let mut request = self
-            .client()
+            .client
             .request(method, url)
             .header("Authorization", authorization);
         for (name, value) in headers {

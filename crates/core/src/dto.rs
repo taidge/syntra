@@ -109,6 +109,16 @@ pub struct FileResponse {
     pub document_id: Option<Uuid>,
 }
 
+/// Uploaded files may be retained without an editable document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadResponse {
+    #[serde(flatten)]
+    pub file: FileResponse,
+    pub diagnostics: Vec<crate::diagnostic::Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_download_url: Option<String>,
+}
+
 /// Recent files extend the regular file metadata with this user's last open time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentFileResponse {
@@ -123,11 +133,26 @@ pub struct RecentFileResponse {
 
 /// Payload for creating a new document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateDocumentRequest {
     pub name: String,
     pub document_type: DocumentType,
     pub parent_id: Option<Uuid>,
     pub room_id: Option<Uuid>,
+    /// A native JSON export to import as an independent document.
+    #[serde(
+        default,
+        deserialize_with = "snapshot",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub initial_content: Option<serde_json::Value>,
+}
+
+// Omission requests a blank document. Explicit null must fail validation.
+fn snapshot<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(input).map(Some)
 }
 
 /// Payload for saving document content.

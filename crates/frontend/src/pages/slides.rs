@@ -2,8 +2,11 @@ use super::document_editor::{EditorSession, editor_header};
 use crate::state::AuthState;
 use glory::prelude::*;
 use glory::style::AspectRatio;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use syntra_doc_engine::slides::TextBoxRole;
+use syntra_doc_engine::slides::{Flip, layout_nodes, slide_background};
+use syntra_doc_engine::slides::{LayerColors, SlideColors};
+use syntra_doc_engine::slides::{SlideElement, TextBoxRole, Transition};
 
 fn text_box_index(elements: &[Value], role: TextBoxRole) -> Option<usize> {
     let requested = json!(role);
@@ -41,6 +44,9 @@ fn slide_text(slide: &Value, role: TextBoxRole) -> String {
 }
 
 fn slide_layout(slide: &Value) -> String {
+    if let Some(id) = slide["layout_id"].as_u64() {
+        return id.to_string();
+    }
     match slide["layout"].as_str().unwrap_or("TitleAndContent") {
         "Blank" => "blank",
         "TitleOnly" => "title-only",
@@ -51,6 +57,75 @@ fn slide_layout(slide: &Value) -> String {
         other => other,
     }
     .into()
+}
+
+// NativeSelect takes its options at construction. Rebuild only when the
+// layout catalog changes, including the first asynchronous document load.
+fn layout_choices(doc: &Value) -> Vec<Vec<(String, String)>> {
+    let mut choices = [
+        "title-body",
+        "title-slide",
+        "title-only",
+        "two-column",
+        "section-header",
+        "blank",
+    ]
+    .into_iter()
+    .map(|s| (s.to_owned(), s.to_owned()))
+    .collect::<Vec<_>>();
+    for (i, master) in doc["masters"].as_array().into_iter().flatten().enumerate() {
+        let name = master["name"].as_str().unwrap_or_default();
+        for (j, layout) in master["layouts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let label = layout["name"].as_str().unwrap_or_default();
+            choices.push((
+                layout["id"].to_string(),
+                format!("{}.{} {name} · {label}", i + 1, j + 1),
+            ));
+        }
+    }
+    vec![choices]
+}
+
+#[path = "slide_master_controls.rs"]
+mod master_controls;
+
+fn choose_layout(session: &EditorSession, index: usize, value: &str) {
+    use syntra_doc_engine::slides::{Slide, SlideMaster};
+    let mut doc = session.content.get();
+    if let Ok(id) = value.parse::<u32>() {
+        let Ok(masters) = Vec::<SlideMaster>::deserialize(&doc["masters"]) else {
+            return;
+        };
+        let Ok(mut slide) = Slide::deserialize(&doc["slides"][index]) else {
+            return;
+        };
+        let Ok(theme) = syntra_doc_engine::slides::PresentationTheme::deserialize(&doc["theme"])
+        else {
+            return;
+        };
+        if slide.switch_layout(&masters, &theme, id).is_err() {
+            return;
+        }
+        // Keep unrelated JSON intact. Re-serializing the entire slide would
+        // also widen untouched f32 text insets and drop unrecognized fields.
+        let page = &mut doc["slides"][index];
+        page["layout_id"] = id.into();
+        page["layout"] = json!(slide.layout);
+        master_controls::sync_geometry(page, &slide);
+        master_controls::fonts::sync_runs(page, &slide);
+    } else {
+        let Some(slide) = doc["slides"][index].as_object_mut() else {
+            return;
+        };
+        slide.remove("layout_id");
+        slide.insert("layout".into(), json!(canonical_layout(value)));
+    }
+    session.edit(doc);
 }
 
 fn slide_count(content: &Value) -> usize {
@@ -68,35 +143,6 @@ fn canonical_layout(layout: &str) -> &'static str {
     }
 }
 
-fn canonical_transition(transition: &str) -> serde_json::Value {
-    if transition == "none" {
-        serde_json::Value::Null
-    } else {
-        let name = match transition {
-            "fade" => "Fade",
-            "slide" => "Slide",
-            "zoom" => "Zoom",
-            "flip" => "Flip",
-            "push" => "Push",
-            "dissolve" => "Dissolve",
-            _ => "None",
-        };
-        serde_json::json!({"transition_type": name, "duration_ms": 500})
-    }
-}
-
-fn text_box(id: serde_json::Value, text: &str, title: bool) -> serde_json::Value {
-    serde_json::json!({
-        "type": "TextBox", "id": id, "role": if title { TextBoxRole::Title } else { TextBoxRole::Body },
-        "x": 120.0, "y": if title { 100.0 } else { 300.0 },
-        "width": 1680.0, "height": if title { 160.0 } else { 600.0 }, "rotation": 0.0,
-        "content": [{"text": text, "bold": title, "italic": false, "underline": false,
-            "strikethrough": false, "font_family": null,
-            "font_size": if title { 44.0 } else { 24.0 }, "color": null, "link": null}],
-        "background_color": null, "border": null, "padding": 8.0
-    })
-}
-
 fn set_slide_text(slide: &mut Value, role: TextBoxRole, text: &str) {
     if slide_text(slide, role) == text {
         return;
@@ -111,11 +157,7 @@ fn set_slide_text(slide: &mut Value, role: TextBoxRole, text: &str) {
             .unwrap_or_default();
         elements[index]["content"] = json!(super::writer::replace_writer_runs(runs, text));
     } else if !text.is_empty() {
-        elements.push(text_box(
-            json!(uuid::Uuid::new_v4()),
-            text,
-            role == TextBoxRole::Title,
-        ));
+        elements.push(json!(SlideElement::text_field(role, text)));
     }
 }
 
@@ -176,62 +218,549 @@ fn append_slide_element(
     true
 }
 
-fn add_default_animation(content: &mut serde_json::Value, slide: usize) -> bool {
-    let Some(slide) = content
-        .get_mut("slides")
-        .and_then(|value| value.as_array_mut())
-        .and_then(|slides| slides.get_mut(slide))
-    else {
-        return false;
-    };
-    let Some(target) = slide
-        .get("elements")
-        .and_then(|value| value.as_array())
-        .and_then(|elements| elements.first())
-        .and_then(|element| element.get("id"))
-        .cloned()
-    else {
-        return false;
-    };
-    let Some(object) = slide.as_object_mut() else {
-        return false;
-    };
-    let animations = object
-        .entry("animations")
-        .or_insert_with(|| serde_json::json!([]));
-    let Some(animations) = animations.as_array_mut() else {
-        return false;
-    };
-    let Ok(id) = serde_json::from_value(target) else {
-        return false;
-    };
-    animations.push(serde_json::json!(
-        syntra_doc_engine::slides::Animation::fade(id, animations.len() as u32 + 1)
-    ));
-    true
+enum ObjectEdit {
+    Fade(uuid::Uuid),
+    Delete(uuid::Uuid),
+    Group(Vec<uuid::Uuid>),
+    Duplicate(Vec<uuid::Uuid>),
+}
+
+fn edit_object(raw: &mut Value, edit: ObjectEdit, size: (f64, f64)) -> Result<(), String> {
+    let mut slide = syntra_doc_engine::Slide::deserialize(&*raw).map_err(|err| err.to_string())?;
+    let elements = raw["elements"]
+        .as_array_mut()
+        .ok_or("Invalid slide objects")?;
+    match edit {
+        ObjectEdit::Group(ids) => {
+            let id = slide.group_elements(&ids, size)?;
+            let index = slide.elements.iter().position(|e| e.id() == id).unwrap();
+            // Keep untouched coordinates and style values verbatim, including
+            // those of the children. Only the group frame is new.
+            let selected: std::collections::HashSet<_> = ids.into_iter().collect();
+            let (children, other): (Vec<_>, Vec<_>) =
+                std::mem::take(elements).into_iter().partition(|v| {
+                    v["id"]
+                        .as_str()
+                        .and_then(|s| s.parse::<uuid::Uuid>().ok())
+                        .is_some_and(|id| selected.contains(&id))
+                });
+            let SlideElement::Group(group) = &slide.elements[index] else {
+                unreachable!()
+            };
+            *elements = other;
+            elements.insert(
+                index,
+                json!({"type":"Group","id":id,"transform":group.transform,"elements":children}),
+            );
+        }
+        ObjectEdit::Duplicate(ids) => {
+            let start = elements.len();
+            slide.duplicate_elements(&ids, 24., 24.)?;
+            elements.extend(slide.elements[start..].iter().map(|e| json!(e)));
+        }
+        ObjectEdit::Fade(id) | ObjectEdit::Delete(id) => {
+            let Some(index) = slide.elements.iter().position(|item| item.id() == id) else {
+                return Err("Object no longer exists on this slide".into());
+            };
+            if matches!(edit, ObjectEdit::Delete(_)) {
+                slide.remove_element(id);
+                elements.remove(index);
+            } else {
+                let order = slide
+                    .animations
+                    .iter()
+                    .map(|a| a.order)
+                    .max()
+                    .unwrap_or_default()
+                    .saturating_add(1);
+                slide
+                    .animations
+                    .push(syntra_doc_engine::slides::Animation::fade(id, order));
+            }
+        }
+    }
+    raw["animations"] = json!(slide.animations);
+    Ok(())
+}
+
+fn transition_controls(session: EditorSession, current: Cage<usize>) -> impl Widget {
+    widget(move |scope| {
+        let content = session.content;
+        fn setting<T: 'static>(
+            content: Cage<Value>,
+            current: Cage<usize>,
+            read: impl Fn(&Value) -> T + 'static,
+        ) -> Bond<T> {
+            content.map(move |doc| {
+                let t = &doc["slides"][current.get()]["transition"];
+                if t.is_null() {
+                    read(&json!({"effect":{"kind":"none"},"advance_on_click":true}))
+                } else {
+                    read(t)
+                }
+            })
+        }
+        let open = scope.cage(false);
+        let change = session.clone();
+        let session = session.clone();
+        col()
+            .class("slide-content-fields")
+            .fill((
+                text().class("property-label").content("Transition"),
+                sapid::native_select("slide-transition")
+                    .theme(crate::components::ui::theme())
+                    .name("Transition")
+                    .value(setting(content, current, |t| {
+                        t["effect"]["kind"].as_str().map(str::to_owned)
+                    }))
+                    .options(
+                        std::iter::once("none")
+                            .chain(Transition::EFFECTS)
+                            .map(|key| sapid::select_option(key, key)),
+                    )
+                    .on_value_change(move |value| {
+                        if let Some(key) = value {
+                            edit_slide(&change, current.get(), |slide| {
+                                let current = Transition::deserialize(&slide["transition"]).ok();
+                                slide["transition"] =
+                                    json!(Transition::change_effect(current, &key));
+                            })
+                        }
+                    }),
+                sapid::button()
+                    .theme(crate::components::ui::theme())
+                    .label("Transition settings")
+                    .on_press(move || open.revise(|v| *v = !*v)),
+                when(open, move || {
+                    let session = session.clone();
+                    let set = move |key: &'static str| {
+                        let session = session.clone();
+                        move |value: Value| {
+                            edit_slide(&session, current.get(), |slide| {
+                                let mut updated = slide["transition"].clone();
+                                if updated.is_null() {
+                                    updated = json!(Transition::default());
+                                }
+                                if matches!(key, "dir" | "orient" | "spokes" | "through_black") {
+                                    updated["effect"][key] = value;
+                                } else if key == "looped" {
+                                    updated["sound"]["looped"] = value;
+                                } else {
+                                    updated[key] = value;
+                                }
+                                if let Ok(t) = Transition::deserialize(&updated) {
+                                    slide["transition"] =
+                                        json!((t != Transition::default()).then_some(t));
+                                }
+                            })
+                        }
+                    };
+                    let number = |key: &'static str, label: &'static str| {
+                        let update = set(key);
+                        col().fill((
+                            text().class("property-label").content(label),
+                            sapid::text_field()
+                                .theme(crate::components::ui::theme())
+                                .name(label)
+                                .value(setting(content, current, move |t| {
+                                    let v = &t[key];
+                                    v.as_u64().map(|n| n.to_string()).unwrap_or_default()
+                                }))
+                                .on_value_change(move |value| {
+                                    if value.is_empty() {
+                                        update(Value::Null);
+                                    } else if let Ok(n) = value.parse::<u32>() {
+                                        update(json!(n));
+                                    }
+                                }),
+                        ))
+                    };
+                    let direction = set("dir");
+                    let orientation = set("orient");
+                    let black = set("through_black");
+                    let click = set("advance_on_click");
+                    let speed = set("speed");
+                    let wheel = set("spokes");
+                    let looped = set("looped");
+                    let remove = set("sound");
+                    let stop = set("sound");
+                    let choices = setting(content, current, |t| {
+                        let kind = t["effect"]["kind"].as_str().unwrap_or_default();
+                        let items: &[(&str, &str)] = match kind {
+                            "flip" => &[("l", "Left"), ("r", "Right")],
+                            "push" | "wipe" => {
+                                &[("l", "Left"), ("r", "Right"), ("u", "Up"), ("d", "Down")]
+                            }
+                            "strips" => &[
+                                ("lu", "Top left"),
+                                ("ru", "Top right"),
+                                ("ld", "Bottom left"),
+                                ("rd", "Bottom right"),
+                            ],
+                            "pull" | "cover" => &[
+                                ("l", "Left"),
+                                ("r", "Right"),
+                                ("u", "Up"),
+                                ("d", "Down"),
+                                ("lu", "Top left"),
+                                ("ru", "Top right"),
+                                ("ld", "Bottom left"),
+                                ("rd", "Bottom right"),
+                            ],
+                            "zoom" | "split" => &[("in", "In"), ("out", "Out")],
+                            "blinds" | "comb" | "checker" | "randomBar" => {
+                                &[("horz", "Horizontal"), ("vert", "Vertical")]
+                            }
+                            _ => &[],
+                        };
+                        if items.is_empty() {
+                            vec![]
+                        } else {
+                            vec![(kind.to_owned(), items.to_vec())]
+                        }
+                    });
+                    col().class("slide-content-fields").fill((
+                        each(choices).key(|x| x.0.clone()).children(move |row| {
+                            let update = direction.clone();
+                            sapid::native_select("transition-direction")
+                                .theme(crate::components::ui::theme())
+                                .name("Transition direction")
+                                .value(setting(content, current, |t| {
+                                    t["effect"]["dir"].as_str().map(str::to_owned)
+                                }))
+                                .options(
+                                    row.value
+                                        .get()
+                                        .1
+                                        .into_iter()
+                                        .map(|(key, label)| sapid::select_option(key, label)),
+                                )
+                                .on_value_change(move |v| update(json!(v)))
+                        }),
+                        when(
+                            setting(content, current, |t| t["effect"]["orient"].is_string()),
+                            move || {
+                                let update = orientation.clone();
+                                sapid::native_select("transition-orientation")
+                                    .theme(crate::components::ui::theme())
+                                    .name("Split orientation")
+                                    .value(setting(content, current, |t| {
+                                        t["effect"]["orient"].as_str().map(str::to_owned)
+                                    }))
+                                    .options([
+                                        sapid::select_option("horz", "Horizontal"),
+                                        sapid::select_option("vert", "Vertical"),
+                                    ])
+                                    .on_value_change(move |v| update(json!(v)))
+                            },
+                        ),
+                        when(
+                            setting(content, current, |t| {
+                                t["effect"]["through_black"].is_boolean()
+                            }),
+                            move || {
+                                let update = black.clone();
+                                sapid::checkbox()
+                                    .theme(crate::components::ui::theme())
+                                    .label("Through black")
+                                    .checked(setting(content, current, |t| {
+                                        t["effect"]["through_black"] == true
+                                    }))
+                                    .on_checked_change(move |v| update(json!(v)))
+                            },
+                        ),
+                        when(
+                            setting(content, current, |t| t["effect"]["spokes"].is_number()),
+                            move || {
+                                let update = wheel.clone();
+                                sapid::native_select("transition-spokes")
+                                    .theme(crate::components::ui::theme())
+                                    .name("Wheel spokes")
+                                    .value(setting(content, current, |t| {
+                                        Some(t["effect"]["spokes"].to_string())
+                                    }))
+                                    .options(
+                                        ["1", "2", "3", "4", "8"]
+                                            .map(|key| sapid::select_option(key, key)),
+                                    )
+                                    .on_value_change(move |v| {
+                                        if let Some(n) = v.and_then(|n| n.parse::<u32>().ok()) {
+                                            update(json!(n))
+                                        }
+                                    })
+                            },
+                        ),
+                        sapid::native_select("transition-speed")
+                            .theme(crate::components::ui::theme())
+                            .name("Transition speed")
+                            .value(setting(content, current, |t| {
+                                Some(t["speed"].as_str().unwrap_or("default").to_owned())
+                            }))
+                            .options(
+                                ["default", "fast", "med", "slow"]
+                                    .map(|key| sapid::select_option(key, key)),
+                            )
+                            .on_value_change(move |v| speed(json!(v.filter(|s| s != "default")))),
+                        number("duration_ms", "Duration (ms)"),
+                        sapid::checkbox()
+                            .theme(crate::components::ui::theme())
+                            .label("Advance on click")
+                            .checked(setting(content, current, |t| t["advance_on_click"] == true))
+                            .on_checked_change(move |v| click(json!(v))),
+                        number("advance_after_ms", "Auto-advance after (ms)"),
+                        when(
+                            setting(content, current, |t| t["sound"]["kind"] == "start"),
+                            move || {
+                                let update = looped.clone();
+                                let clear = remove.clone();
+                                col().fill((
+                                    text().class("property-label").content(setting(
+                                        content,
+                                        current,
+                                        |t| {
+                                            t["sound"]["name"]
+                                                .as_str()
+                                                .unwrap_or("Embedded WAV")
+                                                .to_owned()
+                                        },
+                                    )),
+                                    sapid::checkbox()
+                                        .theme(crate::components::ui::theme())
+                                        .label("Loop transition sound")
+                                        .checked(setting(content, current, |t| {
+                                            t["sound"]["looped"] == true
+                                        }))
+                                        .on_checked_change(move |v| update(json!(v))),
+                                    sapid::button()
+                                        .theme(crate::components::ui::theme())
+                                        .label("Remove transition sound")
+                                        .on_press(move || clear(Value::Null)),
+                                ))
+                            },
+                        ),
+                        when(
+                            setting(content, current, |t| t["sound"]["kind"] != "start"),
+                            move || {
+                                let update = stop.clone();
+                                sapid::checkbox()
+                                    .theme(crate::components::ui::theme())
+                                    .label("Stop previous sound")
+                                    .checked(setting(content, current, |t| {
+                                        t["sound"]["kind"] == "stop"
+                                    }))
+                                    .on_checked_change(move |v| {
+                                        update(if v {
+                                            json!({"kind":"stop"})
+                                        } else {
+                                            Value::Null
+                                        })
+                                    })
+                            },
+                        ),
+                    ))
+                }),
+            ))
+            .show_in(scope)
+    })
+}
+
+fn slide_object_actions(
+    session: EditorSession,
+    current: Cage<usize>,
+    status: Cage<String>,
+) -> impl Widget {
+    widget(move |scope| {
+        let selected = scope.cage(Vec::<(String, uuid::Uuid)>::new());
+        let content = session.content;
+        let items = scope.bond(move || {
+            content.with(|value| {
+                let slide = &value["slides"][current.get()];
+                let picks = selected.get();
+                slide["elements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(index, item)| {
+                        let id = item["id"].as_str()?.parse::<uuid::Uuid>().ok()?;
+                        let page = slide["id"].as_str()?.to_owned();
+                        let checked = picks.iter().any(|(s, uuid)| *s == page && *uuid == id);
+                        Some((
+                            page,
+                            id,
+                            format!("{} {}", item["type"].as_str()?, index + 1),
+                            checked,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
+        let session = session.clone();
+        let apply = move |page: &str, edit| {
+            let mut content = session.content.get();
+            let mut outcome = Err("Slide is no longer available".to_owned());
+            let size = slide_size(&content);
+            update_slide(&mut content, page, |raw| {
+                outcome = edit_object(raw, edit, size)
+            });
+            if outcome.is_ok() {
+                selected.revise(|v| v.clear());
+                session.edit(content);
+            }
+            status.revise(|value| *value = outcome.err().unwrap_or_default());
+        };
+        let batch = |command: fn(Vec<uuid::Uuid>) -> ObjectEdit| {
+            let apply = apply.clone();
+            move || {
+                let Some(page) = content.with(|value| {
+                    value["slides"][current.get()]["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                }) else {
+                    return;
+                };
+                let ids = selected.with(|picks| {
+                    picks
+                        .iter()
+                        .filter_map(|(s, id)| (s == &page).then_some(*id))
+                        .collect()
+                });
+                apply(&page, command(ids));
+            }
+        };
+        col()
+            .class("slide-object-actions")
+            .fill((
+                row().fill((
+                    sapid::button()
+                        .theme(crate::components::ui::theme())
+                        .label("Duplicate selected")
+                        .on_press(batch(ObjectEdit::Duplicate)),
+                    sapid::button()
+                        .theme(crate::components::ui::theme())
+                        .label("Group selected")
+                        .on_press(batch(ObjectEdit::Group)),
+                )),
+                each(items)
+                    .key(|item| (item.0.clone(), item.1))
+                    .children(move |item_row| {
+                        let item = item_row.value;
+                        let action = |command: fn(uuid::Uuid) -> ObjectEdit| {
+                            let apply = apply.clone();
+                            move || {
+                                let (page, id, _, _) = item.get();
+                                apply(&page, command(id));
+                            }
+                        };
+                        row().fill((
+                            sapid::checkbox()
+                                .theme(crate::components::ui::theme())
+                                .label(item.map(|item| item.2.clone()))
+                                .checked(item.map(|item| item.3))
+                                .on_checked_change(move |checked| {
+                                    let (page, id, _, _) = item.get();
+                                    selected.revise(|picks| {
+                                        picks.retain(|(s, uuid)| *s == page && *uuid != id);
+                                        if checked {
+                                            picks.push((page, id));
+                                        }
+                                    });
+                                }),
+                            sapid::button()
+                                .theme(crate::components::ui::theme())
+                                .label("Fade")
+                                .name(item.map(|item| format!("Fade {}", item.2)))
+                                .on_press(action(ObjectEdit::Fade)),
+                            sapid::button()
+                                .theme(crate::components::ui::theme())
+                                .label("Delete")
+                                .name(item.map(|item| format!("Delete {}", item.2)))
+                                .on_press(action(ObjectEdit::Delete)),
+                        ))
+                    }),
+            ))
+            .show_in(scope)
+    })
 }
 
 fn set_presentation_theme(content: &mut serde_json::Value, name: &str) {
     let theme = match name {
-        "Midnight" => {
+        "midnight" => {
             serde_json::json!({"name":"Midnight","primary_color":"#38BDF8","secondary_color":"#020617","accent_colors":["#38BDF8","#A78BFA","#34D399","#FBBF24","#FB7185","#22D3EE"],"heading_font":"Aptos Display","body_font":"Aptos"})
         }
-        "Editorial" => {
+        "editorial" => {
             serde_json::json!({"name":"Editorial","primary_color":"#B91C1C","secondary_color":"#292524","accent_colors":["#B91C1C","#C2410C","#A16207","#4D7C0F","#0F766E","#1D4ED8"],"heading_font":"Georgia","body_font":"Aptos"})
         }
         _ => {
             serde_json::json!({"name":"syntra Light","primary_color":"#2563EB","secondary_color":"#0F172A","accent_colors":["#2563EB","#7C3AED","#059669","#D97706","#DC2626","#0891B2"],"heading_font":"Aptos Display","body_font":"Aptos"})
         }
     };
-    if let Some(object) = content.as_object_mut() {
-        object.insert("theme".into(), theme);
-    }
+    master_controls::fonts::set_theme(content, theme);
 }
 
 #[cfg(test)]
 mod model_tests {
     use super::*;
     use syntra_doc_engine::{Presentation, Slide, SlideLayout};
+
+    #[test]
+    fn grouping_projects_motion_using_the_actual_page_size_and_keeps_child_json() {
+        use syntra_doc_engine::slides::*;
+        let mut slide = Slide::new(SlideLayout::Blank);
+        let a = slide.add_text_box(150., 200., 100., 100., "first");
+        let b = slide.add_text_box(400., 100., 100., 50., "second");
+        let mut animation = Animation::fade(a, 0);
+        animation.behaviors[0].effect = AnimationEffect::Motion(MotionPath {
+            origin: MotionOrigin::Parent,
+            vectors: AnimationVectors {
+                to: Some(AnimationPoint { x: 52500, y: 30000 }),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        slide.animations.push(animation);
+        let mut raw = json!(slide);
+        raw["elements"][1]["padding"] = json!(9.6);
+        let children = raw["elements"].clone();
+        edit_object(&mut raw, ObjectEdit::Group(vec![a, b]), (1000., 500.)).unwrap();
+        assert_eq!(raw["elements"][0]["elements"], children);
+        let grouped = Slide::deserialize(&raw).unwrap();
+        let behavior = &grouped.animations[0].behaviors[0];
+        assert_eq!(behavior.target_id, a);
+        let AnimationEffect::Motion(m) = &behavior.effect else {
+            panic!()
+        };
+        assert_eq!(m.origin, MotionOrigin::Layout);
+        assert_eq!(
+            m.vectors.to,
+            Some(AnimationPoint {
+                x: 32500,
+                y: -20000
+            })
+        );
+    }
+
+    #[test]
+    fn animation_edits_preserve_untouched_object_json_and_use_the_last_order() {
+        let mut slide = Slide::new(SlideLayout::Blank);
+        let a = slide.add_text_box(1., 2., 3., 4., "first");
+        let b = slide.add_text_box(5., 6., 7., 8., "second");
+        slide
+            .animations
+            .push(syntra_doc_engine::slides::Animation::fade(a, 80));
+        let mut raw = json!(slide);
+        raw["elements"][1]["padding"] = json!(9.6);
+        let saved = raw["elements"][1].clone();
+        edit_object(&mut raw, ObjectEdit::Fade(b), (1920., 1080.)).unwrap();
+        edit_object(&mut raw, ObjectEdit::Delete(a), (1920., 1080.)).unwrap();
+        assert_eq!(raw["elements"], json!([saved]));
+        assert_eq!(raw["animations"].as_array().unwrap().len(), 1);
+        assert_eq!(raw["animations"][0]["order"], 81);
+        assert_eq!(raw["animations"][0]["behaviors"][0]["target_id"], json!(b));
+        let before = raw.clone();
+        assert!(edit_object(&mut raw, ObjectEdit::Delete(a), (1920., 1080.)).is_err());
+        assert_eq!(raw, before);
+    }
 
     #[test]
     fn notes_leave_target_elements_and_all_other_slides_untouched() {
@@ -309,303 +838,238 @@ fn slide_text_svg(
     runs: &[Value],
     x: f64,
     y: f64,
-    rotation: f64,
+    transform: &str,
     width: f64,
     height: f64,
     layout: &Value,
 ) -> String {
-    // DrawingML fonts and paragraph spacing use points; slide bounds use
-    // 96-dpi pixels. HTML inside the SVG lets the browser measure actual fonts
-    // and wrap mixed styled runs instead of guessing character widths.
-    const POINT: f64 = 96. / 72.;
-    let number =
-        |value: &Value, fallback: f64| value.as_f64().filter(|n| n.is_finite()).unwrap_or(fallback);
-    let inset = |name| number(&layout[name], 0.).max(0.);
-    let (left, right, top, bottom) = (
-        inset("inset_left"),
-        inset("inset_right"),
-        inset("inset_top"),
-        inset("inset_bottom"),
-    );
-    let wrap = if layout["wrap"].as_bool() == Some(false) {
-        "pre"
-    } else {
-        "pre-wrap"
-    };
-    let vertical = match layout["vertical_alignment"].as_str() {
-        Some("center") => "center",
-        Some("bottom") => "flex-end",
-        _ => "flex-start",
-    };
-    let mut paragraphs: Vec<(Value, String, f64, String)> = Vec::new();
-    let mut paragraph_index = None;
-    for run in runs {
-        if run["paragraph_break"].as_bool() == Some(true) {
-            continue;
-        }
-        let index = run["paragraph"]["index"].as_u64();
-        if paragraphs.is_empty() || (index.is_some() && index != paragraph_index) {
-            paragraphs.push((run["paragraph"].clone(), String::new(), 0., String::new()));
-        }
-        paragraph_index = index;
-        let size = run["font_size"]
-            .as_f64()
-            .filter(|n| n.is_finite() && *n > 0.)
-            .unwrap_or(28.)
-            * POINT;
-        let color = svg_escape(run["color"].as_str().unwrap_or("#111827"));
-        let font = svg_escape(run["font_family"].as_str().unwrap_or("Arial,sans-serif"));
-        let css_font = svg_escape(
-            &run["font_family"]
-                .as_str()
-                .unwrap_or("Arial,sans-serif")
-                .replace('\\', "\\\\")
-                .replace('\'', "\\27 ")
-                .replace(['\r', '\n'], " "),
-        );
-        if size > paragraphs.last().unwrap().2 {
-            let paragraph = paragraphs.last_mut().unwrap();
-            paragraph.2 = size;
-            paragraph.3 = css_font.clone();
-        }
-        let bold = if run["bold"].as_bool() == Some(true) {
-            "bold"
-        } else {
-            "normal"
-        };
-        let italic = if run["italic"].as_bool() == Some(true) {
-            "italic"
-        } else {
-            "normal"
-        };
-        let decorations = [
-            ("underline", "underline"),
-            ("strikethrough", "line-through"),
-        ]
-        .iter()
-        .filter(|(key, _)| run[*key].as_bool() == Some(true))
-        .map(|(_, value)| *value)
-        .collect::<Vec<_>>()
-        .join(" ");
-        for (line, text) in run["text"]
-            .as_str()
-            .unwrap_or_default()
-            .split('\n')
-            .enumerate()
-        {
-            if line > 0 {
-                if index.is_some() {
-                    paragraphs.last_mut().unwrap().1.push_str("<br/>");
-                } else {
-                    paragraphs.push((Value::Null, String::new(), size, css_font.clone()));
-                }
+    let text = syntra_print::slide_text_html(runs, layout, 0., height);
+    format!(
+        r#"<foreignObject x="{x}" y="{y}" width="{width}" height="{height}" transform="{transform}" overflow="visible">{text}</foreignObject>"#
+    )
+}
+fn render_slide_element(
+    element: &Value,
+    svg: &mut String,
+    sequence: &mut usize,
+    inherited: Flip,
+    colors: LayerColors<'_>,
+) {
+    if element["type"] == "Group" {
+        let transform = syntra_doc_engine::slides::GroupTransform::render(element);
+        match transform {
+            Ok(Some(t)) => svg.push_str(&format!(r#"<g transform="{t}">"#)),
+            Ok(None) => svg.push_str("<g>"),
+            Err(message) => {
+                svg.push_str(&format!(r#"<text y="24">{}</text>"#, svg_escape(&message)));
+                return;
             }
-            paragraphs.last_mut().unwrap().1.push_str(&format!("<span font-family=\"{font}\" font-weight=\"{bold}\" text-decoration=\"{decorations}\" style=\"font-family:'{css_font}',sans-serif;font-size:{size}px;font-weight:{bold};font-style:{italic};text-decoration:{decorations};color:{color}\">{}</span>", svg_escape(text)));
         }
+        let inherited = inherited.compose(Flip::from_element(&element["transform"]));
+        for child in element["elements"].as_array().into_iter().flatten() {
+            render_slide_element(child, svg, sequence, inherited, colors);
+        }
+        svg.push_str("</g>");
+        return;
     }
-    let mut result = format!(
-        "<foreignObject x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" transform=\"rotate({rotation} {} {})\" overflow=\"visible\"><div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"box-sizing:border-box;width:100%;height:100%;padding:{top}px {right}px {bottom}px {left}px;display:flex;flex-direction:column;justify-content:{vertical};white-space:{wrap};overflow-wrap:break-word;overflow:visible\">",
-        x + width / 2.,
-        y + height / 2.
+    if element["type"] == "Table" {
+        if let Err(error) = syntra_doc_engine::slides::render_table(element, colors, |cell| {
+            render_slide_element(&cell, svg, sequence, inherited, colors);
+            Ok(())
+        }) {
+            render_slide_element(
+                &json!(SlideElement::text_field(TextBoxRole::Other, &error)),
+                svg,
+                sequence,
+                inherited,
+                colors,
+            );
+        }
+        return;
+    }
+    let projected = colors.element(element);
+    let element = projected.as_ref();
+    let num = |name: &str, default: f64| {
+        element[name]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .unwrap_or(default)
+    };
+    let (x, y, width, height) = (
+        num("x", 120.),
+        num("y", 100.),
+        num("width", 500.),
+        num("height", 300.),
     );
-    for (style, text, size, paragraph_font) in paragraphs {
-        let alignment = match style["alignment"].as_str() {
-            Some("center") => "center",
-            Some("right") => "right",
-            Some("justify") => "justify",
-            _ => "left",
-        };
-        let line_height = style["line_height_points"]
-            .as_f64()
-            .filter(|n| n.is_finite() && *n > 0.)
-            .map(|n| format!("{}px", n * POINT))
-            // DrawingML percentages scale the default 120% text line, rather
-            // than the font's em. Keep the paragraph's own font size explicit
-            // so mixed-size spans do not inherit the browser's 16px strut.
-            .unwrap_or_else(|| (number(&style["line_height"], 1.0).max(0.1) * 1.2).to_string());
-        let before = number(&style["space_before_points"], 0.).max(0.) * POINT;
-        let after = number(&style["space_after_points"], 0.).max(0.) * POINT;
-        let configured_line = style["line_height_points"]
-            .as_f64()
-            .filter(|n| n.is_finite() && *n > 0.)
-            .map(|n| n * POINT)
-            .unwrap_or(size * number(&style["line_height"], 1.).max(0.1) * 1.2);
-        // CSS splits added leading around the glyph box; DrawingML places it
-        // before the baseline. Shift ink without adding paragraph flow height.
-        let baseline_shift = (configured_line - size * 1.2) / 2.;
-        result.push_str(&format!("<div style=\"position:relative;top:{baseline_shift}px;flex:0 0 auto;min-width:0;font-family:'{paragraph_font}',sans-serif;font-size:{}px;text-align:{alignment};line-height:{line_height};margin:{before}px 0 {after}px 0\">{}</div>",size.max(1.), if text.is_empty() { "<br/>" } else { &text }));
+    let rotation = num("rotation", 0.);
+    let (cx, cy) = (x + width / 2., y + height / 2.);
+    let flip = Flip::from_element(element);
+    let transform = flip.svg_transform(rotation, cx, cy);
+    let reflection = inherited.compose(flip);
+    let poster = element["type"] == "Video" && element["poster"].is_string();
+    match element["type"].as_str().unwrap_or_default() {
+        "Shape" | "TextBox" => {
+            let text_box = element["type"] == "TextBox";
+            let fill = svg_escape(
+                element[if text_box {
+                    "background_color"
+                } else {
+                    "fill_color"
+                }]
+                .as_str()
+                .unwrap_or("none"),
+            );
+            let stroke = svg_escape(element["border"]["color"].as_str().unwrap_or("none"));
+            let stroke_width = element["border"]["width"].as_f64().unwrap_or(1.);
+            let attrs = format!(
+                "fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{stroke_width}\" transform=\"{transform}\""
+            );
+            let kind = element["shape_type"].as_str().unwrap_or("Rectangle");
+            if matches!(kind, "Ellipse" | "Circle") {
+                svg.push_str(&format!(
+                    "<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" {attrs}/>",
+                    x + width / 2.,
+                    y + height / 2.,
+                    width / 2.,
+                    height / 2.
+                ));
+            } else if matches!(
+                kind,
+                "Triangle" | "Diamond" | "Pentagon" | "Hexagon" | "Star" | "Arrow"
+            ) {
+                let points = match kind {
+                    "Triangle" => vec![(0.5, 0.), (1., 1.), (0., 1.)],
+                    "Diamond" => vec![(0.5, 0.), (1., 0.5), (0.5, 1.), (0., 0.5)],
+                    "Arrow" => syntra_doc_engine::slides::default_right_arrow_points(width, height),
+                    _ => {
+                        let count = if kind == "Pentagon" {
+                            5
+                        } else if kind == "Hexagon" {
+                            6
+                        } else {
+                            10
+                        };
+                        (0..count)
+                            .map(|i| {
+                                let a = std::f64::consts::TAU * i as f64 / count as f64
+                                    - std::f64::consts::FRAC_PI_2;
+                                let r = if kind == "Star" && i % 2 == 1 {
+                                    0.22
+                                } else {
+                                    0.5
+                                };
+                                (0.5 + r * a.cos(), 0.5 + r * a.sin())
+                            })
+                            .collect()
+                    }
+                };
+                let points = points
+                    .into_iter()
+                    .map(|(px, py)| format!("{},{}", x + px * width, y + py * height))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                svg.push_str(&format!("<polygon points=\"{points}\" {attrs}/>"));
+            } else if matches!(kind, "Line" | "CurvedLine") {
+                svg.push_str(&format!(
+                    "<path d=\"M{x},{y} L{},{}\" {attrs}/>",
+                    x + width,
+                    y + height
+                ));
+            } else {
+                let radius = if kind == "RoundedRectangle" {
+                    width.min(height) * 0.12
+                } else {
+                    0.
+                };
+                svg.push_str(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" rx=\"{radius}\" {attrs}/>"));
+            }
+            if !element["cell_borders"].is_null() {
+                svg.push_str(&format!(
+                    "<g transform=\"{transform}\">{}</g>",
+                    syntra_doc_engine::slides::table_borders_svg(element, x, y, width, height)
+                ));
+            }
+            if let Some(runs) = element[if text_box { "content" } else { "text" }].as_array() {
+                svg.push_str(&slide_text_svg(
+                        runs,
+                        x,
+                        y,
+                        &inherited.svg_transform(rotation,cx,cy),
+                        width,
+                        height,
+                        &element["text_layout"].as_object().map(|_| element["text_layout"].clone()).unwrap_or_else(|| json!({"inset_left":num("padding",0.),"inset_right":num("padding",0.),"inset_top":num("padding",0.),"inset_bottom":num("padding",0.)})),
+                    ));
+            }
+        }
+        "Image" | "Video" if poster || element["type"] == "Image" => {
+            let element_index = *sequence;
+            let (defs, style) =
+                syntra_doc_engine::slides::image_alpha_style(element, element_index);
+            *sequence += 1;
+            let url = svg_escape(
+                element[if poster { "poster" } else { "url" }]
+                    .as_str()
+                    .unwrap_or_default(),
+            );
+            let crop = |key: &str| element["crop"][key].as_f64().unwrap_or(0.).clamp(0., 0.99);
+            let (left, right, top, bottom) =
+                (crop("left"), crop("right"), crop("top"), crop("bottom"));
+            let iw = width / (1. - left - right).max(0.01);
+            let ih = height / (1. - top - bottom).max(0.01);
+            svg.push_str(&format!("<defs>{defs}<clipPath id=\"crop{element_index}\"><rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\"/></clipPath></defs><g transform=\"{transform}\"><g clip-path=\"url(#crop{element_index})\"><image style=\"{style}\" href=\"{url}\" x=\"{}\" y=\"{}\" width=\"{iw}\" height=\"{ih}\" preserveAspectRatio=\"none\"/></g></g>",x-iw*left,y-ih*top));
+        }
+        "Chart" => {
+            let content = syntra_doc_engine::chart_render::oriented_chart_svg(
+                element,
+                x,
+                y,
+                width,
+                height,
+                reflection,
+                Some(colors),
+            );
+            svg.push_str(&format!(r#"<g transform="{transform}">{content}</g>"#));
+        }
+        "Video" => {
+            let upright = reflection.text_style();
+            svg.push_str(&format!(r##"<g transform="{transform}"><rect x="{x}" y="{y}" width="{width}" height="{height}" fill="#111827"/><text{upright} x="{cx}" y="{cy}" text-anchor="middle" dominant-baseline="middle" fill="white" font-size="24">Video</text></g>"##));
+        }
+        _ => {}
     }
-    result.push_str("</div></foreignObject>");
-    result
 }
-fn slide_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64) -> String {
-    syntra_doc_engine::chart_render::render_chart_svg(element, x, y, width, height)
-}
+
 fn slide_svg(content: &Value, index: usize) -> String {
+    slide_svg_layers(content, index, true)
+}
+
+fn slide_svg_layers(content: &Value, index: usize, page: bool) -> String {
     use base64::Engine;
     let (canvas_width, canvas_height) = slide_size(content);
     let Some(slide_value) = content.pointer(&format!("/slides/{index}")) else {
         return String::new();
     };
-    let background = &slide_value["background"];
+    let colors = SlideColors::new(content, slide_value);
+    let background = colors.background(slide_background(content, slide_value));
     let color = background["Solid"].as_str().unwrap_or("#FFFFFF");
     let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{canvas_width}\" height=\"{canvas_height}\" viewBox=\"0 0 {canvas_width} {canvas_height}\"><rect width=\"100%\" height=\"100%\" fill=\"{}\"/>",
         svg_escape(color)
     );
-    if let Some(url) = background["Image"].as_str() {
-        svg.push_str(&format!(
-            "<image href=\"{}\" width=\"100%\" height=\"100%\" preserveAspectRatio=\"none\"/>",
-            svg_escape(url)
-        ));
+    if let Ok(fill) = syntra_doc_engine::slides::slide_fill_svg(
+        &background,
+        canvas_width,
+        canvas_height,
+        index,
+        |url| Ok(svg_escape(url)),
+    ) {
+        svg.push_str(&fill);
     }
-    if let Some(stops) = background["Gradient"].as_array() {
-        let first = svg_escape(stops.first().and_then(Value::as_str).unwrap_or("#FFFFFF"));
-        let last = svg_escape(stops.get(1).and_then(Value::as_str).unwrap_or("#000000"));
-        let angle = stops
-            .get(2)
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.);
-        svg.push_str(&format!("<defs><linearGradient id=\"background\" gradientTransform=\"rotate({angle} .5 .5)\"><stop offset=\"0%\" stop-color=\"{first}\"/><stop offset=\"100%\" stop-color=\"{last}\"/></linearGradient></defs><rect width=\"100%\" height=\"100%\" fill=\"url(#background)\"/>"));
+    let elements = slide_value["elements"].as_array();
+    let mut sequence = 0;
+    for (element, layer) in colors.elements(content, slide_value, page) {
+        render_slide_element(element, &mut svg, &mut sequence, Flip::default(), layer);
     }
-    let elements = content
-        .pointer(&format!("/slides/{index}/elements"))
-        .and_then(Value::as_array);
-    let mut flat = Vec::new();
-    collect_slide_objects(
-        elements.map(Vec::as_slice).unwrap_or_default(),
-        "preview",
-        &mut flat,
-    );
-    for (element_index, (_, element)) in flat.iter().enumerate() {
-        let num = |name: &str, default: f64| {
-            element[name]
-                .as_f64()
-                .filter(|n| n.is_finite())
-                .unwrap_or(default)
-        };
-        let (x, y, width, height) = (
-            num("x", 120.),
-            num("y", 100.),
-            num("width", 500.),
-            num("height", 300.),
-        );
-        let rotation = num("rotation", 0.);
-        let transform = format!("rotate({rotation} {} {})", x + width / 2., y + height / 2.);
-        match element["type"].as_str().unwrap_or_default() {
-            "Shape" | "TextBox" => {
-                let text_box = element["type"] == "TextBox";
-                let fill = svg_escape(
-                    element[if text_box {
-                        "background_color"
-                    } else {
-                        "fill_color"
-                    }]
-                    .as_str()
-                    .unwrap_or("none"),
-                );
-                let stroke = svg_escape(element["border"]["color"].as_str().unwrap_or("none"));
-                let stroke_width = element["border"]["width"].as_f64().unwrap_or(1.);
-                let attrs = format!(
-                    "fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{stroke_width}\" transform=\"{transform}\""
-                );
-                let kind = element["shape_type"].as_str().unwrap_or("Rectangle");
-                if matches!(kind, "Ellipse" | "Circle") {
-                    svg.push_str(&format!(
-                        "<ellipse cx=\"{}\" cy=\"{}\" rx=\"{}\" ry=\"{}\" {attrs}/>",
-                        x + width / 2.,
-                        y + height / 2.,
-                        width / 2.,
-                        height / 2.
-                    ));
-                } else if matches!(
-                    kind,
-                    "Triangle" | "Diamond" | "Pentagon" | "Hexagon" | "Star" | "Arrow"
-                ) {
-                    let points = match kind {
-                        "Triangle" => vec![(0.5, 0.), (1., 1.), (0., 1.)],
-                        "Diamond" => vec![(0.5, 0.), (1., 0.5), (0.5, 1.), (0., 0.5)],
-                        "Arrow" => {
-                            syntra_doc_engine::slides::default_right_arrow_points(width, height)
-                        }
-                        _ => {
-                            let count = if kind == "Pentagon" {
-                                5
-                            } else if kind == "Hexagon" {
-                                6
-                            } else {
-                                10
-                            };
-                            (0..count)
-                                .map(|i| {
-                                    let a = std::f64::consts::TAU * i as f64 / count as f64
-                                        - std::f64::consts::FRAC_PI_2;
-                                    let r = if kind == "Star" && i % 2 == 1 {
-                                        0.22
-                                    } else {
-                                        0.5
-                                    };
-                                    (0.5 + r * a.cos(), 0.5 + r * a.sin())
-                                })
-                                .collect()
-                        }
-                    };
-                    let points = points
-                        .into_iter()
-                        .map(|(px, py)| format!("{},{}", x + px * width, y + py * height))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    svg.push_str(&format!("<polygon points=\"{points}\" {attrs}/>"));
-                } else if matches!(kind, "Line" | "CurvedLine") {
-                    svg.push_str(&format!(
-                        "<path d=\"M{x},{y} L{},{}\" {attrs}/>",
-                        x + width,
-                        y + height
-                    ));
-                } else {
-                    let radius = if kind == "RoundedRectangle" {
-                        width.min(height) * 0.12
-                    } else {
-                        0.
-                    };
-                    svg.push_str(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" rx=\"{radius}\" {attrs}/>"));
-                }
-                if !element["cell_borders"].is_null() {
-                    svg.push_str(&format!(
-                        "<g transform=\"{transform}\">{}</g>",
-                        syntra_doc_engine::slides::table_borders_svg(element, x, y, width, height)
-                    ));
-                }
-                if let Some(runs) = element[if text_box { "content" } else { "text" }].as_array() {
-                    svg.push_str(&slide_text_svg(
-                        runs,
-                        x,
-                        y,
-                        rotation,
-                        width,
-                        height,
-                        &element["text_layout"].as_object().map(|_| element["text_layout"].clone()).unwrap_or_else(|| json!({"inset_left":num("padding",0.),"inset_right":num("padding",0.),"inset_top":num("padding",0.),"inset_bottom":num("padding",0.)})),
-                    ));
-                }
-            }
-            "Image" => {
-                let url = svg_escape(element["url"].as_str().unwrap_or_default());
-                let crop = |key: &str| element["crop"][key].as_f64().unwrap_or(0.).clamp(0., 0.99);
-                let (left, right, top, bottom) =
-                    (crop("left"), crop("right"), crop("top"), crop("bottom"));
-                let iw = width / (1. - left - right).max(0.01);
-                let ih = height / (1. - top - bottom).max(0.01);
-                svg.push_str(&format!("<defs><clipPath id=\"crop{element_index}\"><rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\"/></clipPath></defs><g transform=\"{transform}\"><g clip-path=\"url(#crop{element_index})\"><image href=\"{url}\" x=\"{}\" y=\"{}\" width=\"{iw}\" height=\"{ih}\" preserveAspectRatio=\"none\"/></g></g>",x-iw*left,y-ih*top));
-            }
-            "Chart" => svg.push_str(&slide_chart_svg(element, x, y, width, height)),
-            "Video" => {
-                svg.push_str(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" fill=\"#111827\"/><text x=\"{}\" y=\"{}\" fill=\"white\" font-size=\"24\">Video</text>",x+10.,y+30.));
-            }
-            _ => {}
-        }
-    }
-    if elements.is_none_or(Vec::is_empty) {
+    if page && elements.is_none_or(Vec::is_empty) {
         let title = slide_text(slide_value, TextBoxRole::Title);
         let body = slide_text(slide_value, TextBoxRole::Body);
         svg.push_str(&format!(r#"<text x="120" y="160" font-size="48">{}</text><text x="120" y="320" font-size="28">{}</text>"#,svg_escape(&title),svg_escape(&body)));
@@ -617,40 +1081,83 @@ fn slide_svg(content: &Value, index: usize) -> String {
     )
 }
 
+fn section_fields(session: EditorSession) -> impl Widget {
+    let sections = session.content.map(|value| {
+        value["sections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    s["id"].as_str().unwrap_or_default().to_owned(),
+                    i + 1,
+                    s["name"].as_str().unwrap_or_default().to_owned(),
+                    s["slide_count"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    col()
+        .class("slide-section-fields")
+        .fill(
+            each(sections)
+                .key(|row| row.0.clone())
+                .children(move |row| {
+                    let item = row.value;
+                    let edit = session.clone();
+                    col().fill((
+                        text().class("property-label").content(item.map(|s| {
+                            format!(
+                                "Section {} · {} {}",
+                                s.1,
+                                s.3,
+                                if s.3 == 1 { "slide" } else { "slides" }
+                            )
+                        })),
+                        sapid::text_field()
+                            .theme(crate::components::ui::theme())
+                            .name(item.map(|s| format!("Section {} name", s.1)))
+                            .value(item.map(|s| s.2.clone()))
+                            .on_value_change(move |value| {
+                                let mut content = edit.content.get();
+                                let id = item.get().0;
+                                if let Some(section) = content["sections"]
+                                    .as_array_mut()
+                                    .and_then(|arr| arr.iter_mut().find(|s| s["id"] == id))
+                                {
+                                    section["name"] = value.into();
+                                    edit.edit(content);
+                                }
+                            }),
+                    ))
+                }),
+        )
+}
+
 fn slides_command(session: &EditorSession, current: Cage<usize>, command: &str) {
+    use syntra_doc_engine::slides::{SlideEdit, SlideLayout};
     let mut content = session.content.get();
-    let Some(slides) = content["slides"].as_array_mut() else {
+    let len = content["slides"].as_array().map_or(0, Vec::len);
+    let pos = current.get().min(len.saturating_sub(1));
+    let edit = match command {
+        "new-slide" => SlideEdit::Append(SlideLayout::TitleAndContent),
+        "duplicate-slide" => SlideEdit::Duplicate(pos),
+        "delete-slide" if len > 1 => SlideEdit::Remove(pos),
+        "move-up" if pos > 0 => SlideEdit::Move {
+            from: pos,
+            to: pos - 1,
+        },
+        "move-down" => SlideEdit::Move {
+            from: pos,
+            to: pos + 1,
+        },
+        _ => return,
+    };
+    let Some(index) = edit.apply_json(&mut content) else {
         return;
     };
-    let pos = current.get().min(slides.len().saturating_sub(1));
-    match command {
-        "new-slide" => {
-            slides.push(json!(syntra_doc_engine::Slide::new(
-                syntra_doc_engine::SlideLayout::TitleAndContent
-            )));
-            current.revise(|value| *value = slides.len() - 1);
-        }
-        "duplicate-slide" => {
-            if let Some(mut slide) = slides.get(pos).cloned() {
-                slide["id"] = json!(uuid::Uuid::new_v4());
-                slides.insert(pos + 1, slide);
-                current.revise(|value| *value = pos + 1);
-            }
-        }
-        "delete-slide" if slides.len() > 1 => {
-            slides.remove(pos);
-            current.revise(|value| *value = pos.min(slides.len() - 1));
-        }
-        "move-up" if pos > 0 => {
-            slides.swap(pos, pos - 1);
-            current.revise(|value| *value = pos - 1);
-        }
-        "move-down" if pos + 1 < slides.len() => {
-            slides.swap(pos, pos + 1);
-            current.revise(|value| *value = pos + 1);
-        }
-        _ => return,
-    }
+    current.revise(|value| *value = index);
     session.edit(content);
 }
 
@@ -665,12 +1172,30 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         let versions = scope.cage(false);
         let objects = scope.cage(false);
         let titles = content.map(|value| {
+            let mut next = 0;
+            let mut spans = value["sections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    let count = s["slide_count"].as_u64()? as usize;
+                    (count > 0).then_some((count, s["name"].as_str()?))
+                });
             value["slides"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .map(|(index, slide)| (index, slide_text(slide, TextBoxRole::Title)))
+                .map(|(index, slide)| {
+                    let mut heading = String::new();
+                    if index == next
+                        && let Some((count, name)) = spans.next()
+                    {
+                        next = next.saturating_add(count);
+                        heading = name.to_owned();
+                    }
+                    (index, slide_text(slide, TextBoxRole::Title), heading)
+                })
                 .collect::<Vec<_>>()
         });
         let title = scope.bond(move || {
@@ -689,20 +1214,11 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         });
         let bg = scope.bond(move || {
             content.with(|value| {
-                value["slides"][current.get()]["background"]["Solid"]
+                let slide = &value["slides"][current.get()];
+                SlideColors::new(value, slide).background(slide_background(value, slide))["Solid"]
                     .as_str()
                     .unwrap_or("#ffffff")
                     .to_owned()
-            })
-        });
-        let transition = scope.bond(move || {
-            content.with(|value| {
-                Some(
-                    value["slides"][current.get()]["transition"]["transition_type"]
-                        .as_str()
-                        .unwrap_or("none")
-                        .to_ascii_lowercase(),
-                )
             })
         });
         let layout = scope.bond(move || {
@@ -711,26 +1227,28 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         let preview = scope.bond(move || slide_background_source(&content.get(), current.get()));
         let render_objects = scope.bond(move || {
             let value = content.get();
-            let mut items = Vec::new();
-            collect_slide_objects(
-                value
-                    .pointer(&format!("/slides/{}/elements", current.get()))
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                "slide",
-                &mut items,
-            );
             let (width, height) = slide_size(&value);
-            for (_, item) in &mut items {
-                item["_canvas_width"] = json!(width);
-                item["_canvas_height"] = json!(height);
-            }
-            items
+            value["slides"][current.get()]["elements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, item)| {
+                    let key = item["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| index.to_string());
+                    let mut item = item.clone();
+                    item["_canvas_width"] = json!(width);
+                    item["_canvas_height"] = json!(height);
+                    (key, item)
+                })
+                .collect::<Vec<_>>()
         });
         let edit_title = session.clone();
         let edit_body = session.clone();
         let edit_notes = session.clone();
+        let theme = session.clone();
         let edit_bg = session.clone();
         let edit_transition = session.clone();
         let edit_layout = session.clone();
@@ -764,8 +1282,7 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             .fill((
                 editor_header(
                     &session,
-                    "Slides",
-                    &["pptx", "pdf", "odp", "html"],
+                    syntra_core::types::DocumentType::Slides,
                     menu_commands,
                 ),
                 row().class("slides-editor slides-workspace").fill((
@@ -798,6 +1315,10 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                                 slide_svg(&content.get(), item.get().0)
                                             }))
                                             .alt("Slide thumbnail"),
+                                        text()
+                                            .kind(TextKind::Inline)
+                                            .class("slide-section-name")
+                                            .content(item.map(|item| item.2.clone())),
                                         text()
                                             .kind(TextKind::Inline)
                                             .class("slide-thumb-title")
@@ -899,9 +1420,26 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             sapid::native_select("presentation-theme")
                                 .theme(crate::components::ui::theme())
                                 .name("Presentation theme")
-                                .default_value(Some("current".into()))
-                                .options([sapid::select_option("current", "syntra Light")])
-                                .enabled(false),
+                                .value(scope.bond(move || {
+                                    content.with(|value| match value["theme"]["name"].as_str()? {
+                                        "syntra Light" => Some("light".to_owned()),
+                                        "Midnight" => Some("midnight".to_owned()),
+                                        "Editorial" => Some("editorial".to_owned()),
+                                        _ => None,
+                                    })
+                                }))
+                                .options([
+                                    sapid::select_option("light", "syntra Light"),
+                                    sapid::select_option("midnight", "Midnight"),
+                                    sapid::select_option("editorial", "Editorial"),
+                                ])
+                                .on_value_change(move |value| {
+                                    if let Some(value) = value {
+                                        let mut next = theme.content.get();
+                                        set_presentation_theme(&mut next, &value);
+                                        theme.edit(next);
+                                    }
+                                }),
                             col().class("slide-appearance-controls").fill((
                                 text().class("property-label").content("Background color"),
                                 sapid::text_field()
@@ -913,49 +1451,28 @@ pub fn Slides(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                             slide["background"] = json!({"Solid":value})
                                         })
                                     }),
-                                text().class("property-label").content("Transition"),
-                                sapid::native_select("slide-transition")
-                                    .theme(crate::components::ui::theme())
-                                    .name("Transition")
-                                    .value(transition)
-                                    .options(
-                                        [
-                                            "none", "fade", "slide", "zoom", "flip", "push",
-                                            "dissolve",
-                                        ]
-                                        .map(|key| sapid::select_option(key, key)),
-                                    )
-                                    .on_value_change(move |value| {
-                                        if let Some(value) = value {
-                                            edit_slide(&edit_transition, current.get(), |slide| {
-                                                slide["transition"] = canonical_transition(&value)
-                                            })
-                                        }
-                                    }),
+                                transition_controls(edit_transition, current),
                                 text().class("property-label").content("Slide layout"),
-                                sapid::native_select("slide-layout")
-                                    .theme(crate::components::ui::theme())
-                                    .name("Slide layout")
-                                    .value(layout)
-                                    .options(
-                                        [
-                                            "title-body",
-                                            "title-slide",
-                                            "title-only",
-                                            "two-column",
-                                            "section-header",
-                                            "blank",
-                                        ]
-                                        .map(|key| sapid::select_option(key, key)),
-                                    )
-                                    .on_value_change(move |value| {
-                                        if let Some(value) = value {
-                                            edit_slide(&edit_layout, current.get(), |slide| {
-                                                slide["layout"] = json!(canonical_layout(&value))
+                                each(content.map(layout_choices))
+                                    .key(|choices| json!(choices).to_string())
+                                    .children(move |row| {
+                                        let edit = edit_layout.clone();
+                                        sapid::native_select("slide-layout")
+                                            .theme(crate::components::ui::theme())
+                                            .name("Slide layout")
+                                            .value(layout)
+                                            .options(row.value.get().into_iter().map(
+                                                |(key, label)| sapid::select_option(key, label),
+                                            ))
+                                            .on_value_change(move |value| {
+                                                if let Some(value) = value {
+                                                    choose_layout(&edit, current.get(), &value)
+                                                }
                                             })
-                                        }
                                     }),
                             )),
+                            master_controls::controls(session.clone(), current),
+                            section_fields(session.clone()),
                             text().class("property-label").content("Speaker notes"),
                             sapid::textarea()
                                 .theme(crate::components::ui::theme())
@@ -1040,15 +1557,13 @@ fn slide_objects(session: EditorSession, current: Cage<usize>) -> impl Widget {
         let chart = session.clone();
         let animation = session.clone();
         let apply = session.clone();
-        let theme = session.clone();
-        col().class("slide-object-panel").fill((sapid::title(2).theme(crate::components::ui::theme()).content("Objects & theme"),
+        col().class("slide-object-panel").fill((sapid::title(2).theme(crate::components::ui::theme()).content("Objects"),
             row().fill((sapid::button().theme(crate::components::ui::theme()).label("Insert rectangle").on_press(move||{let mut value=shapes.content.get();append_slide_element(&mut value,current.get(),json!({"type":"Shape","id":uuid::Uuid::new_v4(),"shape_type":"Rectangle","x":300.,"y":300.,"width":400.,"height":240.,"rotation":0.,"fill_color":"#DBEAFE","stroke_color":"#2563eb","stroke_width":2.}));shapes.edit(value);}),
                 sapid::text_field().theme(crate::components::ui::theme()).name("Image URL").value(url).on_value_change(move|value|url.revise(|current|*current=value)),
                 sapid::button().theme(crate::components::ui::theme()).label("Insert image").on_press(move||{let mut value=image.content.get();append_slide_element(&mut value,current.get(),json!({"type":"Image","id":uuid::Uuid::new_v4(),"url":url.get(),"alt_text":"Slide image","x":300.,"y":300.,"width":640.,"height":360.,"rotation":0.}));image.edit(value);}),
                 sapid::button().theme(crate::components::ui::theme()).label("Insert chart").on_press(move||{let mut value=chart.content.get();append_slide_element(&mut value,current.get(),json!({"type":"Chart","id":uuid::Uuid::new_v4(),"chart_type":"Bar","x":800.,"y":400.,"width":800.,"height":400.,"data":{"labels":["A","B","C"],"datasets":[{"name":"Series 1","values":[12.,24.,18.],"color":"#2563eb"}]}}));chart.edit(value);}),
-                sapid::button().theme(crate::components::ui::theme()).label("Animate first object").on_press(move||{let mut value=animation.content.get();add_default_animation(&mut value,current.get());animation.edit(value);}),
-                sapid::native_select("presentation-theme").theme(crate::components::ui::theme()).name("Theme").options(["syntra Light","Midnight","Editorial"].map(|key|sapid::select_option(key,key))).on_value_change(move|value|if let Some(value)=value{let mut next=theme.content.get();set_presentation_theme(&mut next,&value);theme.edit(next);})
             )),
+            slide_object_actions(animation, current, status),
             text().content("Canonical presentation JSON retains positions, images, charts, animations and theme metadata."),
             sapid::textarea().theme(crate::components::ui::theme()).name("Presentation JSON").rows(10).value(source).on_value_change(move|value|source.revise(|current|*current=value)),
             row().fill((sapid::button().theme(crate::components::ui::theme()).label("Load JSON").on_press({let session=session.clone();move||source.revise(|value|*value=serde_json::to_string_pretty(&session.content.get()).unwrap_or_default())}),
@@ -1064,14 +1579,17 @@ mod glory_roundtrip_tests {
     fn editing_text_preserves_geometry_formatting_and_slide_metadata() {
         let mut base = json!(syntra_doc_engine::Presentation::new("Deck".into()));
         base["slides"][0]["elements"] =
-            json!([text_box(json!(uuid::Uuid::new_v4()), "Original", true)]);
+            json!([SlideElement::text_field(TextBoxRole::Title, "Original")]);
         base["slides"][0]["elements"][0]["content"][0]["text"] = json!("Original");
         base["slides"][0]["elements"][0]["content"][0]["font_family"] = json!("Georgia");
         base["slides"][0]["elements"][0]["content"][0]["underline"] = json!(true);
         base["slides"][0]["elements"][0]["x"] = json!(245.);
         base["slides"][0]["elements"][0]["rotation"] = json!(15.);
         base["slides"][0]["custom_metadata"] = json!({"preserve":"yes"});
-        base["slides"][0]["transition"] = json!({"transition_type":"Fade","duration_ms":3500});
+        base["slides"][0]["transition"] = json!(Transition {
+            duration_ms: Some(3500),
+            ..Transition::preset("fade").unwrap()
+        });
         let mut saved = base.clone();
         set_slide_text(
             &mut saved["slides"][0],
@@ -1102,10 +1620,7 @@ mod glory_roundtrip_tests {
 }
 
 fn slide_background_source(content: &Value, index: usize) -> String {
-    slide_svg(
-        &json!({"metadata":content["metadata"],"slides":[{"background":content.pointer(&format!("/slides/{index}/background")),"elements":[{"type":"background"}]}]}),
-        0,
-    )
+    slide_svg_layers(content, index, false)
 }
 fn slide_object_source(element: &Value) -> String {
     slide_svg(
@@ -1113,40 +1628,6 @@ fn slide_object_source(element: &Value) -> String {
         0,
     )
 }
-fn collect_slide_objects(elements: &[Value], prefix: &str, result: &mut Vec<(String, Value)>) {
-    for (index, element) in elements.iter().enumerate() {
-        let key = format!(
-            "{prefix}-{}",
-            element["id"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| index.to_string())
-        );
-        if element["type"] == "Table" {
-            if let Err(error) = syntra_doc_engine::slides::render_table(element, |cell| {
-                result.push((
-                    format!("{key}-{}", cell["id"].as_str().unwrap_or_default()),
-                    cell,
-                ));
-                Ok(())
-            }) {
-                result.push((key, text_box(element["id"].clone(), &error, false)));
-            }
-        } else if element["type"] == "Group" {
-            collect_slide_objects(
-                element["elements"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                &key,
-                result,
-            );
-        } else {
-            result.push((key, element.clone()));
-        }
-    }
-}
-
 #[cfg(test)]
 mod external_render_tests {
     use super::*;
@@ -1154,10 +1635,20 @@ mod external_render_tests {
     #[test]
     fn malformed_table_is_visible_with_the_shared_diagnostic() {
         let table = json!({"type":"Table","id":"broken","cells":[]});
-        let error = syntra_doc_engine::slides::render_table(&table, |_| Ok(())).unwrap_err();
-        let mut result = vec![];
-        collect_slide_objects(&[table], "test", &mut result);
-        assert_eq!(result[0].1["content"][0]["text"], error);
+        let error =
+            syntra_doc_engine::slides::render_table(&table, SlideColors::default().page(), |_| {
+                Ok(())
+            })
+            .unwrap_err();
+        let mut result = String::new();
+        render_slide_element(
+            &table,
+            &mut result,
+            &mut 0,
+            Flip::default(),
+            SlideColors::default().page(),
+        );
+        assert!(result.contains(&svg_escape(&error)));
     }
     fn decode(source: String) -> String {
         String::from_utf8(
@@ -1178,7 +1669,7 @@ mod external_render_tests {
             runs.as_array().unwrap(),
             30.,
             40.,
-            15.,
+            "rotate(15 180 160)",
             300.,
             240.,
             &json!({"wrap":true,"vertical_alignment":"center","inset_left":2,"inset_right":3,"inset_top":4,"inset_bottom":5}),
@@ -1186,8 +1677,8 @@ mod external_render_tests {
         assert!(svg.contains("<foreignObject x=\"30\" y=\"40\" width=\"300\" height=\"240\""));
         assert!(svg.contains("white-space:pre-wrap") && svg.contains("overflow-wrap:break-word"));
         assert!(svg.contains("justify-content:center") && svg.contains("padding:4px 3px 5px 2px"));
-        assert!(svg.contains("text-align:right;line-height:1.5;margin:0px 0 16px 0"));
-        assert!(svg.contains("text-align:center") && svg.contains("font-size:26.666"));
+        assert!(svg.contains("text-align:right;line-height:1.5;margin:0pt 0 12pt 0"));
+        assert!(svg.contains("text-align:center") && svg.contains("font-size:20pt"));
         assert!(svg.contains("Wrapped &amp; styled text"));
         assert_eq!(
             svg.matches("<span").count(),
@@ -1197,7 +1688,7 @@ mod external_render_tests {
     }
     #[test]
     fn imported_canvas_runs_geometry_and_crop_are_visible_in_svg() {
-        let content = json!({"metadata":{"slide_width":1280,"slide_height":720},"slides":[{"background":{"Gradient":["#112233","#FFFFFF",45]},"elements":[
+        let content = json!({"metadata":{"slide_width":1280,"slide_height":720},"slides":[{"background":syntra_doc_engine::slides::Background::linear("#112233","#FFFFFF",45),"elements":[
             {"type":"TextBox","x":80,"y":60,"width":1100,"height":80,"rotation":10,"content":[{"text":"A & B","bold":true,"font_family":"Georgia","color":"#336699","font_size":24},{"text":" title","italic":true,"underline":true}]},
             {"type":"Shape","shape_type":"Ellipse","x":80,"y":180,"width":240,"height":120,"fill_color":"#CC5500","rotation":15,"border":{"color":"#123456","width":2}},
             {"type":"Image","url":"data:image/png;base64,AA==","x":400,"y":180,"width":200,"height":100,"crop":{"left":0.1,"right":0.1,"top":0.05,"bottom":0},"rotation":30}
@@ -1205,8 +1696,8 @@ mod external_render_tests {
         let svg = decode(slide_svg(&content, 0));
         assert!(svg.contains("viewBox=\"0 0 1280 720\""));
         assert!(svg.contains("<linearGradient") && svg.contains("#112233"));
-        assert!(svg.contains("font-family=\"Georgia\"") && svg.contains("font-weight=\"bold\""));
-        assert!(svg.contains("A &amp; B") && svg.contains("text-decoration=\"underline\""));
+        assert!(svg.contains("font-family:'Georgia'") && svg.contains("font-weight:bold"));
+        assert!(svg.contains("A &amp; B") && svg.contains("text-decoration:underline"));
         assert!(svg.contains("<ellipse") && svg.contains("rotate(15"));
         assert!(svg.contains("<clipPath") && svg.contains("rotate(30"));
         let background = decode(slide_background_source(&content, 0));
@@ -1226,7 +1717,7 @@ mod external_render_tests {
         ] {
             let mut chart = base.clone();
             chart["chart_type"] = json!(kind);
-            let svg = slide_chart_svg(&chart, 0., 0., 400., 200.);
+            let svg = syntra_doc_engine::chart_render::render_chart_svg(&chart, 0., 0., 400., 200.);
             assert!(svg.contains(expected), "{kind}: {svg}");
             assert!(!svg.contains("NaN") && !svg.contains("inf"));
             if matches!(kind, "Line" | "Area") {

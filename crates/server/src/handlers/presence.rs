@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -17,7 +16,7 @@ use crate::middleware::auth::get_user_id;
 /// Authorize the caller for `required_role` on the document, rendering the
 /// appropriate error and returning `false` when access is denied.
 async fn ensure_document_access(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     document_id: &str,
     user_id: &str,
     required_role: &str,
@@ -65,13 +64,7 @@ pub async fn list_presence(req: &mut Request, depot: &mut Depot, res: &mut Respo
 
     let doc_id_param: String = req.param("doc_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !ensure_document_access(&mut conn, &doc_id_param, &uid, "viewer", res).await {
         return;
@@ -180,13 +173,7 @@ pub async fn join_presence(req: &mut Request, depot: &mut Depot, res: &mut Respo
         .as_ref()
         .map(|v| serde_json::to_string(v).unwrap_or_default());
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !ensure_document_access(&mut conn, &doc_id_param, &uid, "viewer", res).await {
         return;
@@ -291,13 +278,7 @@ pub async fn leave_presence(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let doc_id_param: String = req.param("doc_id").unwrap_or_default();
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::update(
         up::user_presence
@@ -350,13 +331,7 @@ pub async fn heartbeat(req: &mut Request, depot: &mut Depot, res: &mut Response)
     let doc_id_param: String = req.param("doc_id").unwrap_or_default();
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::update(
         up::user_presence

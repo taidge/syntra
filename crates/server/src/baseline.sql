@@ -927,7 +927,9 @@ SELECT d.id AS document_id, f.name,
                 j.fullkey IN ('$', '$.text', '$.body', '$.title')
                 OR (d.doc_type = 'writer' AND (j.fullkey LIKE '$.body[%' OR j.fullkey LIKE '$.blocks[%')
                     AND j.key IN ('text', 'code', 'alt_text'))
-                OR (d.doc_type = 'writer' AND j.fullkey IN ('$.professional.header', '$.professional.footer'))
+                OR (d.doc_type = 'writer' AND j.key = 'text'
+                    AND (j.path LIKE '$.professional.%header%.runs[%'
+                      OR j.path LIKE '$.professional.%footer%.runs[%'))
                 OR (d.doc_type IN ('slides', 'presentation') AND j.fullkey LIKE '$.slides[%'
                     AND j.key IN ('text', 'notes', 'alt_text', 'title'))
                 OR (d.doc_type = 'whiteboard' AND j.fullkey LIKE '$.layers[%'

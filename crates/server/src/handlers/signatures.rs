@@ -1,6 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -24,7 +24,7 @@ use crate::middleware::auth::get_user_id;
 /// permitted to access it (forbidden is folded into not-found so existence is
 /// not leaked). Only genuine database errors propagate as `Err`.
 async fn resolve_document_id(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     identifier: &str,
     user_id: &str,
     required_role: &str,
@@ -78,13 +78,7 @@ pub async fn sign_document(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "editor").await
     {
@@ -169,13 +163,7 @@ pub async fn list_signatures(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let doc_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "viewer").await
     {
@@ -244,13 +232,7 @@ pub async fn verify_signatures(req: &mut Request, depot: &mut Depot, res: &mut R
 
     let doc_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "viewer").await
     {

@@ -62,6 +62,18 @@ if (!await readFile(fontOutput).then(bytes => digest(bytes) === staticHash, () =
   if (digest(regular) !== staticHash) throw new Error('Bundled static PDF font checksum mismatch');
   await writeFile(fontOutput, regular);
 }
+// Server print layouts use literal Unicode, including @page counters.
+// Keep the same fallback metrics for Latin, symbols and the hidden 文 probe
+// without copying the full font into every measurement and final print.
+const compactOutput = join(vendor, 'syntra-compact.ttf');
+const compactHash = 'f42b820d0af49379c18f6636ae4a08998cd2bd45f6d349390bb728fdf78eed42';
+if (!await readFile(compactOutput).then(bytes => digest(bytes) === compactHash, () => false)) {
+  const regular = await readFile(fontOutput);
+  const points = fontkit.create(regular).characterSet.filter(c => c < 0x3000 || c === 0x6587);
+  const compact = await subsetFont(regular, String.fromCodePoint(...points), { targetFormat: 'sfnt' });
+  if (digest(compact) !== compactHash) throw new Error('Compact print font checksum mismatch');
+  await writeFile(compactOutput, compact);
+}
 for (const [path, name, sha256] of [
   ['LICENSE', 'OFL.txt', '6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2'],
 ]) {

@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TransactionStage {
     Unknown,
+    Registration,
     BlobReservation,
     BlobRecovery,
     StorageReconcile,
     UploadExpiration,
     DocumentMetadata,
+    PdfRevision,
     GcClaim,
     GcFinalize,
     NativeHistoryRetention,
@@ -32,11 +34,13 @@ impl TransactionStage {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
+            Self::Registration => "registration",
             Self::BlobReservation => "blob_reservation",
             Self::BlobRecovery => "blob_recovery",
             Self::StorageReconcile => "storage_reconcile",
             Self::UploadExpiration => "upload_expiration",
             Self::DocumentMetadata => "document_metadata",
+            Self::PdfRevision => "pdf_revision",
             Self::GcClaim => "gc_claim",
             Self::GcFinalize => "gc_finalize",
             Self::NativeHistoryRetention => "native_history_retention",
@@ -67,12 +71,15 @@ impl TransactionPhase {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TransactionSnapshot {
+    pub(crate) connection_sequence: u64,
+    pub(crate) transaction_sequence: u64,
+    request_id: Option<uuid::Uuid>,
     pub(crate) stage: TransactionStage,
     pub(crate) phase: TransactionPhase,
     pub(crate) known_immediate: bool,
     pub(crate) finished: bool,
     pub(crate) begin_wait_us: u64,
-    began_at: Instant,
+    pub(crate) began_at: Instant,
     phase_since: Instant,
     elapsed_us: u64,
     phase_elapsed_us: u64,
@@ -104,7 +111,7 @@ impl TransactionSnapshot {
         }
     }
 
-    fn phase_elapsed_us(self) -> u64 {
+    pub(crate) fn phase_elapsed_us(self) -> u64 {
         if self.finished {
             self.phase_elapsed_us
         } else {
@@ -137,7 +144,7 @@ pub(crate) struct ConnectionTransactionObservation {
     connection_sequence: u64,
     current: Option<TransactionSnapshot>,
     reported_phase: bool,
-    reported_any: bool,
+    transaction_sequence: u64,
     pending: Option<TransactionReport>,
     pending_failures: u64,
     pub(super) memory: Option<memory::Sample>,
@@ -149,7 +156,11 @@ impl ConnectionTransactionObservation {
     pub(crate) fn begin(&mut self) {
         let now = Instant::now();
         let intent = TRANSACTION_INTENT.try_with(|stage| *stage).ok();
+        self.transaction_sequence = self.transaction_sequence.wrapping_add(1);
         self.current = Some(TransactionSnapshot {
+            connection_sequence: self.connection_sequence,
+            transaction_sequence: self.transaction_sequence,
+            request_id: crate::middleware::request_observability::current_request_id(),
             stage: intent.unwrap_or(TransactionStage::Unknown),
             phase: TransactionPhase::BeginWait,
             known_immediate: intent.is_some(),
@@ -161,7 +172,6 @@ impl ConnectionTransactionObservation {
             phase_elapsed_us: 0,
         });
         self.reported_phase = false;
-        self.reported_any = false;
     }
 
     pub(crate) fn change_phase(&mut self, phase: TransactionPhase) {
@@ -195,7 +205,6 @@ impl ConnectionTransactionObservation {
 
 #[derive(Clone, Copy)]
 struct TransactionReport {
-    connection_sequence: u64,
     snapshot: TransactionSnapshot,
     outcome: &'static str,
     elapsed_us: u64,
@@ -206,20 +215,11 @@ struct TransactionReport {
 }
 
 impl TransactionReport {
-    fn new(
-        observation: &ConnectionTransactionObservation,
-        snapshot: TransactionSnapshot,
-        outcome: &'static str,
-    ) -> Self {
-        Self::new_at(observation, snapshot, outcome, Instant::now())
+    fn new(snapshot: TransactionSnapshot, outcome: &'static str) -> Self {
+        Self::new_at(snapshot, outcome, Instant::now())
     }
 
-    fn new_at(
-        observation: &ConnectionTransactionObservation,
-        snapshot: TransactionSnapshot,
-        outcome: &'static str,
-        observed_at: Instant,
-    ) -> Self {
+    fn new_at(snapshot: TransactionSnapshot, outcome: &'static str, observed_at: Instant) -> Self {
         let elapsed_us = if snapshot.finished {
             snapshot.elapsed_us
         } else {
@@ -236,7 +236,6 @@ impl TransactionReport {
             snapshot.begin_wait_us
         };
         Self {
-            connection_sequence: observation.connection_sequence,
             snapshot,
             outcome,
             elapsed_us,
@@ -250,7 +249,10 @@ impl TransactionReport {
     fn warn(self, dropped_observations: u64) {
         let snapshot = self.snapshot;
         tracing::warn!(
-            connection_sequence = self.connection_sequence,
+            request_id = snapshot.request_id.map(tracing::field::display),
+            connection_sequence = snapshot.connection_sequence,
+            transaction_sequence = snapshot.transaction_sequence,
+            report_delay_us = micros(snapshot.began_at.elapsed()).saturating_sub(self.elapsed_us),
             transaction_stage = snapshot.stage.label(),
             transaction_phase = snapshot.phase_label(),
             known_immediate = snapshot.known_immediate,
@@ -341,7 +343,7 @@ impl DatabaseTelemetry {
             connection_sequence: self.sequence.fetch_add(1, Relaxed),
             current: None,
             reported_phase: false,
-            reported_any: false,
+            transaction_sequence: 0,
             pending: None,
             pending_failures: 0,
             memory: None,
@@ -419,11 +421,13 @@ impl DatabaseTelemetry {
         // writer lock. Never emit synchronously here or wait on a log writer.
         if let Some(cause) = cause {
             observation.pending_failures = observation.pending_failures.saturating_add(1);
-            let mut report = TransactionReport::new(observation, snapshot, "failed");
+            let mut report = TransactionReport::new(snapshot, "failed");
             report.cause = Some(cause);
             observation.pending = Some(report);
-        } else if snapshot.elapsed_us() >= 1_000_000 && !observation.reported_any {
-            let report = TransactionReport::new(observation, snapshot, "finished_slow");
+        } else if snapshot.elapsed_us() >= 1_000_000 {
+            // Keep the final duration even after sampling a live phase. A queued
+            // failure still takes priority over a successful slow transaction.
+            let report = TransactionReport::new(snapshot, "finished_slow");
             observation.pending.get_or_insert(report);
         }
     }
@@ -453,9 +457,8 @@ impl DatabaseTelemetry {
                 && snapshot.phase_elapsed_us() >= 1_000_000
                 && !observation.reported_phase
             {
-                transactions.push(TransactionReport::new(&observation, snapshot, "in_flight"));
+                transactions.push(TransactionReport::new(snapshot, "in_flight"));
                 observation.reported_phase = true;
-                observation.reported_any = true;
             }
         }
         self.connections.lock().unwrap().retain(|entry| {
@@ -738,6 +741,7 @@ pub(crate) fn database_cause(error: &AppError) -> &'static str {
     };
     match failure.cause {
         Capacity => "admission_exhausted",
+        WriterTimeout => "writer_queue_timeout",
         CheckoutTimeout => "checkout_timeout",
         OperationTimeout => "operation_timeout",
         Backpressure => "ws_backpressure_deadline",
@@ -749,9 +753,9 @@ pub(crate) fn database_cause(error: &AppError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::ConnectionSource;
     use crate::database::Database;
     use diesel::prelude::*;
-    use horme::GetConnection;
     use std::io::{self, Write};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
@@ -971,7 +975,7 @@ mod tests {
         // experiment, so cold WAL setup cannot masquerade as BEGIN waiting.
         {
             let mut provider = database.clone();
-            let first = provider.get_mut_conn().await.unwrap();
+            let first = provider.lease().await.unwrap();
             database.run_startup_migrations(|_| Ok(())).await.unwrap();
             drop(first);
         }
@@ -1053,12 +1057,7 @@ mod tests {
                         // An injected observation instant makes all duration checks
                         // deterministic without sleeping or changing real locks.
                         let observed_at = snapshot.began_at + Duration::from_secs(7);
-                        let report = TransactionReport::new_at(
-                            &observation,
-                            snapshot,
-                            "in_flight",
-                            observed_at,
-                        );
+                        let report = TransactionReport::new_at(snapshot, "in_flight", observed_at);
                         assert_eq!(report.elapsed_us, 7_000_000);
                         assert_eq!(report.phase_elapsed_us, 7_000_000);
                         assert_eq!(report.begin_wait_us, 7_000_000);
@@ -1066,12 +1065,8 @@ mod tests {
                         active.phase = TransactionPhase::Active;
                         active.phase_since = snapshot.began_at + Duration::from_secs(1);
                         active.begin_wait_us = 29;
-                        let active_report = TransactionReport::new_at(
-                            &observation,
-                            active,
-                            "in_flight",
-                            observed_at,
-                        );
+                        let active_report =
+                            TransactionReport::new_at(active, "in_flight", observed_at);
                         assert_eq!(active_report.elapsed_us, 7_000_000);
                         assert_eq!(active_report.phase_elapsed_us, 6_000_000);
                         assert_eq!(active_report.begin_wait_us, 29);
@@ -1080,12 +1075,8 @@ mod tests {
                         finished.elapsed_us = 23;
                         finished.phase_elapsed_us = 19;
                         finished.begin_wait_us = 17;
-                        let completed = TransactionReport::new_at(
-                            &observation,
-                            finished,
-                            "completed",
-                            observed_at,
-                        );
+                        let completed =
+                            TransactionReport::new_at(finished, "completed", observed_at);
                         assert_eq!(completed.elapsed_us, 23);
                         assert_eq!(completed.phase_elapsed_us, 19);
                         assert_eq!(completed.begin_wait_us, 17);
@@ -1103,6 +1094,34 @@ mod tests {
         writer.await.unwrap().unwrap();
         waiter.await.unwrap().unwrap();
         settled(&database).await;
+        wait_for(|| {
+            let text = logs.text();
+            ["document_metadata", "blob_reservation"]
+                .iter()
+                .all(|stage| {
+                    let stage = format!("transaction_stage=\"{stage}\"");
+                    let key = |line: &str| {
+                        line.split_once("connection_sequence=")
+                            .unwrap()
+                            .1
+                            .split_once(" report_delay_us=")
+                            .unwrap()
+                            .0
+                            .to_owned()
+                    };
+                    let mut lines = text.lines().filter(|line| line.contains(&stage));
+                    let Some(live) = lines.find(|line| line.contains("outcome=\"in_flight\""))
+                    else {
+                        return false;
+                    };
+                    lines.any(|line| {
+                        line.contains("outcome=\"finished_slow\"")
+                            && line.contains("transaction_finished=true")
+                            && key(line) == key(live)
+                    })
+                })
+        })
+        .await;
         // The BEGIN and its transaction have now completed. Emitting the old
         // queued value must not include the time spent waiting to write logs.
         let delayed_logs = LogCapture::default();
@@ -1350,7 +1369,7 @@ mod tests {
                 "private_secret_sentinel",
                 &endpoint,
             )
-            .without_proxy_for_tests(),
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
         );
         let gc_db = database.clone();
         let worker = tokio::spawn(async move {

@@ -13,7 +13,7 @@ try {
     $web = Join-Path $staging 'static'
     if ($SkipBuild) {
         # CI provides one complete frontend artifact from the same run.
-        Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'syntra-web') -Destination $web -Recurse
+        Copy-Item -LiteralPath (Get-SyntraWebDirectory $metadata.target_directory -Release) -Destination $web -Recurse
     } else {
         $build = @('build', '--locked', '--release', '-p', 'syntra-server')
         if ($Target -ne $targetInfo -or $binaryDirectory -ne (Join-Path $metadata.target_directory 'release')) { $build += @('--target', $Target) }
@@ -21,16 +21,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'server compilation failed' }
         & "$PSScriptRoot/build-frontend.ps1" -Release -OutputDirectory $web
     }
-    foreach ($asset in @(
-        'index.html', 'bootstrap.js', 'assets/syntra_frontend.js', 'assets/syntra_frontend_bg.wasm',
-        'assets/calc-worker.js', 'assets/main.css', 'assets/sapid.css',
-        'assets/pdf-editor.js', 'assets/pdf-ocr.js', 'assets/pdf-vendor/pdf.worker.mjs',
-        'assets/pdf-vendor/syntra-cjk.ttf', 'assets/pdf-vendor/tesseract/worker.min.js',
-        'assets/pdf-vendor/tesseract/langs/eng.traineddata.gz',
-        'assets/pdf-vendor/tesseract/langs/chi_sim.traineddata.gz'
-    )) {
-        if (-not (Test-Path -LiteralPath (Join-Path $web $asset))) { throw "Missing frontend asset: $asset" }
-    }
+    & node crates/frontend/web-manifest.mjs $web
+    if ($LASTEXITCODE) { throw 'Frontend artifact verification failed' }
     $extension = if ($Target -like '*windows*') { '.exe' } else { '' }
     $binary = Join-Path $binaryDirectory "syntra-server$extension"
     if (-not (Test-Path -LiteralPath $binary)) { throw "Missing server binary: $binary" }

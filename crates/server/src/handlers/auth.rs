@@ -1,7 +1,7 @@
+use super::render_error;
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use salvo::prelude::*;
 use uuid::Uuid;
@@ -97,16 +97,15 @@ mod token_tests {
     }
 }
 
-async fn create_session(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+fn new_session(
     user_id: &str,
     token: &str,
     ip_address: Option<String>,
     user_agent: Option<String>,
     expiry_hours: u64,
-) -> Result<(), AppError> {
+) -> NewSession {
     let now = Utc::now();
-    let session = NewSession {
+    NewSession {
         id: Uuid::new_v4().to_string(),
         user_id: user_id.to_owned(),
         token_hash: hash_token(token),
@@ -116,19 +115,16 @@ async fn create_session(
         created_at: now.to_rfc3339(),
         expires_at: (now + chrono::Duration::hours(expiry_hours as i64)).to_rfc3339(),
         last_activity_at: now.to_rfc3339(),
-    };
-    diesel::insert_into(sess::sessions)
-        .values(&session)
-        .execute(conn)
-        .await
+    }
+}
+
+fn insert_session(conn: &mut SqliteConnection, session: &NewSession) -> Result<(), AppError> {
+    diesel::RunQueryDsl::execute(diesel::insert_into(sess::sessions).values(session), conn)
         .map(|_| ())
         .map_err(|e| AppError::database(e).with_database_context("Failed to create session"))
 }
 
-async fn revoke_user_sessions(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    user_id: &str,
-) {
+async fn revoke_user_sessions(conn: &mut impl crate::database::ConnectionSource, user_id: &str) {
     let _ = diesel::update(
         sess::sessions
             .filter(sess::user_id.eq(user_id))
@@ -150,81 +146,23 @@ pub async fn register(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     let body: RegisterRequest = match req.parse_json::<RegisterRequest>().await {
         Ok(b) => b,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Validation(e.to_string()));
         }
     };
 
     // Get a connection from the pool.
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
-
-    // Check uniqueness of email.
-    let email_count: i64 = match u::users
-        .filter(u::email.eq(&body.email))
-        .count()
-        .get_result(&mut conn)
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
-
-    if email_count > 0 {
-        res.status_code(StatusCode::CONFLICT);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Conflict("Email already registered".into()).to_response(),
-        )));
-        return;
-    }
-
-    // Check uniqueness of username.
-    let username_count: i64 = match u::users
-        .filter(u::username.eq(&body.username))
-        .count()
-        .get_result(&mut conn)
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
-
-    if username_count > 0 {
-        res.status_code(StatusCode::CONFLICT);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Conflict("Username already taken".into()).to_response(),
-        )));
-        return;
-    }
+    let mut conn = state.db.clone();
 
     // Enforce the configured password policy before accepting the account.
     if let Err(e) = PasswordService::validate_password(&mut conn, &body.password).await {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(ApiResponse::<()>::err(e.to_response())));
-        return;
+        return render_error(res, e);
     }
 
     // Hash password.
     let password_hash = match password_crypto::hash_password(body.password).await {
         Ok(hash) => hash,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(e.to_response())));
-            return;
+            return render_error(res, e);
         }
     };
 
@@ -256,9 +194,7 @@ pub async fn register(req: &mut Request, depot: &mut Depot, res: &mut Response) 
     ) {
         Ok(t) => t,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(e.to_response())));
-            return;
+            return render_error(res, e);
         }
     };
 
@@ -268,26 +204,28 @@ pub async fn register(req: &mut Request, depot: &mut Depot, res: &mut Response) 
         .get("user-agent")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let registration = horme::transaction(&mut conn, async |conn| {
-        diesel::insert_into(u::users)
-            .values(&new_user)
-            .execute(conn)
-            .await?;
-        create_session(
-            conn,
-            &user_id_val.to_string(),
-            &token,
-            session_ip,
-            session_user_agent,
-            state.config.auth.jwt_expiry_hours,
-        )
-        .await
-    })
+    let session = new_session(
+        &new_user.id,
+        &token,
+        session_ip,
+        session_user_agent,
+        state.config.auth.jwt_expiry_hours,
+    );
+    // All CPU work precedes writer admission. Do not suspend a worker
+    // holding the SQLite write lock between the user and session inserts.
+    use crate::database::telemetry::{TransactionStage, immediate_transaction};
+    let registration = crate::middleware::request_observability::with_database_stage(
+        "registration",
+        conn.run_write(move |conn| {
+            immediate_transaction(conn, TransactionStage::Registration, |conn| {
+                new_user.insert(conn)?;
+                insert_session(conn, &session)
+            })
+        }),
+    )
     .await;
     if let Err(e) = registration {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(e.to_response())));
-        return;
+        return render_error(res, e);
     }
 
     let profile = UserProfile {
@@ -319,22 +257,12 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let body: LoginRequest = match req.parse_json::<LoginRequest>().await {
         Ok(b) => b,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Validation(e.to_string()));
         }
     };
 
     // Get a connection from the pool.
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // --- Brute-force protection: check failed login attempts in last 15 min ---
     let ip_address = format!("{}", req.remote_addr());
@@ -350,12 +278,10 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         .unwrap_or(0);
 
     if failed_count >= 5 {
-        res.status_code(StatusCode::TOO_MANY_REQUESTS);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::RateLimit("Too many login attempts, try again in 15 minutes".into())
-                .to_response(),
-        )));
-        return;
+        return render_error(
+            res,
+            AppError::RateLimit("Too many login attempts, try again in 15 minutes".into()),
+        );
     }
 
     // Look up user by email.
@@ -378,15 +304,10 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
                 })
                 .execute(&mut conn)
                 .await;
-            res.status_code(StatusCode::UNAUTHORIZED);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth("Invalid email or password".into()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Auth("Invalid email or password".into()));
         }
         Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
+            return render_error(res, AppError::database(e));
         }
     };
 
@@ -395,9 +316,7 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         match password_crypto::verify_password(body.password, user_row.password_hash).await {
             Ok(valid) => valid,
             Err(error) => {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                res.render(Json(ApiResponse::<()>::err(error.to_response())));
-                return;
+                return render_error(res, error);
             }
         };
 
@@ -413,21 +332,16 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
             })
             .execute(&mut conn)
             .await;
-        res.status_code(StatusCode::UNAUTHORIZED);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Auth("Invalid email or password".into()).to_response(),
-        )));
-        return;
+        return render_error(res, AppError::Auth("Invalid email or password".into()));
     }
 
     // Reject disabled accounts even with valid credentials — a disabled user
     // must not be able to mint a fresh token.
     if user_row.role == "disabled" {
-        res.status_code(StatusCode::FORBIDDEN);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Forbidden("This account has been disabled".into()).to_response(),
-        )));
-        return;
+        return render_error(
+            res,
+            AppError::Forbidden("This account has been disabled".into()),
+        );
     }
 
     let role = require_stored!(res, UserRole, &user_row.role, &user_row.id);
@@ -441,8 +355,7 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     {
         Ok(value) => value,
         Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
+            return render_error(res, AppError::database(e));
         }
     };
     if let Some(totp) = enabled_totp {
@@ -451,9 +364,7 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
             match crate::handlers::totp::verify_second_factor(&mut conn, &totp, code).await {
                 Ok(valid) => valid,
                 Err(error) => {
-                    res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                    res.render(Json(ApiResponse::<()>::err(error.to_response())));
-                    return;
+                    return render_error(res, error);
                 }
             };
         if !second_factor_valid {
@@ -467,16 +378,12 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
                 })
                 .execute(&mut conn)
                 .await;
-            res.status_code(StatusCode::UNAUTHORIZED);
             let message = if code.is_empty() {
                 "TOTP code required"
             } else {
                 "Invalid TOTP code"
             };
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth(message.into()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Auth(message.into()));
         }
     }
 
@@ -529,25 +436,22 @@ pub async fn login(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     ) {
         Ok(t) => t,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(e.to_response())));
-            return;
+            return render_error(res, e);
         }
     };
 
-    if let Err(e) = create_session(
-        &mut conn,
+    let session = new_session(
         &user_row.id,
         &token,
-        Some(ip_address.clone()),
-        user_agent.clone(),
+        Some(ip_address),
+        user_agent,
         state.config.auth.jwt_expiry_hours,
-    )
-    .await
+    );
+    if let Err(e) = conn
+        .run_write(move |conn| insert_session(conn, &session))
+        .await
     {
-        res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-        res.render(Json(ApiResponse::<()>::err(e.to_response())));
-        return;
+        return render_error(res, e);
     }
 
     let profile = UserProfile {
@@ -579,21 +483,11 @@ pub async fn me(depot: &mut Depot, res: &mut Response) {
     let uid = match get_user_id(depot) {
         Some(val) => val,
         None => {
-            res.status_code(StatusCode::UNAUTHORIZED);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth("Not authenticated".into()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Auth("Not authenticated".into()));
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match u::users
         .filter(u::id.eq(&uid))
@@ -616,13 +510,10 @@ pub async fn me(depot: &mut Depot, res: &mut Response) {
             res.render(Json(ApiResponse::ok(profile)));
         }
         Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::NotFound("User not found".into()).to_response(),
-            )));
+            render_error(res, AppError::NotFound("User not found".into()));
         }
         Err(e) => {
-            super::render_error(res, AppError::database(e));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -643,32 +534,18 @@ pub async fn update_me(req: &mut Request, depot: &mut Depot, res: &mut Response)
     let uid = match get_user_id(depot) {
         Some(val) => val,
         None => {
-            res.status_code(StatusCode::UNAUTHORIZED);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth("Not authenticated".into()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Auth("Not authenticated".into()));
         }
     };
 
     let body: UpdateMeRequest = match req.parse_json::<UpdateMeRequest>().await {
         Ok(b) => b,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Validation(e.to_string()));
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now().to_rfc3339();
     if let Err(e) = diesel::update(u::users.filter(u::id.eq(&uid)))
@@ -679,8 +556,7 @@ pub async fn update_me(req: &mut Request, depot: &mut Depot, res: &mut Response)
         .execute(&mut conn)
         .await
     {
-        super::render_error(res, AppError::database(e));
-        return;
+        return render_error(res, AppError::database(e));
     }
 
     match u::users
@@ -704,13 +580,10 @@ pub async fn update_me(req: &mut Request, depot: &mut Depot, res: &mut Response)
             res.render(Json(ApiResponse::ok(profile)));
         }
         Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::NotFound("User not found".into()).to_response(),
-            )));
+            render_error(res, AppError::NotFound("User not found".into()));
         }
         Err(e) => {
-            super::render_error(res, AppError::database(e));
+            render_error(res, AppError::database(e));
         }
     }
 }
@@ -732,40 +605,25 @@ pub async fn change_password(req: &mut Request, depot: &mut Depot, res: &mut Res
     let uid = match get_user_id(depot) {
         Some(val) => val,
         None => {
-            res.status_code(StatusCode::UNAUTHORIZED);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth("Not authenticated".into()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Auth("Not authenticated".into()));
         }
     };
 
     let body: ChangePasswordRequest = match req.parse_json::<ChangePasswordRequest>().await {
         Ok(b) => b,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Validation(e.to_string()));
         }
     };
 
     if body.new_password.len() < 8 {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Validation("Password must be at least 8 characters".into()).to_response(),
-        )));
-        return;
+        return render_error(
+            res,
+            AppError::Validation("Password must be at least 8 characters".into()),
+        );
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let user_row: User = match u::users
         .filter(u::id.eq(&uid))
@@ -775,15 +633,10 @@ pub async fn change_password(req: &mut Request, depot: &mut Depot, res: &mut Res
     {
         Ok(Some(usr)) => usr,
         Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::NotFound("User not found".into()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::NotFound("User not found".into()));
         }
         Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
+            return render_error(res, AppError::database(e));
         }
     };
 
@@ -792,26 +645,18 @@ pub async fn change_password(req: &mut Request, depot: &mut Depot, res: &mut Res
         {
             Ok(valid) => valid,
             Err(error) => {
-                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-                res.render(Json(ApiResponse::<()>::err(error.to_response())));
-                return;
+                return render_error(res, error);
             }
         };
 
     if !password_valid {
-        res.status_code(StatusCode::UNAUTHORIZED);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Auth("Current password is incorrect".into()).to_response(),
-        )));
-        return;
+        return render_error(res, AppError::Auth("Current password is incorrect".into()));
     }
 
     let new_hash = match password_crypto::hash_password(body.new_password).await {
         Ok(hash) => hash,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(e.to_response())));
-            return;
+            return render_error(res, e);
         }
     };
 
@@ -821,8 +666,7 @@ pub async fn change_password(req: &mut Request, depot: &mut Depot, res: &mut Res
         .execute(&mut conn)
         .await
     {
-        super::render_error(res, AppError::database(e));
-        return;
+        return render_error(res, AppError::database(e));
     }
     // Changing a password invalidates every previously issued access token,
     // including the token used for this request.
@@ -845,21 +689,11 @@ pub async fn forgot_password(req: &mut Request, depot: &mut Depot, res: &mut Res
     let body: ForgotPasswordRequest = match req.parse_json::<ForgotPasswordRequest>().await {
         Ok(b) => b,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Validation(e.to_string()));
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Look up user by email. We always return success to avoid revealing
     // whether the email exists.
@@ -930,21 +764,11 @@ pub async fn reset_password(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let body: ResetPasswordRequest = match req.parse_json::<ResetPasswordRequest>().await {
         Ok(b) => b,
         Err(e) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(e.to_string()).to_response(),
-            )));
-            return;
+            return render_error(res, AppError::Validation(e.to_string()));
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Find token record.
     let token_row: PasswordResetToken = match prt::password_reset_tokens
@@ -955,61 +779,49 @@ pub async fn reset_password(req: &mut Request, depot: &mut Depot, res: &mut Resp
     {
         Ok(Some(t)) => t,
         Ok(None) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation("Invalid or expired reset token".into()).to_response(),
-            )));
-            return;
+            return render_error(
+                res,
+                AppError::Validation("Invalid or expired reset token".into()),
+            );
         }
         Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
+            return render_error(res, AppError::database(e));
         }
     };
 
     // Check if token is already used.
     if token_row.used {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Validation("Reset token has already been used".into()).to_response(),
-        )));
-        return;
+        return render_error(
+            res,
+            AppError::Validation("Reset token has already been used".into()),
+        );
     }
 
     // Check expiry.
     let expires_at = match chrono::DateTime::parse_from_rfc3339(&token_row.expires_at) {
         Ok(dt) => dt.with_timezone(&Utc),
         Err(_) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation("Invalid or expired reset token".into()).to_response(),
-            )));
-            return;
+            return render_error(
+                res,
+                AppError::Validation("Invalid or expired reset token".into()),
+            );
         }
     };
 
     if Utc::now() > expires_at {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Validation("Reset token has expired".into()).to_response(),
-        )));
-        return;
+        return render_error(res, AppError::Validation("Reset token has expired".into()));
     }
 
     // Enforce the configured password policy on the new password.
     if let Err(e) = PasswordService::validate_password(&mut conn, &body.password).await {
-        res.status_code(StatusCode::BAD_REQUEST);
-        res.render(Json(ApiResponse::<()>::err(e.to_response())));
-        return;
+        return render_error(res, e);
     }
 
     // Hash the new password with Argon2.
     let new_hash = match password_crypto::hash_password(body.password).await {
         Ok(hash) => hash,
         Err(e) => {
-            res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
-            res.render(Json(ApiResponse::<()>::err(e.to_response())));
-            return;
+            return render_error(res, e);
         }
     };
 
@@ -1063,11 +875,7 @@ pub async fn reset_password(req: &mut Request, depot: &mut Depot, res: &mut Resp
         })
         .await;
     if let Err(error) = reset {
-        res.status_code(
-            StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        );
-        res.render(Json(ApiResponse::<()>::err(error.to_response())));
-        return;
+        return render_error(res, error);
     }
 
     res.status_code(StatusCode::OK);

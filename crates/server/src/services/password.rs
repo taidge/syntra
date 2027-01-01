@@ -1,4 +1,5 @@
-use horme::prelude::*;
+use crate::database::RunQueryDsl;
+use diesel::prelude::*;
 use std::result::Result;
 
 use crate::database::models::PasswordPolicy;
@@ -11,9 +12,7 @@ impl PasswordService {
     /// Get the current password policy from the database.
     ///
     /// Returns sensible defaults if no policy row exists yet.
-    pub async fn get_policy(
-        conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
-    ) -> PasswordPolicy {
+    pub async fn get_policy(conn: &mut impl crate::database::ConnectionSource) -> PasswordPolicy {
         match pp::password_policies
             .first::<PasswordPolicy>(conn)
             .await
@@ -42,7 +41,7 @@ impl PasswordService {
     /// Returns `Ok(())` if the password passes all checks, or an
     /// `AppError::Validation` with a human-readable explanation on failure.
     pub async fn validate_password(
-        conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+        conn: &mut impl crate::database::ConnectionSource,
         password: &str,
     ) -> Result<(), AppError> {
         let policy = Self::get_policy(conn).await;

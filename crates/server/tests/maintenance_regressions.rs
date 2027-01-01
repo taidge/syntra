@@ -1,10 +1,14 @@
 //! Real S3 acceptance is opt-in and uses the isolated test service supplied by CI.
 #[allow(dead_code)]
 mod common;
-use common::TestServer;
+use common::{
+    TestServer,
+    conversion::{conversion_server, converted, finished_job},
+};
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Text};
 use std::collections::HashSet;
+use syntra_export::ExportFormat;
 use syntra_server::config::MaintenanceConfig;
 use syntra_server::services::{StorageBackend, maintenance, persistence, s3_storage::S3Storage};
 use uuid::Uuid;
@@ -143,31 +147,32 @@ async fn live_s3_maintenance() {
     assert_eq!(deleted, 1);
 }
 
-async fn converted(server: &TestServer, token: &str, id: &str) -> serde_json::Value {
-    for _ in 0..100 {
-        let response = server
-            .client
-            .get(server.url(&format!("/api/v1/convert/{id}")))
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let body: serde_json::Value = response.json().await.unwrap();
-        if body["data"]["status"] == "completed" {
-            return body["data"].clone();
+#[tokio::test]
+async fn independent_conversion_queues_wake_even_during_a_burst() {
+    // More isolated queues than process-wide export permits. Each must make
+    // progress before the 10-second lease recovery scan, even on first use.
+    let ready = tokio::sync::Barrier::new(4);
+    let clients = (0..4).map(|_| async {
+        let server = conversion_server().await;
+        let (token, _) = server
+            .register("parallel", "parallel@queue.test", "Password!12345")
+            .await;
+        let (_, file, _) = server
+            .create_document(&token, "Burst", "writer", None)
+            .await;
+        ready.wait().await;
+        let body = serde_json::json!({"file_id":file,"target_format":"html"});
+        let requests = (0..3).map(|_| queue(&server, &token, body.clone()));
+        for job in futures_util::future::join_all(requests).await {
+            assert_eq!(job["status"], "completed", "{job}");
         }
-        assert_ne!(
-            body["data"]["status"], "failed",
-            "conversion failed: {body}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("conversion did not finish");
+    });
+    futures_util::future::join_all(clients).await;
 }
+
 #[tokio::test]
 async fn repeated_exports_and_retry_publish_distinct_immutable_objects() {
-    let server = TestServer::new().await;
+    let server = conversion_server().await;
     let (token, _) = server
         .register("exporter", "exporter@maintenance.test", "Password!12345")
         .await;
@@ -355,7 +360,7 @@ async fn live_s3_maintenance_shared_bucket_isolation() {
 #[tokio::test]
 async fn csv_sheet_selection_matches_queued_download() {
     use syntra_doc_engine::{CellValue, Workbook};
-    let server = TestServer::new().await;
+    let server = conversion_server().await;
     let (token, _) = server
         .register("csvuser", "csv@maintenance.test", "Password!12345")
         .await;
@@ -363,8 +368,11 @@ async fn csv_sheet_selection_matches_queued_download() {
         .create_document(&token, "CSV test", "calc", None)
         .await;
     let mut book = Workbook::new("CSV test".into());
-    book.sheets[0].name = "Source".into();
-    book.sheets[0].set_cell(0, 0, CellValue::Number(7.0));
+    book.sheets[0].name = "Hidden".into();
+    book.sheets[0].visibility = syntra_doc_engine::calc::SheetVisibility::Hidden;
+    book.sheets[0].set_cell(0, 0, CellValue::Number(11.0));
+    book.add_sheet("Source".into());
+    book.sheets[1].set_formula(0, 0, "=Hidden!A1-4".into());
     let other = book.add_sheet("Other".into());
     let id = other.id;
     other.set_formula(0, 0, "=Source!A1+1".into());
@@ -420,4 +428,812 @@ async fn csv_sheet_selection_matches_queued_download() {
         .await
         .unwrap();
     assert_eq!(queued.bytes().await.unwrap(), expected);
+}
+
+fn download_report(reply: &reqwest::Response) -> serde_json::Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let header = reply.headers()["x-syntra-diagnostics"].as_bytes();
+    assert!(header.len() < 4096);
+    serde_json::from_slice(&STANDARD.decode(header).unwrap()).unwrap()
+}
+
+async fn queue(server: &TestServer, token: &str, body: serde_json::Value) -> serde_json::Value {
+    let response = server
+        .client
+        .post(server.url("/api/v1/convert"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let json: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(status, 201, "{json}");
+    finished_job(server, token, json["data"]["id"].as_str().unwrap()).await
+}
+
+#[tokio::test]
+async fn direct_and_queued_exports_report_the_same_failure_and_loss() {
+    use serde_json::{Value, json};
+    let server = conversion_server().await;
+    let (token, _) = server
+        .register("reporter", "reporter@maintenance.test", "Password!12345")
+        .await;
+    let (doc, file, _) = server.create_document(&token, "Report", "calc", None).await;
+    let missing = Uuid::new_v4();
+    let export = |suffix: &str| {
+        server
+            .client
+            .post(server.url(&format!("/api/v1/documents/{doc}/export/{suffix}")))
+            .bearer_auth(&token)
+    };
+    for (format, query, sheet, category) in [
+        (
+            "csv",
+            format!("csv?sheet_id={missing}"),
+            Some(missing),
+            "missing_sheet",
+        ),
+        ("docx", "docx".into(), None, "unsupported"),
+    ] {
+        let direct = export(&query).send().await.unwrap();
+        assert_eq!(direct.status(), 400);
+        let error: Value = direct.json().await.unwrap();
+        let report = &error["error"]["diagnostics"];
+        assert_eq!(report[0]["category"], category, "{error}");
+        if format == "csv" {
+            assert_eq!(report[0]["location"], missing.to_string());
+        }
+        let job = queue(
+            &server,
+            &token,
+            json!({"file_id":file, "target_format":format, "sheet_id":sheet}),
+        )
+        .await;
+        assert_eq!(job["status"], "failed", "{job}");
+        assert!(job["output_path"].is_null());
+        assert_eq!(job["diagnostics"], *report);
+        let download = server
+            .client
+            .get(server.url(&format!(
+                "/api/v1/convert/{}/download",
+                job["id"].as_str().unwrap()
+            )))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(download.status(), 400);
+        assert_eq!(
+            download.json::<Value>().await.unwrap()["error"]["diagnostics"],
+            *report
+        );
+    }
+    let direct = export("csv").send().await.unwrap();
+    let report = download_report(&direct);
+    assert_eq!(report[0]["category"], "first_worksheet");
+    let job = queue(
+        &server,
+        &token,
+        json!({"file_id":file,"target_format":"csv"}),
+    )
+    .await;
+    assert_eq!(job["status"], "completed");
+    assert_eq!(job["diagnostics"], report);
+    let download = server
+        .client
+        .get(server.url(&format!(
+            "/api/v1/convert/{}/download",
+            job["id"].as_str().unwrap()
+        )))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download_report(&download), report);
+    assert_eq!(
+        download.bytes().await.unwrap(),
+        direct.bytes().await.unwrap()
+    );
+}
+
+fn section_package(header: Option<&str>) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut add = |path: &str, xml: &str| {
+        zip.start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+    };
+    add(
+        "[Content_Types].xml",
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+    );
+    add(
+        "_rels/.rels",
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="doc" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+    );
+    add(
+        "word/document.xml",
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Report</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="even" r:id="rId1"/></w:sectPr></w:body></w:document>"#,
+    );
+    add(
+        "word/_rels/document.xml.rels",
+        r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="custom/header-even.xml"/></Relationships>"#,
+    );
+    if let Some(xml) = header {
+        add("word/custom/header-even.xml", xml);
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn invalid_writer_import_preferences_do_not_store_a_file() {
+    let server = conversion_server().await;
+    let (token, _) = server
+        .register("docprefs", "docprefs@maintenance.test", "Password!12345")
+        .await;
+    for raw in [
+        r#"{"decimal":",","list":","}"#,
+        r#"{"decimal":"12"}"#,
+        r#"{"list":"?"}"#,
+        "not json",
+    ] {
+        let form = reqwest::multipart::Form::new()
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(section_package(Some("<hdr/>")))
+                    .file_name("report.DOCX")
+                    .mime_str(
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                    .unwrap(),
+            )
+            .text("writer_field_symbols", raw);
+        let reply = server
+            .client
+            .post(server.url("/api/v1/files/upload"))
+            .bearer_auth(&token)
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 400, "{raw}");
+        assert!(
+            reply
+                .text()
+                .await
+                .unwrap()
+                .contains("Invalid Writer field separators")
+        );
+    }
+    let response = server
+        .client
+        .get(server.url("/api/v1/files"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let files = response.json::<serde_json::Value>().await.unwrap();
+    assert!(files["data"].as_array().unwrap().is_empty(), "{files}");
+}
+
+#[tokio::test]
+async fn docx_diagnostics_keep_part_scope_and_original_through_http() {
+    use serde_json::{Value, json};
+    let server = conversion_server().await;
+    let (token, _) = server
+        .register("docreport", "docreport@maintenance.test", "Password!12345")
+        .await;
+    for (name, header, category) in [
+        ("missing.docx", None, "missing_part"),
+        ("malformed.docx", Some("<hdr><p></hdr>"), "invalid_xml"),
+        (
+            "running.docx",
+            Some(
+                r#"<hdr><p><fldSimple instr="REF missing \f"><r><t>EVEN</t></r></fldSimple></p></hdr>"#,
+            ),
+            "approximation",
+        ),
+    ] {
+        let bytes = section_package(header);
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes.clone())
+                .file_name(name)
+                .mime_str("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                .unwrap(),
+        );
+        let reply = server
+            .client
+            .post(server.url("/api/v1/files/upload"))
+            .bearer_auth(&token)
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 201);
+        let upload = reply.json::<Value>().await.unwrap();
+        let data = &upload["data"];
+        let report = &data["diagnostics"];
+        assert_eq!(report[0]["category"], category, "{upload}");
+        assert_eq!(report[0]["part"], "word/custom/header-even.xml");
+        let original = server
+            .client
+            .get(server.url(data["original_download_url"].as_str().unwrap()))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(original.bytes().await.unwrap().as_ref(), bytes.as_slice());
+        if category != "approximation" {
+            assert!(data["document_id"].is_null());
+            continue;
+        }
+        assert_eq!(report[0]["location"], "running text run 1");
+        let doc = data["document_id"].as_str().unwrap();
+        let direct = server
+            .client
+            .post(server.url(&format!("/api/v1/documents/{doc}/export/docx")))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(direct.status(), 200);
+        assert_eq!(download_report(&direct), *report);
+        let job = queue(
+            &server,
+            &token,
+            json!({"file_id":data["id"],"target_format":"docx"}),
+        )
+        .await;
+        assert_eq!(job["status"], "completed", "{job}");
+        assert_eq!(job["diagnostics"], *report);
+        let download = server
+            .client
+            .get(server.url(&format!(
+                "/api/v1/convert/{}/download",
+                job["id"].as_str().unwrap()
+            )))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(download_report(&download), *report);
+        for reply in [direct, download] {
+            let result =
+                syntra_export::docx::docx_to_writer(&reply.bytes().await.unwrap()).unwrap();
+            assert_eq!(
+                result
+                    .professional
+                    .first_section
+                    .even_header
+                    .unwrap()
+                    .render(syntra_doc_engine::writer::PageCounters {
+                        page: 2,
+                        total: 2,
+                        section: 2,
+                        ..Default::default()
+                    }),
+                "EVEN"
+            );
+        }
+    }
+}
+
+async fn upload_and_check_original(
+    server: &TestServer,
+    token: &str,
+    name: &str,
+    mime: &str,
+    payload: &[u8],
+) -> serde_json::Value {
+    let file = reqwest::multipart::Part::bytes(payload.to_vec())
+        .file_name(name.to_owned())
+        .mime_str(mime)
+        .unwrap();
+    let reply = server
+        .client
+        .post(server.url("/api/v1/files/upload"))
+        .bearer_auth(token)
+        .multipart(reqwest::multipart::Form::new().part("file", file))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 201, "{name}");
+    let mut upload = reply.json::<serde_json::Value>().await.unwrap();
+    let data = upload["data"].take();
+    let original = server
+        .client
+        .get(server.url(data["original_download_url"].as_str().unwrap()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(original.status(), 200, "{name}");
+    assert!(
+        original.bytes().await.unwrap().as_ref() == payload,
+        "Changed original: {name}"
+    );
+    data
+}
+
+#[tokio::test]
+async fn repeated_note_images_keep_original_without_creating_a_partial_document() {
+    use std::io::{Cursor, Write};
+    const PART: &str = "word/notes/footnote-entries.xml";
+    let source = include_bytes!("../../export/tests/fixtures/writer-citations.docx");
+    let mut input = zip::ZipArchive::new(Cursor::new(source.as_slice())).unwrap();
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let size = input.by_name("word/media/footnote.png").unwrap().size() as usize;
+    let cost = "data:image/png;base64,".len() + size.div_ceil(3) * 4;
+    let count = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / cost + 1;
+    for index in 0..input.len() {
+        let mut file = input.by_index(index).unwrap();
+        if file.name().unwrap() != PART {
+            output.raw_copy_file(file).unwrap();
+            continue;
+        }
+        let xml = std::io::read_to_string(&mut file).unwrap();
+        let start = xml.find("<w:r xmlns:wp=").unwrap();
+        let end = start + xml[start..].find("</w:r>").unwrap() + "</w:r>".len();
+        let drawing = &xml[start..end];
+        output
+            .start_file(PART, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        output.write_all(&xml.as_bytes()[..start]).unwrap();
+        for id in 1..=count {
+            let run = drawing.replace(r#"docPr id="1""#, &format!(r#"docPr id="{}""#, id + 2));
+            output.write_all(run.as_bytes()).unwrap();
+        }
+        output.write_all(&xml.as_bytes()[end..]).unwrap();
+    }
+    let bytes = output.finish().unwrap().into_inner();
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register(
+            "noteimages",
+            "noteimages@maintenance.test",
+            "Password!12345",
+        )
+        .await;
+    let data = upload_and_check_original(
+        &server,
+        &token,
+        "pictures.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        &bytes,
+    )
+    .await;
+    assert!(data["document_id"].is_null(), "{data}");
+    let error = &data["diagnostics"][0];
+    assert_eq!(error["category"], "resource_limit", "{data}");
+    assert_eq!(error["part"], PART);
+    assert!(error["location"].as_str().unwrap().starts_with("byte "));
+    let documents = server
+        .db
+        .run(|conn| {
+            diesel::select(diesel::dsl::sql::<BigInt>(
+                "(SELECT COUNT(*) FROM documents)",
+            ))
+            .get_result::<i64>(conn)
+        })
+        .await
+        .unwrap();
+    assert_eq!(documents, 0);
+}
+
+#[tokio::test]
+async fn strict_upload_preserves_original_and_discloses_transitional_export() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register(
+            "strictfiles",
+            "strictfiles@maintenance.test",
+            "Password!12345",
+        )
+        .await;
+    for (ext, payload, part) in [
+        (
+            "docx",
+            include_bytes!("../../export/tests/fixtures/strict.docx").as_slice(),
+            "word/document.xml",
+        ),
+        (
+            "xlsx",
+            include_bytes!("../../export/tests/fixtures/strict.xlsx").as_slice(),
+            "xl/workbook.xml",
+        ),
+        (
+            "pptx",
+            include_bytes!("../../export/tests/fixtures/strict.pptx").as_slice(),
+            "ppt/presentation.xml",
+        ),
+    ] {
+        let data = upload_and_check_original(
+            &server,
+            &token,
+            &format!("strict.{ext}"),
+            "application/octet-stream",
+            payload,
+        )
+        .await;
+        let notice = &data["diagnostics"][0];
+        assert_eq!(notice["category"], "approximation", "{data}");
+        assert_eq!(notice["part"], part);
+        assert!(notice["message"].as_str().unwrap().contains("Strict OOXML"));
+        let doc = data["document_id"].as_str().unwrap();
+        let reply = server
+            .client
+            .post(server.url(&format!("/api/v1/documents/{doc}/export/{ext}")))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(download_report(&reply)[0], *notice);
+        let bytes = reply.bytes().await.unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_ref())).unwrap();
+        let root = std::io::read_to_string(zip.by_name("_rels/.rels").unwrap()).unwrap();
+        let app = std::io::read_to_string(zip.by_name("docProps/app.xml").unwrap()).unwrap();
+        assert!(root.contains("/relationships/extended-properties"));
+        assert!(app.contains("<Company> A &lt; B </Company>"));
+        assert!(app.contains("<Manager>林 &amp; Lee</Manager>"));
+        assert!(!app.contains("purl.oclc.org"));
+        assert!(root.contains(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+        ));
+        assert!(!root.contains("purl.oclc.org"));
+    }
+}
+
+#[tokio::test]
+async fn original_only_extensions_never_create_editable_documents() {
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("variants", "variants@maintenance.test", "Password!12345")
+        .await;
+    // Even an otherwise importable Word payload must not override these extensions.
+    let payload = section_package(Some("<hdr/>"));
+    for extension in [
+        "doc", "xls", "ppt", "DOCM", "xlsm", "pptm", "xlsb", "dot", "dotx", "dotm", "xlt", "xltx",
+        "xltm", "pot", "potx", "potm", "pps", "ppsx", "ppsm", "odt", "ods", "odp",
+    ] {
+        let data = upload_and_check_original(
+            &server,
+            &token,
+            &format!("original.{extension}"),
+            "application/octet-stream",
+            &payload,
+        )
+        .await;
+        assert!(data["document_id"].is_null(), "{extension}");
+        assert_eq!(data["diagnostics"][0]["category"], "unsupported", "{data}");
+        assert_eq!(
+            data["diagnostics"][0]["part"],
+            extension.to_ascii_lowercase()
+        );
+    }
+}
+
+const NATIVE_ENCRYPTED: [(&str, ExportFormat); 3] = [
+    ("example_password.docx", ExportFormat::Docx),
+    ("example_password.xlsx", ExportFormat::Xlsx),
+    ("testPPT_protected_passtika.pptx", ExportFormat::Pptx),
+];
+
+fn encrypted_fixture(name: &str) -> Vec<u8> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../export/tests/fixtures/native-encrypted");
+    std::fs::read(dir.join(name)).unwrap()
+}
+
+#[tokio::test]
+async fn uploads_check_explicit_mime_and_inspect_generic_containers() {
+    use syntra_export::ExportFormat::{Docx, Pptx, Xlsx};
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register("typetest", "typetest@maintenance.test", "Password!12345")
+        .await;
+    for (name, format) in NATIVE_ENCRYPTED {
+        let bytes = encrypted_fixture(name);
+        let data =
+            upload_and_check_original(&server, &token, name, format.mime_type(), &bytes).await;
+        assert!(data["document_id"].is_null(), "{data}");
+        let diagnostic = &data["diagnostics"][0];
+        assert_eq!(diagnostic["category"], "unsupported", "{data}");
+        assert_eq!(diagnostic["part"], "/", "{data}");
+        assert_eq!(diagnostic["location"], "container", "{data}");
+    }
+    let payload = section_package(Some("<hdr/>"));
+    for (i, (format, mime, issue)) in [
+        (Docx, Xlsx.mime_type(), Some("Content-Type")),
+        (Xlsx, Pptx.mime_type(), Some("Content-Type")),
+        (Pptx, Docx.mime_type(), Some("Content-Type")),
+        (
+            Docx,
+            "application/vnd.ms-word.document.macroEnabled.12",
+            Some("Content-Type"),
+        ),
+        (Docx, "application/octet-stream", None),
+        (Docx, "application/zip", None),
+        (Xlsx, "application/zip", Some("/word/document.xml")),
+        (Pptx, "application/octet-stream", Some("/word/document.xml")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let data = upload_and_check_original(
+            &server,
+            &token,
+            &format!("type-{i}.{format}"),
+            mime,
+            &payload,
+        )
+        .await;
+        assert_eq!(data["document_id"].is_null(), issue.is_some(), "{data}");
+        if let Some(location) = issue {
+            assert_eq!(
+                data["diagnostics"][0]["category"], "invalid_package",
+                "{data}"
+            );
+            assert_eq!(data["diagnostics"][0]["location"], location, "{data}");
+        }
+    }
+}
+
+// Keep the reviewed projects opaque. Only change the main content type
+// for templates and the slide show. No Office process opens these files.
+fn macro_variant(source: &[u8], from: &str, to: &str) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut input = zip::ZipArchive::new(Cursor::new(source)).unwrap();
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..input.len() {
+        let file = input.by_index(index).unwrap();
+        if file.name().unwrap() != "[Content_Types].xml" {
+            output.raw_copy_file(file).unwrap();
+            continue;
+        }
+        let xml = std::io::read_to_string(file).unwrap();
+        assert_eq!(xml.matches(from).count(), 1);
+        output
+            .start_file(
+                "[Content_Types].xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        output.write_all(xml.replace(from, to).as_bytes()).unwrap();
+    }
+    output.finish().unwrap().into_inner()
+}
+
+async fn verify_vba_uploads(
+    server: &TestServer,
+    token: &str,
+    folder: &std::path::Path,
+) -> serde_json::Value {
+    use sha2::{Digest, Sha256};
+    let mut evidence = serde_json::json!({});
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../export/tests/fixtures/vba");
+    for (source, normal, part, from, variants) in [
+        (
+            "docm",
+            "docx",
+            "word/vbaProject.bin",
+            "document.macroEnabled",
+            &[("dotm", "template.macroEnabledTemplate")][..],
+        ),
+        (
+            "xlsm",
+            "xlsx",
+            "xl/vbaProject.bin",
+            "sheet.macroEnabled",
+            &[("xltm", "template.macroEnabled")][..],
+        ),
+        (
+            "pptm",
+            "pptx",
+            "ppt/vbaProject.bin",
+            "presentation.macroEnabled",
+            &[
+                ("potm", "template.macroEnabled"),
+                ("ppsm", "slideshow.macroEnabled"),
+            ][..],
+        ),
+    ] {
+        let original = std::fs::read(dir.join(format!("SimpleMacro.{source}.bin"))).unwrap();
+        for (ext, to) in std::iter::once((source, from)).chain(variants.iter().copied()) {
+            let bytes = if ext == source {
+                original.clone()
+            } else {
+                macro_variant(&original, from, to)
+            };
+            let name = format!("SimpleMacro.{ext}");
+            std::fs::write(folder.join(format!("{name}.bin")), &bytes).unwrap();
+            let mut row = serde_json::json!({"sha256":format!("{:x}", Sha256::digest(&bytes))});
+            for (key, filename) in [
+                ("original", name.clone()),
+                ("renamed", format!("renamed-{ext}.{normal}")),
+            ] {
+                let data = upload_and_check_original(
+                    server,
+                    token,
+                    &filename,
+                    "application/octet-stream",
+                    &bytes,
+                )
+                .await;
+                assert!(data["document_id"].is_null(), "{data}");
+                let reason = &data["diagnostics"][0];
+                assert_eq!(reason["category"], "unsupported", "{data}");
+                if key == "original" {
+                    assert_eq!(reason["part"], ext);
+                    assert_eq!(reason["location"], "format");
+                } else {
+                    assert_eq!(reason["part"], part, "{data}");
+                    assert!(
+                        reason["location"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("ZIP entry "),
+                        "{data}"
+                    );
+                }
+                row[key] = reason.clone();
+            }
+            evidence[name] = row;
+        }
+    }
+    evidence
+}
+
+#[tokio::test]
+#[ignore = "requires LibreOffice variants in SYNTRA_OFFICE_OUTPUT"]
+async fn libreoffice_variants_retain_verified_originals() {
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let folder = std::path::PathBuf::from(std::env::var_os("SYNTRA_OFFICE_OUTPUT").unwrap());
+    let variants = folder.join("variants");
+    let output = variants.join("uploads.json");
+    fs::write(&output, r#"{"result":"incomplete"}"#).unwrap();
+    let sources = fs::read(variants.join("sources.json")).unwrap();
+    let report: Value = serde_json::from_slice(&sources).unwrap();
+    let digest = |data: &[u8]| format!("{:x}", Sha256::digest(data));
+    assert_eq!(report["result"], "passed");
+    assert_eq!(
+        report["generator_sha256"],
+        digest(include_bytes!("../../../e2e/tests/office_variants.py"))
+    );
+    let server = TestServer::new().await;
+    let (token, _) = server
+        .register(
+            "variantfiles",
+            "variantfiles@maintenance.test",
+            "Password!12345",
+        )
+        .await;
+    let mut evidence =
+        json!({"result":"incomplete", "sources_sha256":digest(&sources), "samples": {}});
+    let native_extensions = NATIVE_ENCRYPTED.map(|(name, format)| (name, [format.extension()]));
+    for (source, extensions, native) in [
+        ("binary.xlsb", &["xlsb"][..]),
+        (
+            "sections.docx",
+            &["doc", "dot", "odt", "docx", "dotx", "docm"][..],
+        ),
+        (
+            "imported-standard.xlsx",
+            &["xls", "xlt", "ods", "xlsx", "xltx", "xlsm"][..],
+        ),
+        (
+            "imported-standard.pptx",
+            &["ppt", "pot", "pps", "odp", "pptx", "potx", "ppsx", "pptm"][..],
+        ),
+    ]
+    .into_iter()
+    .map(|(source, extensions)| (source, extensions, false))
+    .chain(
+        native_extensions
+            .iter()
+            .map(|(name, ext)| (*name, ext.as_slice(), true)),
+    ) {
+        let hash = if native {
+            digest(&encrypted_fixture(source))
+        } else if source == "binary.xlsb" {
+            digest(include_bytes!("../../export/tests/fixtures/binary.xlsb"))
+        } else {
+            digest(&fs::read(folder.join(source)).unwrap())
+        };
+        for &ext in extensions {
+            let name = if native {
+                source.to_owned()
+            } else {
+                format!("sample.{ext}")
+            };
+            let item = &report["samples"][&name];
+            let bytes = fs::read(variants.join(&name)).unwrap();
+            assert_eq!(item["sha256"], digest(&bytes));
+            assert_eq!(item["source"], source);
+            assert_eq!(item["source_sha256"], hash);
+            let normal = if ext == "xlsb" {
+                assert_eq!(item["sha256"], hash);
+                "xlsx"
+            } else {
+                source.rsplit_once('.').unwrap().1
+            };
+            let encrypted = normal == ext;
+            assert_eq!(item["encrypted"], encrypted);
+            let data = upload_and_check_original(
+                &server,
+                &token,
+                &name,
+                "application/octet-stream",
+                &bytes,
+            )
+            .await;
+            assert!(data["document_id"].is_null(), "{name}");
+            let diagnostic = &data["diagnostics"][0];
+            assert_eq!(diagnostic["category"], "unsupported", "{data}");
+            assert_eq!(
+                diagnostic["location"],
+                if encrypted { "container" } else { "format" },
+                "{name}"
+            );
+            evidence["samples"][&name] = json!({"sha256":item["sha256"],"diagnostic":diagnostic});
+            if native || (!encrypted && !ext.starts_with("od")) {
+                let renamed_ext = if native {
+                    assert_eq!(item["sha256"], hash);
+                    if ext == "docx" { "xlsx" } else { "docx" }
+                } else {
+                    normal
+                };
+                let legacy = matches!(ext, "doc" | "dot" | "xls" | "xlt" | "ppt" | "pot" | "pps");
+                assert_eq!(item["main_type"].is_string(), !legacy && !native);
+                if legacy {
+                    assert_eq!(item["detected"], item["filter"]);
+                }
+                let renamed = upload_and_check_original(
+                    &server,
+                    &token,
+                    &format!("renamed-{ext}.{renamed_ext}"),
+                    "application/octet-stream",
+                    &bytes,
+                )
+                .await;
+                assert!(renamed["document_id"].is_null(), "{renamed}");
+                let reason = &renamed["diagnostics"][0];
+                assert_eq!(reason["category"], "unsupported", "{renamed}");
+                if legacy || native {
+                    assert_eq!(reason["part"], "/", "{renamed}");
+                    assert_eq!(reason["location"], "container", "{renamed}");
+                } else {
+                    assert_eq!(reason["part"], "[Content_Types].xml", "{renamed}");
+                    if ext == "xlsb" {
+                        assert_eq!(reason["location"], "/xl/workbook.bin", "{renamed}");
+                    }
+                }
+                evidence["samples"][name]["renamed"] = reason.clone();
+            }
+            fs::write(&output, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
+        }
+    }
+    assert_eq!(
+        report["samples"].as_object().unwrap().len(),
+        evidence["samples"].as_object().unwrap().len()
+    );
+    evidence["vba"] = verify_vba_uploads(&server, &token, &variants).await;
+    for ext in ["docx", "xlsx", "pptx"] {
+        let name = format!("linked.{ext}");
+        let bytes = fs::read(variants.join(&name)).unwrap();
+        let data =
+            upload_and_check_original(&server, &token, &name, "application/octet-stream", &bytes)
+                .await;
+        assert!(data["document_id"].is_string(), "{data}");
+        evidence["linked"][ext] =
+            json!({"sha256":digest(&bytes), "diagnostics":data["diagnostics"]});
+    }
+    evidence["result"] = json!("passed");
+    fs::write(output, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
 }

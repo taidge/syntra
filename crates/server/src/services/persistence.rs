@@ -474,7 +474,11 @@ pub async fn stage_blob(
             handed_off: false,
         };
         if let Err(error) = storage
-            .write_file(&staged.path, data.as_slice(), "application/octet-stream")
+            .write_blob(
+                &staged.path,
+                super::storage::BlobData::Shared(data),
+                "application/octet-stream",
+            )
             .await
         {
             // The write gate returns RateLimit before object I/O. Rejecting
@@ -498,15 +502,18 @@ where
     R: Send + 'static,
     F: FnOnce(&mut SqliteConnection) -> Result<R, AppError> + Send + 'static,
 {
-    commit_blob_observed(db, candidate, callback, |_| {}).await
+    // Generic callbacks can pause before starting a transaction. They must
+    // not own the short-write queue while waiting for unrelated work.
+    db.run(blob_commit_job(db, candidate, callback, |_| {}))
+        .await
 }
 
-async fn commit_blob_observed<R, F, Notify>(
+fn blob_commit_job<R, F, Notify>(
     db: &DbPool,
     candidate: String,
     callback: F,
     notify: Notify,
-) -> Result<R, AppError>
+) -> impl FnOnce(&mut SqliteConnection) -> Result<R, AppError> + Send + 'static
 where
     R: Send + 'static,
     F: FnOnce(&mut SqliteConnection) -> Result<R, AppError> + Send + 'static,
@@ -521,7 +528,7 @@ where
         }
         queue_unreferenced_candidate(cleanup_db, candidate).await;
     });
-    db.run(move |conn| {
+    move |conn| {
         // Callers own their IMMEDIATE transaction. The BEFORE-reference
         // triggers also fence a GC claim occurring after this preflight.
         let result = super::maintenance::prepare_attachment(conn, &attachment_candidate)
@@ -531,8 +538,7 @@ where
             notify(committed);
         }
         result
-    })
-    .await
+    }
 }
 
 /// Coalesce post-commit hints into at most one process-local worker. Durable
@@ -639,8 +645,7 @@ async fn drain_storage_gc_page_observed(
         let limit = (100 - visited).min(16) as i64;
         let excluded = failed.clone();
         observation.phase(GcPhase::Claim);
-        let claim_observation = observation.clone();
-        let (selected, claims) = db
+        let paths = db
             .run(move |conn| {
                 let now = Utc::now().timestamp();
                 let paths = diesel::sql_query(SELECT_STORAGE_GC_PATHS_SQL)
@@ -652,12 +657,19 @@ async fn drain_storage_gc_page_observed(
                     .filter(|entry| !excluded.contains(&entry.path))
                     .take(limit as usize)
                     .collect::<Vec<_>>();
-                let selected = paths.len();
-                claim_observation.selected(selected);
-                if paths.is_empty() {
-                    return Ok::<_, AppError>((0, Vec::new()));
-                }
-                let claims = observed_immediate_transaction::<_, AppError>(
+                Ok::<_, AppError>(paths)
+            })
+            .await?;
+        observation.selected(paths.len());
+        if paths.is_empty() {
+            break;
+        }
+        visited += paths.len();
+        // Only the transaction claims ownership. The earlier candidate list
+        // is advisory and each path is rechecked under the write lock.
+        let claims = db
+            .run_write(move |conn| {
+                observed_immediate_transaction::<_, AppError>(
                     conn,
                     TransactionStage::GcClaim,
                     |conn| {
@@ -673,15 +685,10 @@ async fn drain_storage_gc_page_observed(
                         }
                         Ok(claims)
                     },
-                )?;
-                claim_observation.claimed(claims.len());
-                Ok((selected, claims))
+                )
             })
             .await?;
-        if selected == 0 {
-            break;
-        }
-        visited += selected;
+        observation.claimed(claims.len());
         observation.phase(GcPhase::Unlink);
         let completed = futures_util::stream::iter(claims)
             .map(|(path, token)| {
@@ -709,7 +716,7 @@ async fn drain_storage_gc_page_observed(
         }
         observation.phase(GcPhase::Finalize);
         let finalize_observation = observation.clone();
-        let (error, failed_paths) = db.run(move |conn| {
+        let (error, failed_paths) = db.run_write(move |conn| {
           let result = observed_immediate_transaction::<_, AppError>(conn, TransactionStage::GcFinalize, |conn| {
             let mut first_error = None;
             let mut failed_paths = Vec::new();
@@ -1249,20 +1256,26 @@ async fn commit_document_inner(
         .owner_id
         .parse()
         .map_err(|_| AppError::Internal("Invalid file owner".into()))?;
+    let started = std::time::Instant::now();
     let new_path = storage
         .save_file(
             &owner,
             &format!("{}.syntra.json", original.id),
             content.as_bytes(),
         )
-        .await?;
+        .await;
+    crate::middleware::request_observability::observe_statement(|observation, _| {
+        observation.document_write_us.fetch_add(
+            started.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    });
+    let new_path = new_path?;
     let committed_path = new_path.clone();
     let runtime = tokio::runtime::Handle::current();
     let event_db = db.clone();
-    let actor = user.clone();
-    let document = id.clone();
     let write = move |conn: &mut SqliteConnection| {
-        observed_immediate_transaction::<_, AppError>(
+        let (version, deliveries) = observed_immediate_transaction::<_, AppError>(
             conn,
             TransactionStage::DocumentMetadata,
             |conn| {
@@ -1278,7 +1291,7 @@ async fn commit_document_inner(
                         check_operation_receipt(conn, &id, &user, client, *counter, hash)?
                 {
                     enqueue_gc(conn, &committed_path)?;
-                    return Ok((version, false));
+                    return Ok((version, Vec::new()));
                 }
 
                 if current.doc_type != kind.as_str() || current.version != expected_version {
@@ -1376,7 +1389,7 @@ async fn commit_document_inner(
                     .bind::<Text, _>(op_id).bind::<Text, _>(&id).bind::<Text, _>(&client).bind::<BigInt, _>(counter)
                     .bind::<Text, _>(&user).bind::<Text, _>(hash).bind::<Integer, _>(next).execute(conn)?;
                     diesel::sql_query("INSERT INTO operation_clients(document_id, client_id, user_id, max_counter) VALUES (?, ?, ?, ?) ON CONFLICT(document_id, client_id) DO UPDATE SET max_counter = excluded.max_counter")
-                    .bind::<Text, _>(&id).bind::<Text, _>(client).bind::<Text, _>(user).bind::<BigInt, _>(counter).execute(conn)?;
+                    .bind::<Text, _>(&id).bind::<Text, _>(client).bind::<Text, _>(&user).bind::<BigInt, _>(counter).execute(conn)?;
                     diesel::sql_query("DELETE FROM operation_receipts WHERE document_id = ? AND id IN (SELECT id FROM operation_receipts WHERE document_id = ? ORDER BY version DESC LIMIT -1 OFFSET 2048)")
                     .bind::<Text, _>(&id).bind::<Text, _>(&id).execute(conn)?;
                     // Audit retention belongs to this same IMMEDIATE transaction.
@@ -1394,28 +1407,27 @@ async fn commit_document_inner(
                         ));
                     }
                 }
-                Ok((next, true))
+                let deliveries = super::WebhookService::enqueue(
+                    conn,
+                    "document.updated",
+                    &serde_json::json!({"id":id, "version":next, "actor_id":user, "source":source}),
+                )?;
+                Ok((next, deliveries))
             },
-        )
+        )?;
+        // The worker observes the actual commit even if the caller timed out.
+        super::WebhookService::dispatch(&runtime, &event_db, deliveries);
+        Ok(version)
     };
-    let commit = commit_blob_observed(db, new_path, write, move |(version, fresh)| {
-        if *fresh {
-            let version = *version;
-            runtime.spawn(async move {
-                let payload = serde_json::json!({
-                    "id":document, "version":version, "actor_id":actor, "source":source
-                });
-                super::WebhookService::fire_event(&event_db, "document.updated", &payload).await;
-            });
-        }
+    let commit = db.run_write(blob_commit_job(db, new_path, write, move |version| {
         if let Some(committed) = committed {
             // Notify after the transaction completes even if its async caller timed out.
             let _ = committed.send(*version);
         }
-    });
+    }));
     let result = with_database_stage("document_metadata_commit", commit).await;
     request_gc(db, storage);
-    result.map(|(version, _)| version)
+    result
 }
 
 pub async fn acquire_file_lock(
@@ -1569,15 +1581,19 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    async fn gc_selection_database() -> DbPool {
-        let db = DbPool::with_timeouts(
-            ":memory:",
+    fn test_pool(url: &str, operation_seconds: u64) -> DbPool {
+        DbPool::with_timeouts(
+            url,
             1,
             Duration::from_secs(3),
-            Duration::from_secs(15),
+            Duration::from_secs(operation_seconds),
             Duration::from_secs(3),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn gc_selection_database() -> DbPool {
+        let db = test_pool(":memory:", 15);
         db.run_startup_migrations(|conn| {
             crate::migrations::run(conn)?;
             Ok(())
@@ -1745,30 +1761,29 @@ mod tests {
     async fn commit_notification_reports_durable_success_after_the_caller_times_out() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("late-commit.db");
-        let db = DbPool::with_timeouts(
-            path.to_str().unwrap(),
-            1,
-            Duration::from_secs(3),
-            Duration::from_secs(1),
-            Duration::from_secs(3),
-        )
-        .unwrap();
+        // Only the deliberately blocked commit should use the short deadline.
+        // Run real migrations under the same budget as the other fixtures.
+        let url = path.to_str().unwrap();
+        let setup = test_pool(url, 15);
         let candidate = "candidate";
-        db.run_startup_migrations(move |conn| {
-            crate::migrations::run(conn)?;
-            diesel::sql_query("CREATE TABLE commit_fixture(version INTEGER NOT NULL)")
-                .execute(conn)?;
-            super::super::maintenance::prepare_attachment(conn, candidate)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+        setup
+            .run_startup_migrations(move |conn| {
+                crate::migrations::run(conn)?;
+                diesel::sql_query("CREATE TABLE commit_fixture(version INTEGER NOT NULL)")
+                    .execute(conn)?;
+                super::super::maintenance::prepare_attachment(conn, candidate)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
 
+        drop(setup);
+        let db = test_pool(url, 1);
         let (entered, started) = oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let (notify, mut completion) = oneshot::channel();
         let commit = tokio::spawn(async move {
-            commit_blob_observed(
+            db.run_write(blob_commit_job(
                 &db,
                 candidate.to_owned(),
                 move |conn| {
@@ -1783,7 +1798,7 @@ mod tests {
                 move |version| {
                     notify.send(*version).unwrap();
                 },
-            )
+            ))
             .await
         });
         tokio::time::timeout(Duration::from_secs(5), started)

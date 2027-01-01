@@ -5,6 +5,71 @@ use syntra_export::{
     pdf::document_to_print_html,
 };
 
+mod support;
+
+#[test]
+fn preferred_width_is_independent_of_the_grid_and_historical_properties() {
+    use syntra_doc_engine::writer::table::{Layout, Sizing, Width};
+    let source = include_bytes!("fixtures/render-audit.docx");
+    let old = r#"<w:tblW w:type="auto" w:w="0"/>"#;
+    for (kind, value, expected, css) in [
+        ("dxa", "3in", Width::Twips(4320), "216pt"),
+        ("pct", "62.5%", Width::Percent50(3125), "62.5%"),
+        ("pct", "2450", Width::Percent50(2450), "49%"),
+        ("nil", "0", Width::Nil, "630."),
+        ("auto", "0", Width::Auto, "630."),
+    ] {
+        let bytes = support::change(
+            source,
+            old,
+            &format!(r#"<w:tblW w:type="{kind}" w:w="{value}"/>"#),
+        );
+        let bytes = support::change(
+            &bytes,
+            r#"<w:tblLayout w:type="fixed"/>"#,
+            r#"<w:tblLayout w:type="autofit"/><w:tblPrChange w:id="7" w:author="A"><w:tblPr><w:tblW w:w="1200" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr></w:tblPrChange>"#,
+        );
+        let document = docx_to_writer(&bytes).unwrap();
+        let reopened = docx_to_writer(&writer_to_docx(&document).unwrap()).unwrap();
+        for doc in [&document, &reopened] {
+            let table = doc
+                .body
+                .iter()
+                .find_map(|block| match block {
+                    Block::Table(table) => Some(table),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                table.sizing,
+                Sizing {
+                    width: Some(expected),
+                    layout: Some(Layout::Autofit)
+                }
+            );
+            assert_eq!(table.column_widths, [3154. / 15.; 3]);
+            let mut html = String::new();
+            syntra_print::writer_table_html(table, &mut html, |_, _| Ok::<_, ()>(())).unwrap();
+            assert!(html.contains(&format!("width:{css}")), "{kind}: {html}");
+            assert!(html.contains("table-layout:auto"));
+        }
+    }
+    for (kind, value) in [
+        ("pct", "3e5%"),
+        ("pct", "-1"),
+        ("dxa", "-4pt"),
+        ("dxa", "NaN"),
+        ("px", "99"),
+    ] {
+        let bytes = support::change(
+            source,
+            old,
+            &format!(r#"<w:tblW w:type="{kind}" w:w="{value}"/>"#),
+        );
+        assert!(docx_to_writer(&bytes).is_err(), "{value}");
+    }
+}
+
 fn fixture() -> WriterDocument {
     docx_to_writer(include_bytes!("fixtures/render-audit.docx")).unwrap()
 }
@@ -18,6 +83,10 @@ fn check_layout(document: &WriterDocument) {
             _ => None,
         })
         .unwrap();
+    assert_eq!(
+        table.sizing.layout,
+        Some(syntra_doc_engine::writer::table::Layout::Fixed)
+    );
     assert_eq!(table.column_widths.len(), 3);
     assert!(table.column_widths.iter().all(|width| *width > 0.));
     assert_eq!(table.rows[0].cells.len(), 1);
@@ -42,28 +111,43 @@ fn check_layout(document: &WriterDocument) {
         .body
         .iter()
         .find_map(|block| match block {
-            Block::Image(image) => Some(image),
+            Block::Paragraph(p) => p
+                .runs
+                .iter()
+                .find_map(|r| r.picture.as_ref().map(|p| &p.image)),
             _ => None,
         })
         .unwrap();
     assert_eq!(image.alignment, Alignment::Center);
     assert!((image.width.unwrap() - 460.8).abs() < 0.1);
-    assert!(
-        document
-            .professional
-            .header
-            .contains("Office rendering audit")
-    );
-    assert!(document.professional.footer.contains("Synthetic fixture"));
+    use syntra_doc_engine::writer::{FieldRun, PageField};
+    let first = &document.professional.first_section;
+    let header = first.header.as_ref().unwrap();
+    let footer = first.footer.as_ref().unwrap();
+    let literal = |line: &syntra_doc_engine::writer::RunningText| {
+        line.paragraphs[0]
+            .runs
+            .iter()
+            .filter_map(|r| match &r.value {
+                FieldRun::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    assert!(literal(header).contains("Office rendering audit"));
+    assert!(literal(footer).contains("Synthetic fixture"));
+    assert_eq!(header.paragraphs[0].format.alignment, Some(Alignment::Left));
     assert_eq!(
-        document.professional.header_alignment,
-        Some(Alignment::Left)
-    );
-    assert_eq!(
-        document.professional.footer_alignment,
+        footer.paragraphs[0].format.alignment,
         Some(Alignment::Right)
     );
-    assert!(document.professional.page_numbers);
+    assert!(footer.paragraphs[0].runs.iter().any(|r| matches!(
+        &r.value,
+        FieldRun::Field {
+            kind: PageField::Page,
+            ..
+        }
+    )));
     let list = document
         .body
         .iter()
@@ -79,7 +163,7 @@ fn check_layout(document: &WriterDocument) {
     assert_eq!(layout.spacing.after, 6.);
     assert!((layout.spacing.line_height - 1.2).abs() < 0.001);
     assert_eq!(layout.format.contextual_spacing, Some(true));
-    assert_eq!(layout.format.left_indent_pt, Some(18.));
+    assert_eq!(layout.format.start_indent_pt, Some(18.));
     assert_eq!(layout.format.first_line_indent_pt, Some(-18.));
     assert_eq!(layout.format.numbering_label.as_deref(), Some("1."));
     assert_eq!(layout.label_font_family.as_deref(), Some("Times New Roman"));
@@ -177,11 +261,14 @@ fn printable_html_contains_the_imported_layout_including_page_furniture() {
             .html
             .contains("<div class=\"writer-page-break\"></div>")
     );
-    assert!(
-        printable
-            .html
-            .contains("<figure style=\"text-align:center\"")
-    );
+    let paragraph = printable
+        .html
+        .split("</p>")
+        .find(|p| p.contains("<img "))
+        .unwrap();
+    assert!(paragraph.contains("text-align:center"));
+    assert!(paragraph.contains("width:460.8px;"));
+    assert!(paragraph.contains("vertical-align:baseline"));
     assert!(
         printable
             .html
@@ -193,11 +280,7 @@ fn printable_html_contains_the_imported_layout_including_page_furniture() {
     assert!(printable.html.contains("Times New Roman"));
     assert!(printable.html.contains("padding-left:0;margin:0"));
     assert!(printable.html.contains("text-indent:-18pt"));
-    assert!(
-        printable
-            .html
-            .contains("display:inline-block;text-indent:0;width:18pt")
-    );
+    assert!(printable.html.contains("--advance:max(18pt,"));
     assert!(
         printable
             .html
@@ -219,7 +302,6 @@ fn office_line_boxes_keep_superscript_and_subscript_run_semantics() {
     document.body = vec![Block::Paragraph(syntra_doc_engine::writer::Paragraph {
         id: uuid::Uuid::new_v4(),
         alignment: Alignment::Left,
-        indent_level: 0,
         spacing: Default::default(),
         runs: vec![
             syntra_doc_engine::writer::TextRun {
@@ -278,9 +360,13 @@ fn default_header_and_footer_follow_relationships_after_part_rename() {
         out.write_all(&data).unwrap();
     }
     let document = docx_to_writer(&out.finish().unwrap().into_inner()).unwrap();
-    assert_eq!(document.metadata.import_warnings.len(), 1);
-    check_layout(&document);
-    check_layout(&docx_to_writer(&writer_to_docx(&document).unwrap()).unwrap());
+    let reopened = docx_to_writer(&writer_to_docx(&document).unwrap()).unwrap();
+    for copy in [&document, &reopened] {
+        assert!(copy.metadata.import_diagnostics.is_empty());
+        let first = &copy.professional.first_section;
+        assert_eq!(first.first_header, first.header);
+        check_layout(copy);
+    }
 }
 
 #[test]

@@ -3,14 +3,15 @@
 use super::render_error;
 use std::sync::{Arc, LazyLock};
 
+use crate::database::RunQueryDsl;
 use crate::database::models::{
     DocumentType, File, FileVersion, NewDocument, NewFile, NewFileVersion,
 };
 use crate::database::schema::{documents::dsl as d, file_versions::dsl as fv, files::dsl as f};
+use crate::database::telemetry::{self, TransactionStage};
 use crate::error::AppError;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::{OptionalExtension, RunQueryDsl};
 use salvo::prelude::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,7 +21,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::handlers::access::load_accessible_file;
-use crate::middleware::auth::{AuthenticatedCredential, get_credential, get_user_id};
+use crate::middleware::auth::{get_credential, get_user_id};
+use crate::middleware::request_observability::{current_request_id, with_database_stage};
 use crate::services::persistence;
 use crate::state::AppState;
 
@@ -95,10 +97,11 @@ fn expected_etag(value: Option<&str>) -> Result<String, AppError> {
 async fn inspect(
     bytes: Arc<Vec<u8>>,
     permit: Arc<OwnedSemaphorePermit>,
-) -> Result<PdfInfo, AppError> {
+) -> Result<(PdfInfo, String), AppError> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        syntra_export::pdf_import::validate_pdf(&bytes).map_err(AppError::Validation)
+        let info = syntra_export::pdf_import::validate_pdf(&bytes).map_err(AppError::Validation)?;
+        Ok((info, etag(&bytes)))
     })
     .await
     .map_err(|_| AppError::Validation("PDF could not be processed".into()))?
@@ -183,20 +186,20 @@ pub async fn get_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
             (file.path.clone(), file.size, latest.unwrap_or(0))
         };
         let bytes = source_bytes(&state, &path, size).await?;
-        let info = inspect(bytes.clone(), permit).await?;
+        let (info, tag) = inspect(bytes.clone(), permit).await?;
         let can_edit = !info.encrypted && source(&state, &id, &actor, "editor").await.is_ok();
-        Ok::<_, AppError>((bytes, info, can_edit, version_number))
+        Ok::<_, AppError>((bytes, info, tag, can_edit, version_number))
     }
     .await;
     match result {
-        Ok((bytes, info, can_edit, version)) => {
+        Ok((bytes, info, tag, can_edit, version)) => {
             res.status_code(StatusCode::OK);
             for (name, value) in [
                 ("content-type", "application/pdf".to_owned()),
                 ("content-disposition", "inline".to_owned()),
                 ("cache-control", "private, no-store".to_owned()),
                 ("x-content-type-options", "nosniff".to_owned()),
-                ("etag", etag(&bytes)),
+                ("etag", tag),
                 ("x-pdf-can-edit", can_edit.to_string()),
                 ("x-pdf-encrypted", info.encrypted.to_string()),
                 ("x-pdf-version", version.to_string()),
@@ -207,151 +210,9 @@ pub async fn get_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
                 }
             }
             res.body(salvo::http::body::ResBody::Once(bytes::Bytes::from(
-                (*bytes).clone(),
+                Arc::unwrap_or_clone(bytes),
             )));
         }
-        Err(error) => render_error(res, error),
-    }
-}
-
-async fn commit_pdf(
-    state: &AppState,
-    credential: AuthenticatedCredential,
-    request_path: String,
-    request_method: salvo::http::Method,
-    original: File,
-    bytes: Arc<Vec<u8>>,
-    permit: Arc<OwnedSemaphorePermit>,
-) -> Result<serde_json::Value, AppError> {
-    let owner: Uuid = original
-        .owner_id
-        .parse()
-        .map_err(|_| AppError::Validation("Invalid file owner".into()))?;
-    let size = bytes.len() as i64;
-    let actor_for_quota = credential.user_id.clone();
-    let original_for_quota = original.clone();
-    state
-        .db
-        .run(move |conn| {
-            persistence::authorize(conn, &original_for_quota, &actor_for_quota, "editor")?;
-            persistence::check_staging_quota(conn, &original_for_quota.owner_id, size)
-        })
-        .await?;
-    let new_etag = etag(&bytes);
-    let staged = persistence::stage_blob(
-        &state.db,
-        state.storage.clone(),
-        owner,
-        original.name.clone(),
-        bytes,
-        permit.clone(),
-    )
-    .await?;
-    let committed_path = staged.path.clone();
-    let result = staged.commit(move |conn| {
-        let _permit = permit;
-        conn.immediate_transaction::<_, AppError, _>(|conn| {
-            crate::middleware::auth::validate_credential_in_transaction(conn, &credential, &request_method, &request_path)?;
-            let actor = credential.user_id;
-            let current = diesel::RunQueryDsl::first::<File>(f::files.find(&original.id), conn)?;
-            persistence::authorize(conn, &current, &actor, "editor")?;
-            persistence::check_file_lock(conn, &current.id, &actor, None)?;
-            if current.is_folder || !is_pdf(&current) { return Err(AppError::Validation("The file is no longer a PDF".into())); }
-            if current.path != original.path || current.updated_at != original.updated_at {
-                return Err(AppError::Conflict("PDF changed; reload before saving. Your local changes have not been applied.".into()));
-            }
-            let linked = diesel::RunQueryDsl::first::<i64>(d::documents.filter(d::file_id.eq(&current.id)).count(), conn)?;
-            if linked != 0 { return Err(AppError::Validation("Native document content cannot be replaced with PDF bytes".into())); }
-            let maximum = diesel::RunQueryDsl::first::<Option<i32>>(fv::file_versions.filter(fv::file_id.eq(&current.id)).select(diesel::dsl::max(fv::version_number)), conn)?;
-            let now = Utc::now().to_rfc3339();
-            if maximum.is_none() {
-                let original_version = NewFileVersion { id:Uuid::new_v4().to_string(),file_id:current.id.clone(),version_number:0,path:current.path.clone(),size:current.size,created_by:actor.clone(),created_at:current.created_at.clone() };
-                diesel::RunQueryDsl::execute(diesel::insert_into(fv::file_versions).values(&original_version),conn)?;
-            }
-            let next = maximum.unwrap_or(0).checked_add(1).ok_or_else(||AppError::Conflict("PDF version exhausted".into()))?;
-            let version = NewFileVersion { id:Uuid::new_v4().to_string(),file_id:current.id.clone(),version_number:next,path:committed_path.clone(),size,created_by:actor,created_at:now.clone() };
-            diesel::RunQueryDsl::execute(diesel::insert_into(fv::file_versions).values(&version),conn)?;
-            persistence::replace_file_quota(conn,&current.owner_id,&current.path,current.size,size)?;
-            diesel::RunQueryDsl::execute(diesel::update(f::files.find(&current.id)).set((f::path.eq(&committed_path),f::size.eq(size),f::mime_type.eq(Some("application/pdf")),f::updated_at.eq(&now))),conn)?;
-            Ok(serde_json::json!({"file_id":current.id,"etag":new_etag,"version_number":next,"size":size,"updated_at":now}))
-        })
-    }).await;
-    persistence::request_gc(&state.db, &state.storage);
-    result
-}
-
-/// PUT /files/{id}/pdf -- a bounded binary replacement, never a mutable blob overwrite.
-#[handler]
-pub async fn save_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let state = crate::require_app_state!(depot, res);
-    let result = async {
-        let credential =
-            get_credential(depot).ok_or_else(|| AppError::Auth("Not authenticated".into()))?;
-        let id = req.param::<String>("id").unwrap_or_default();
-        let original = source(&state, &id, &credential.user_id, "editor").await?;
-        let expected = expected_etag(
-            req.headers()
-                .get("if-match")
-                .and_then(|header| header.to_str().ok()),
-        )?;
-        let permit = capacity()?;
-        let current_bytes = source_bytes(&state, &original.path, original.size).await?;
-        if etag(&current_bytes) != expected {
-            return Err(AppError::Conflict(
-                "PDF changed; reload before saving. Your local changes have not been applied."
-                    .into(),
-            ));
-        }
-        drop(current_bytes);
-        if !req
-            .headers()
-            .get("content-type")
-            .and_then(|header| header.to_str().ok())
-            .is_some_and(|content_type| {
-                content_type
-                    .split(';')
-                    .next()
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/pdf"))
-            })
-        {
-            return Err(AppError::Validation(
-                "PDF saves require application/pdf content".into(),
-            ));
-        }
-        let configured_limit = state
-            .config
-            .storage
-            .max_upload_size_mb
-            .saturating_mul(1024 * 1024);
-        let bytes = Arc::new(
-            body(
-                req,
-                res,
-                &state,
-                MAX_PDF_SOURCE_BYTES.min(usize::try_from(configured_limit).unwrap_or(usize::MAX)),
-            )
-            .await?,
-        );
-        let info = inspect(bytes.clone(), permit.clone()).await?;
-        if info.encrypted {
-            return Err(AppError::Validation(
-                "Unlock the PDF before saving an edited copy".into(),
-            ));
-        }
-        commit_pdf(
-            &state,
-            credential,
-            req.uri().path().to_owned(),
-            salvo::http::Method::PUT,
-            original,
-            bytes,
-            permit,
-        )
-        .await
-    }
-    .await;
-    match result {
-        Ok(result) => res.render(Json(ApiResponse::ok(result))),
         Err(error) => render_error(res, error),
     }
 }
@@ -362,56 +223,270 @@ struct RestoreRequest {
     version_number: i32,
 }
 
-/// POST /files/{id}/pdf/restore -- restoration appends history rather than deleting it.
+async fn revision_bytes(
+    state: &AppState,
+    req: &mut Request,
+    res: &mut Response,
+    original: &File,
+    version: Option<i32>,
+) -> Result<Arc<Vec<u8>>, AppError> {
+    if let Some(number) = version {
+        let saved = fv::file_versions
+            .filter(fv::file_id.eq(&original.id))
+            .filter(fv::version_number.eq(number))
+            .first::<FileVersion>(&mut state.db.clone())
+            .await
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("PDF version not found".into()))?;
+        return source_bytes(state, &saved.path, saved.size).await;
+    }
+    if !req
+        .headers()
+        .get("content-type")
+        .and_then(|header| header.to_str().ok())
+        .is_some_and(|content_type| {
+            content_type
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/pdf"))
+        })
+    {
+        return Err(AppError::Validation(
+            "PDF saves require application/pdf content".into(),
+        ));
+    }
+    let configured_limit = state
+        .config
+        .storage
+        .max_upload_size_mb
+        .saturating_mul(1024 * 1024);
+    let limit = MAX_PDF_SOURCE_BYTES.min(usize::try_from(configured_limit).unwrap_or(usize::MAX));
+    Ok(Arc::new(body(req, res, state, limit).await?))
+}
+
+/// Both PUT /pdf and POST /pdf/restore append one immutable revision.
+/// Verify the current bytes before accepting a replacement and check the
+/// source path again in the same transaction as the new version.
 #[handler]
-pub async fn restore_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+pub async fn save_pdf(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
+    let method = req.method().clone();
+    let restore = method == salvo::http::Method::POST;
+    let started = std::time::Instant::now();
+    let request_id = current_request_id();
+    let mark = |phase: &'static str| {
+        if let Some(request_id) = request_id {
+            tracing::debug!(%request_id, restore, phase, elapsed_us = started.elapsed().as_micros() as u64, "PDF revision");
+        }
+    };
     let result = async {
+        mark("access");
         let credential =
             get_credential(depot).ok_or_else(|| AppError::Auth("Not authenticated".into()))?;
         let id = req.param::<String>("id").unwrap_or_default();
         let original = source(&state, &id, &credential.user_id, "editor").await?;
         let permit = capacity()?;
-        let payload = body(req, res, &state, 64 * 1024).await?;
-        let request: RestoreRequest = serde_json::from_slice(&payload).map_err(|error| {
-            AppError::Validation(format!("Invalid restoration request: {error}"))
-        })?;
-        let expected = expected_etag(Some(&request.expected_etag))?;
-        if request.version_number < 0 {
-            return Err(AppError::Validation(
-                "PDF version cannot be negative".into(),
-            ));
-        }
+        mark("precondition");
+        let (expected, version) = if restore {
+            let payload = body(req, res, &state, 64 * 1024).await?;
+            let request: RestoreRequest = serde_json::from_slice(&payload).map_err(|error| {
+                AppError::Validation(format!("Invalid restoration request: {error}"))
+            })?;
+            if request.version_number < 0 {
+                return Err(AppError::Validation(
+                    "PDF version cannot be negative".into(),
+                ));
+            }
+            (
+                expected_etag(Some(&request.expected_etag))?,
+                Some(request.version_number),
+            )
+        } else {
+            (
+                expected_etag(
+                    req.headers()
+                        .get("if-match")
+                        .and_then(|header| header.to_str().ok()),
+                )?,
+                None,
+            )
+        };
+
+        mark("read");
         let current = source_bytes(&state, &original.path, original.size).await?;
-        if etag(&current) != expected {
+        mark("compare");
+        let hash_permit = permit.clone();
+        let matches = tokio::task::spawn_blocking(move || {
+            let _permit = hash_permit;
+            etag(&current) == expected
+        })
+        .await
+        .map_err(|_| AppError::Internal("PDF version check failed".into()))?;
+        if !matches {
             return Err(AppError::Conflict(
-                "PDF changed; reload before restoring a version".into(),
+                "PDF changed; reload before saving. Your local changes have not been applied."
+                    .into(),
             ));
         }
-        let version = fv::file_versions
-            .filter(fv::file_id.eq(&id))
-            .filter(fv::version_number.eq(request.version_number))
-            .first::<FileVersion>(&mut state.db.clone())
-            .await
-            .optional()?
-            .ok_or_else(|| AppError::NotFound("PDF version not found".into()))?;
-        let bytes = source_bytes(&state, &version.path, version.size).await?;
-        inspect(bytes.clone(), permit.clone()).await?;
-        commit_pdf(
-            &state,
-            credential,
-            req.uri().path().to_owned(),
-            salvo::http::Method::POST,
-            original,
-            bytes,
-            permit,
+
+        mark("input");
+        let bytes = revision_bytes(&state, req, res, &original, version).await?;
+        mark("inspect");
+        let (info, new_etag) = inspect(bytes.clone(), permit.clone()).await?;
+        if info.encrypted && !restore {
+            return Err(AppError::Validation(
+                "Unlock the PDF before saving an edited copy".into(),
+            ));
+        }
+
+        mark("quota");
+        let owner = original
+            .owner_id
+            .parse::<Uuid>()
+            .map_err(|_| AppError::Validation("Invalid file owner".into()))?;
+        let size = bytes.len() as i64;
+        let actor = credential.user_id.clone();
+        let prior = original.clone();
+        with_database_stage(
+            "pdf_preflight",
+            state.db.run(move |conn| {
+                persistence::authorize(conn, &prior, &actor, "editor")?;
+                persistence::check_staging_quota(conn, &prior.owner_id, size)
+            }),
         )
-        .await
+        .await?;
+
+        mark("stage");
+        let staged = persistence::stage_blob(
+            &state.db,
+            state.storage.clone(),
+            owner,
+            original.name.clone(),
+            bytes,
+            permit.clone(),
+        )
+        .await?;
+        mark("commit");
+        let path = req.uri().path().to_owned();
+        let revision = Revision {
+            original,
+            path: staged.path.clone(),
+            etag: new_etag,
+            size,
+        };
+        let commit = staged.commit(move |conn| {
+            let _permit = permit;
+            telemetry::immediate_transaction(conn, TransactionStage::PdfRevision, |conn| {
+                crate::middleware::auth::validate_credential_in_transaction(
+                    conn,
+                    &credential,
+                    &method,
+                    &path,
+                )?;
+                revision.commit(conn, credential.user_id)
+            })
+        });
+        let result = with_database_stage("pdf_commit", commit).await;
+        persistence::request_gc(&state.db, &state.storage);
+        result
     }
     .await;
+    mark(if result.is_ok() { "done" } else { "failed" });
     match result {
         Ok(result) => res.render(Json(ApiResponse::ok(result))),
         Err(error) => render_error(res, error),
+    }
+}
+
+struct Revision {
+    original: File,
+    path: String,
+    etag: String,
+    size: i64,
+}
+
+impl Revision {
+    fn commit(
+        self,
+        conn: &mut SqliteConnection,
+        actor: String,
+    ) -> Result<serde_json::Value, AppError> {
+        let Self {
+            original,
+            path,
+            etag,
+            size,
+        } = self;
+        let current = diesel::RunQueryDsl::first::<File>(f::files.find(&original.id), conn)?;
+        persistence::authorize(conn, &current, &actor, "editor")?;
+        persistence::check_file_lock(conn, &current.id, &actor, None)?;
+        if current.is_folder || !is_pdf(&current) {
+            return Err(AppError::Validation("The file is no longer a PDF".into()));
+        }
+        if current.path != original.path || current.updated_at != original.updated_at {
+            return Err(AppError::Conflict(
+                "PDF changed; reload before saving. Your local changes have not been applied."
+                    .into(),
+            ));
+        }
+        let linked = diesel::RunQueryDsl::first::<i64>(
+            d::documents.filter(d::file_id.eq(&current.id)).count(),
+            conn,
+        )?;
+        if linked != 0 {
+            return Err(AppError::Validation(
+                "Native document content cannot be replaced with PDF bytes".into(),
+            ));
+        }
+        let maximum = diesel::RunQueryDsl::first::<Option<i32>>(
+            fv::file_versions
+                .filter(fv::file_id.eq(&current.id))
+                .select(diesel::dsl::max(fv::version_number)),
+            conn,
+        )?;
+        let now = Utc::now().to_rfc3339();
+        let mut append = |number, path: &str, size, created: &str| {
+            let version = NewFileVersion {
+                id: Uuid::new_v4().to_string(),
+                file_id: current.id.clone(),
+                version_number: number,
+                path: path.to_owned(),
+                size,
+                created_by: actor.clone(),
+                created_at: created.to_owned(),
+            };
+            diesel::RunQueryDsl::execute(
+                diesel::insert_into(fv::file_versions).values(&version),
+                conn,
+            )
+        };
+        if maximum.is_none() {
+            append(0, &current.path, current.size, &current.created_at)?;
+        }
+        let next = maximum
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| AppError::Conflict("PDF version exhausted".into()))?;
+        append(next, &path, size, &now)?;
+        persistence::replace_file_quota(
+            conn,
+            &current.owner_id,
+            &current.path,
+            current.size,
+            size,
+        )?;
+        diesel::RunQueryDsl::execute(
+            diesel::update(f::files.find(&current.id)).set((
+                f::path.eq(&path),
+                f::size.eq(size),
+                f::mime_type.eq(Some("application/pdf")),
+                f::updated_at.eq(&now),
+            )),
+            conn,
+        )?;
+        Ok(
+            serde_json::json!({"file_id":current.id,"etag":etag,"version_number":next,"size":size,"updated_at":now}),
+        )
     }
 }
 

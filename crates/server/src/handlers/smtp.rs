@@ -1,6 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
+use diesel::OptionalExtension;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -37,13 +37,7 @@ pub async fn get_smtp(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match smtp::smtp_settings
         .first::<SmtpSettings>(&mut conn)
@@ -108,13 +102,7 @@ pub async fn update_smtp(req: &mut Request, depot: &mut Depot, res: &mut Respons
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now().to_rfc3339();
 
@@ -172,13 +160,7 @@ pub async fn test_smtp(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify that SMTP settings exist before attempting a test.
     let settings = match smtp::smtp_settings

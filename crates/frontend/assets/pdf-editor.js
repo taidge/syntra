@@ -20,7 +20,7 @@ function stylesheet(href) {
   link.rel = 'stylesheet'; link.href = href; document.head.append(link);
 }
 function equalBytes(left, right) {
-  return left?.length === right?.length && left.every((value, index) => value === right[index]);
+  return left === right || (left?.length === right?.length && left.every((value, index) => value === right[index]));
 }
 async function matchesFontStream(stream, expected, writer) {
   const encoded = stream.getContents?.();
@@ -276,41 +276,68 @@ async function loadCurrent(editor) {
     editor.etag = response.headers.get('ETag');
     editor.canEdit = response.headers.get('X-Pdf-Can-Edit') === 'true';
     editor.encrypted = response.headers.get('X-Pdf-Encrypted') === 'true';
-    editor.savedBytes = bytes; editor.bytes = bytes; editor.dirty = false;
-    await loadDocument(editor, bytes, 0);
-    showMessage(editor, '');
+    editor.savedBytes = bytes;
+    await loadDocument(editor, { bytes, page: 0 });
   } finally { setBusy(editor, false); }
 }
-async function loadDocument(editor, bytes, page) {
-  editor.searchSerial++; editor.matches = []; editor.matchIndex = -1;
-  editor.renderSerial++; editor.renderTask?.cancel(); editor.textLayer?.cancel();
-  const previous = editor.loading;
-  editor.protected = !!editor.encrypted;
+async function loadDocument(editor, { bytes, page }, source) {
+  if (editor.destroyed) return;
+  // The editor owns a single worker. Loading tasks own only their document.
+  editor.worker ??= new editor.libs.reader.PDFWorker();
   const task = editor.libs.reader.getDocument({
+    worker: editor.worker,
     data: bytes.slice(), isEvalSupported: false, enableScripting: false, enableXfa: false,
     cMapUrl: `${VENDOR}cmaps/`, cMapPacked: true,
     standardFontDataUrl: `${VENDOR}standard_fonts/`, wasmUrl: `${VENDOR}wasm/`,
     disableAutoFetch: true, canvasMaxAreaInBytes: 64 * 1024 * 1024,
   });
   editor.pendingLoading = task;
+  let protectedFile = editor.encrypted;
   task.onPassword = (updatePassword, reason) => {
     if (editor.destroyed) return;
-    editor.protected = true; editor.unlock = updatePassword;
+    protectedFile = true; editor.unlock = updatePassword;
     editor.root.querySelector('.pdf-password-form').hidden = false;
     editor.root.querySelector('.pdf-password-status').textContent = reason === 2 ? 'Incorrect password. Try again.' : '';
     editor.root.querySelector('.pdf-password').focus();
   };
-  const next = await task.promise;
-  if (editor.destroyed) { await task.destroy(); return; }
-  if (next.numPages > 500) { await task.destroy(); throw new Error('This PDF exceeds the 500-page reader limit. Download the original instead.'); }
-  editor.pdf = next;
-  editor.loading = task; editor.pendingLoading = null;
-  await previous?.destroy();
-  editor.current = Math.max(0, Math.min(page, editor.pdf.numPages - 1));
+  let next;
+  try {
+    next = await task.promise;
+    if (editor.destroyed) return;
+    if (next.numPages > 500) throw new Error('This PDF exceeds the 500-page reader limit. Download the original instead.');
+  } catch (error) {
+    if (!editor.destroyed) await task.destroy().catch(() => {});
+    throw error;
+  } finally {
+    editor.pendingLoading = null;
+  }
+
+  // Parsing can fail without changing the open file. Once it succeeds, commit
+  // bytes, cursor and history together, before any asynchronous preview work.
+  const previous = editor.loading;
+  if (previous) {
+    const target = source === editor.undo ? editor.redo : editor.undo;
+    if (source) source.pop();
+    else editor.redo.length = 0;
+    target.push({ bytes: editor.bytes, page: editor.current });
+    trimHistory(target);
+  }
+  clearTimeout(editor.resizeTimer);
+  editor.searchSerial++; editor.matches = []; editor.matchIndex = -1;
+  editor.renderSerial++; editor.renderTask?.cancel(); editor.textLayer?.cancel();
+  editor.pdf = next; editor.loading = task; editor.protected = protectedFile;
+  editor.bytes = bytes; editor.dirty = !equalBytes(bytes, editor.savedBytes);
+  editor.current = Math.max(0, Math.min(page, next.numPages - 1));
+  editor.tool = 'select';
   editor.root.querySelector('.pdf-password-form').hidden = true; editor.unlock = null;
+  editor.root.querySelector('.pdf-page-wrap').replaceChildren();
+  editor.root.querySelector('.pdf-find-status').textContent = '';
+  showMessage(editor, '');
   buildPages(editor);
-  await render(editor);
-  const metadata = await editor.pdf.getMetadata().catch(() => null);
+  updateControls(editor);
+  await Promise.all([render(editor), previous?.destroy().catch(() => {})]);
+  if (editor.destroyed) return;
+  const metadata = await next.getMetadata().catch(() => null);
   if (metadata?.info?.IsSignaturesPresent) showMessage(editor, 'This PDF contains digital signatures. Editing creates a new version and invalidates those signatures.');
   updateControls(editor);
 }
@@ -370,50 +397,52 @@ async function render(editor) {
   canvas.width = Math.max(1, Math.ceil(viewport.width * density)); canvas.height = Math.max(1, Math.ceil(viewport.height * density));
   canvas.style.width = `${viewport.width}px`; canvas.style.height = `${viewport.height}px`;
   const textLayer = document.createElement('div'); textLayer.className = 'textLayer';
-  const inputLayer = document.createElement('div'); inputLayer.className = 'pdf-input-layer'; inputLayer.setAttribute('aria-label', 'Place PDF annotation');
-  wrap.replaceChildren(canvas, textLayer, inputLayer);
+  wrap.replaceChildren(canvas, textLayer);
   editor.renderTask = page.render({ canvas, canvasContext: canvas.getContext('2d'), viewport, transform: [density, 0, 0, density, 0, 0] });
   try { await editor.renderTask.promise; } catch (error) { if (error.name !== 'RenderingCancelledException') throw error; }
   if (serial !== editor.renderSerial || editor.destroyed) return;
   const content = await page.getTextContent();
+  if (serial !== editor.renderSerial || editor.destroyed) return;
   editor.textLayer = new editor.libs.reader.TextLayer({ textContentSource: content, container: textLayer, viewport });
   try { await editor.textLayer.render(); }
   catch (error) { if (serial !== editor.renderSerial || editor.destroyed) return; throw error; }
   if (serial !== editor.renderSerial || editor.destroyed) return;
   if (editor.query) highlightSearch(editor);
+  // Only the current, fully rendered viewport accepts annotations.
+  const inputLayer = document.createElement('div');
+  inputLayer.className = 'pdf-input-layer';
+  inputLayer.setAttribute('aria-label', 'Place PDF annotation');
   inputLayer.addEventListener('pointerdown', event => beginAnnotation(editor, event));
+  wrap.append(inputLayer);
   updateControls(editor);
 }
 
-function trimHistory(editor) {
-  while (editor.undo.length > 12 || editor.undo.reduce((size, item) => size + item.bytes.length, 0) > HISTORY_BYTES) editor.undo.shift();
-  while (editor.redo.length > 12 || editor.redo.reduce((size, item) => size + item.bytes.length, 0) > HISTORY_BYTES) editor.redo.shift();
+function trimHistory(stack) {
+  let total = 0;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    total += stack[i].bytes.length;
+    if (stack.length - i > 12 || total > HISTORY_BYTES) {
+      stack.splice(0, i + 1);
+      break;
+    }
+  }
 }
 async function mutate(editor, change, nextPage = editor.current) {
   if (editor.busy || !editor.canEdit || editor.protected) return;
   setBusy(editor, true);
   try {
-    const before = { bytes: editor.bytes, page: editor.current };
     const document = await editor.libs.writer.PDFDocument.load(editor.bytes, { updateMetadata: false });
     await change(document);
     const bytes = await document.save();
     if (bytes.length > MAX_BYTES) throw new Error('The edited PDF exceeds 32 MB. Undo or reduce the added content.');
-    await loadDocument(editor, bytes, nextPage);
-    editor.undo.push(before); editor.redo = []; trimHistory(editor);
-    editor.bytes = bytes; editor.dirty = !equalBytes(bytes, editor.savedBytes); editor.tool = 'select';
-    showMessage(editor, '');
+    await loadDocument(editor, { bytes, page: nextPage });
   } finally { setBusy(editor, false); }
 }
-async function history(editor, undo) {
-  const source = undo ? editor.undo : editor.redo, target = undo ? editor.redo : editor.undo;
+async function history(editor, source) {
   if (editor.busy || !source.length) return;
   setBusy(editor, true);
   try {
-    const previous = source[source.length - 1];
-    const current = { bytes: editor.bytes, page: editor.current };
-    await loadDocument(editor, previous.bytes, previous.page);
-    source.pop(); target.push(current); trimHistory(editor);
-    editor.bytes = previous.bytes; editor.dirty = !equalBytes(editor.bytes, editor.savedBytes);
+    await loadDocument(editor, source.at(-1), source);
   } finally { setBusy(editor, false); }
 }
 function point(editor, event) {
@@ -507,6 +536,7 @@ async function convert(editor) {
     try {
       const { recognizePdfPages } = await import('/assets/pdf-ocr.js');
       ocr_pages = await recognizePdfPages(editor.pdf, {
+        ops: editor.libs.reader.OPS,
         signal: controller.signal,
         onProgress: progress => showMessage(editor, progress.message),
       });
@@ -548,8 +578,8 @@ async function onClick(editor, event) {
     }
     case 'convert': await convert(editor); break;
     case 'cancel-ocr': editor.ocrAbort?.abort(); break;
-    case 'undo': await history(editor, true); break;
-    case 'redo': await history(editor, false); break;
+    case 'undo': await history(editor, editor.undo); break;
+    case 'redo': await history(editor, editor.redo); break;
     case 'rotate-left': case 'rotate-right': await mutate(editor, async document => {
       const page = document.getPage(editor.current);
       page.setRotation(editor.libs.writer.degrees((page.getRotation().angle + (button.dataset.action === 'rotate-right' ? 90 : 270)) % 360));
@@ -604,6 +634,8 @@ export function destroyPdfEditor(editor) {
   editor.abort.abort(); editor.renderTask?.cancel(); editor.textLayer?.cancel();
   editor.ocrAbort?.abort();
   editor.resize?.disconnect(); editor.thumbnails?.disconnect();
-  editor.loading?.destroy().catch(() => {}); editor.pendingLoading?.destroy().catch(() => {}); editor.bytes = null; editor.savedBytes = null;
+  Promise.allSettled([editor.loading?.destroy(), editor.pendingLoading?.destroy()])
+    .then(() => editor.worker?.destroy());
+  editor.pdf = null; editor.bytes = null; editor.savedBytes = null;
   editor.undo = []; editor.redo = []; editor.root = null;
 }

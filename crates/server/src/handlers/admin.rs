@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -52,13 +52,7 @@ pub async fn get_stats(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let total_users = u::users
         .count()
@@ -121,13 +115,7 @@ pub async fn list_users(req: &mut Request, depot: &mut Depot, res: &mut Response
     let offset_val = ((page.saturating_sub(1)) * per_page) as i64;
     let limit_val = per_page as i64;
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match u::users
         .order(u::created_at.desc())
@@ -201,13 +189,7 @@ pub async fn get_activity(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let offset_val = ((page.saturating_sub(1)) * per_page) as i64;
     let limit_val = per_page as i64;
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match a::activity_logs
         .order(a::created_at.desc())
@@ -315,13 +297,7 @@ pub async fn update_user(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Prevent removing the last remaining admin (downgrade or disable), which
     // would otherwise lock everyone out of admin functions.
@@ -429,13 +405,7 @@ pub async fn force_logout_user(req: &mut Request, depot: &mut Depot, res: &mut R
     let state = crate::require_app_state!(depot, res);
     let user_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(sess::sessions.filter(sess::user_id.eq(&user_id_param)))
         .execute(&mut conn)
@@ -468,13 +438,7 @@ pub async fn disable_user(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let actor = get_user_id(depot).unwrap_or_default();
     let (ip, ua) = request_context(req);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now().to_rfc3339();
 
@@ -532,13 +496,7 @@ pub async fn activate_user(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let state = crate::require_app_state!(depot, res);
     let user_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now().to_rfc3339();
 
@@ -577,13 +535,7 @@ pub async fn list_disabled_users(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match u::users
         .filter(u::role.eq("disabled"))
@@ -652,13 +604,7 @@ pub async fn user_status_stats(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let active_count = u::users
         .filter(u::role.ne("disabled").and(u::role.ne("admin")))
@@ -725,14 +671,6 @@ pub async fn import_users(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
-
     let now = Utc::now();
     let mut created = 0u32;
     let mut failed = 0u32;
@@ -740,40 +678,6 @@ pub async fn import_users(req: &mut Request, depot: &mut Depot, res: &mut Respon
     let default_quota = (state.config.storage.default_quota_mb as i64) * 1_048_576;
 
     for entry in &body.users {
-        // Check uniqueness by username.
-        let username_exists: i64 = u::users
-            .filter(u::username.eq(&entry.username))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap_or(0);
-
-        if username_exists > 0 {
-            failed += 1;
-            errors.push(serde_json::json!({
-                "username": entry.username,
-                "error": "Username already exists"
-            }));
-            continue;
-        }
-
-        // Check uniqueness by email.
-        let email_exists: i64 = u::users
-            .filter(u::email.eq(&entry.email))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap_or(0);
-
-        if email_exists > 0 {
-            failed += 1;
-            errors.push(serde_json::json!({
-                "email": entry.email,
-                "error": "Email already exists"
-            }));
-            continue;
-        }
-
         // Hash password with Argon2.
         let password_hash =
             match crate::services::password_crypto::hash_password(entry.password.clone()).await {
@@ -808,11 +712,7 @@ pub async fn import_users(req: &mut Request, depot: &mut Depot, res: &mut Respon
             last_login_at: None,
         };
 
-        match diesel::insert_into(u::users)
-            .values(&new_user)
-            .execute(&mut conn)
-            .await
-        {
+        match state.db.run_write(move |conn| new_user.insert(conn)).await {
             Ok(_) => {
                 created += 1;
             }

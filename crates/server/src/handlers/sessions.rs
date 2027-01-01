@@ -1,9 +1,8 @@
+use crate::database::RunQueryDsl;
 use crate::database::schema::sessions::dsl as s;
 use crate::error::AppError;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use syntra_core::dto::{ApiResponse, SessionResponse};
 
@@ -13,7 +12,7 @@ use crate::middleware::auth::{get_user_id, hash_token};
 async fn resolve_current_session_id(
     req: &Request,
     uid: &str,
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
 ) -> Option<String> {
     let token = req
         .headers()
@@ -53,13 +52,7 @@ pub async fn list_sessions(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match s::sessions
         .filter(s::user_id.eq(&uid))
@@ -117,13 +110,7 @@ pub async fn get_current_session(req: &mut Request, depot: &mut Depot, res: &mut
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let current_id = match resolve_current_session_id(req, &uid, &mut conn).await {
         Some(id) => id,
@@ -194,13 +181,7 @@ pub async fn revoke_session(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let session_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::update(
         s::sessions
@@ -247,13 +228,7 @@ pub async fn revoke_all_sessions(req: &mut Request, depot: &mut Depot, res: &mut
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let current_session_id = resolve_current_session_id(req, &uid, &mut conn).await;
 

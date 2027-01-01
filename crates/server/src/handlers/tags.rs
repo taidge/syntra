@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -32,7 +31,7 @@ fn tag_model_to_response(row: Tag) -> TagResponse {
 /// Verify the tag belongs to the user. Renders an error response and returns
 /// false when it does not.
 async fn require_owned_tag(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     tag_id: &str,
     uid: &str,
     res: &mut Response,
@@ -63,7 +62,7 @@ async fn require_owned_tag(
 /// Verify the user can access the file with `required_role`. Renders an error
 /// response and returns false when they cannot.
 async fn require_accessible_file(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     file_id: &str,
     uid: &str,
     required_role: &str,
@@ -115,13 +114,7 @@ pub async fn create_tag(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let tag_id_val = Uuid::new_v4();
     let now = Utc::now();
@@ -173,13 +166,7 @@ pub async fn list_tags(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match t::tags
         .filter(t::owner_id.eq(&uid))
@@ -229,13 +216,7 @@ pub async fn update_tag(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let result = match (&body.name, &body.color) {
         (Some(name), Some(color)) => {
@@ -316,13 +297,7 @@ pub async fn delete_tag(req: &mut Request, depot: &mut Depot, res: &mut Response
 
     let tag_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Delete associated file_tags first.
     let _ = diesel::delete(ft::file_tags.filter(ft::tag_id.eq(&tag_id_param)))
@@ -384,13 +359,7 @@ pub async fn assign_tag(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !require_owned_tag(&mut conn, &body.tag_id.to_string(), &uid, res).await {
         return;
@@ -459,13 +428,7 @@ pub async fn unassign_tag(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !require_owned_tag(&mut conn, &tag_id_str, &uid, res).await {
         return;
@@ -520,13 +483,7 @@ pub async fn list_file_tags(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let file_id_param: String = req.param("file_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !require_accessible_file(&mut conn, &file_id_param, &uid, "viewer", res).await {
         return;

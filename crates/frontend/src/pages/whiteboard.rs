@@ -11,10 +11,19 @@ fn canonical_to_ui(element: &serde_json::Value) -> serde_json::Value {
         .and_then(|value| value.as_str())
         .unwrap_or("");
     let projected = match kind {
-        "Path" => serde_json::json!({"type":"pen","id":element.get("id"),
-            "points":element.get("points").and_then(|v| v.as_array()).into_iter().flatten()
-                .map(|point| serde_json::json!([point.get("x"), point.get("y")])).collect::<Vec<_>>(),
-            "stroke":element.get("stroke_color"),"stroke_width":element.get("stroke_width")}),
+        "Path" => {
+            let points = element["points"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|point| json!([point.get("x"), point.get("y")]))
+                .collect();
+            let mut path = json!({"type":"pen","id":element.get("id"),
+                "closed":element.get("closed"), "fill_color":element.get("fill_color"),
+                "stroke":element.get("stroke_color"),"stroke_width":element.get("stroke_width")});
+            path["points"] = Value::Array(points);
+            return path;
+        }
         "Rectangle" => {
             serde_json::json!({"type":"rect","id":element.get("id"),"x":element.get("x"),"y":element.get("y"),
             "width":element.get("width"),"height":element.get("height"),"stroke":element.get("stroke_color"),"stroke_width":element.get("stroke_width")})
@@ -340,26 +349,22 @@ fn append_svg_elements<'a>(s: &mut String, elements: impl IntoIterator<Item = &'
         let fill = xml_escape(el["fill_color"].as_str().unwrap_or("none"));
         match ty {
             "pen" => {
-                let points = el
-                    .get("points")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if points.is_empty() {
+                use std::fmt::Write;
+                let Some(points) = el["points"].as_array().filter(|p| !p.is_empty()) else {
                     continue;
+                };
+                write!(s,r#"<path fill="{fill}" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round" d=""#).unwrap();
+                for (i, point) in points.iter().enumerate() {
+                    let x = point[0].as_f64().unwrap_or_default();
+                    let y = point[1].as_f64().unwrap_or_default();
+                    let command = if i == 0 { "M" } else { " L" };
+                    write!(s, "{command} {x} {y}").unwrap();
                 }
-                s.push_str(&format!(
-                    r#"<path fill="{fill}" stroke="{stroke}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round" d=""#
-                ));
-                for (i, p) in points.iter().enumerate() {
-                    let arr = p.as_array().cloned().unwrap_or_default();
-                    let x = arr.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let y = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    if i == 0 {
-                        s.push_str(&format!("M {x:.2} {y:.2}"));
-                    } else {
-                        s.push_str(&format!(" L {x:.2} {y:.2}"));
-                    }
+                if points.len() == 1 {
+                    // A move alone paints nothing. Give a single tap a round cap.
+                    s.push_str(" l 0 0");
+                } else if el["closed"] == true {
+                    s.push_str(" Z");
                 }
                 s.push_str(r#""/>"#);
             }
@@ -894,7 +899,11 @@ pub fn Whiteboard(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widg
         col()
             .class("whiteboard-app editor-shell")
             .fill((
-                editor_header(&session, "Whiteboard", &["pdf", "html"], menu_commands),
+                editor_header(
+                    &session,
+                    syntra_core::types::DocumentType::Whiteboard,
+                    menu_commands,
+                ),
                 row()
                     .class("whiteboard-toolbar editor-toolbar board-tools-strip")
                     .fill((
@@ -1285,6 +1294,22 @@ mod model_tests {
         let (group, rest) = group.split_once("</g>").unwrap();
         assert!(group.contains("A &amp; B") && group.contains(">C</text>"));
         assert!(rest.contains(">top</text>"));
+    }
+
+    #[test]
+    fn paths_preserve_subpixel_vertices_closing_edges_and_single_taps() {
+        let path = |points, closed| {
+            json!({"type":"Path", "points":points, "closed":closed,
+            "stroke_color":"#cc2200", "stroke_width":6.0})
+        };
+        let board = json!({"background_color":"transparent","layers":[{"elements":[
+            path(json!([{"x":0.125,"y":20},{"x":30,"y":40},{"x":50,"y":60}]), true),
+            path(json!([{"x":7,"y":8}]),false)
+        ]}]});
+        let svg = export_svg(&board);
+        assert!(svg.contains(r#"fill="transparent""#));
+        assert!(svg.contains(r#"d="M 0.125 20 L 30 40 L 50 60 Z""#));
+        assert!(svg.contains(r#"d="M 7 8 l 0 0""#));
     }
 
     #[test]

@@ -6,7 +6,7 @@ Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $metadata = Get-SyntraWorkspaceMetadata
     Write-Host "Cargo target: $($metadata.target_directory)"
-    $web = Join-Path $metadata.target_directory 'syntra-web'
+    $web = Get-SyntraWebDirectory $metadata.target_directory -Release:$Release
     if (-not $SkipFrontendBuild) { & "$PSScriptRoot/build-frontend.ps1" -Release:$Release -OutputDirectory $web }
     $legacyStaticDirectory = [Environment]::GetEnvironmentVariable('CON' + 'TRIX_STATIC_DIR')
     if (-not ($env:SYNTRA_STATIC_DIR -or $legacyStaticDirectory)) { $env:SYNTRA_STATIC_DIR = $web }

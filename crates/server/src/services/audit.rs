@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
-use horme::prelude::*;
 use uuid::Uuid;
 
 use crate::database::models::NewActivityLog;
@@ -20,7 +20,7 @@ impl AuditService {
     /// `ip_address` and `user_agent` are optional enhanced-audit fields that, when
     /// present, enrich the log entry with request context.
     pub async fn log(
-        conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+        conn: &mut impl crate::database::ConnectionSource,
         user_id: &str,
         action: &str,
         resource_type: &str,

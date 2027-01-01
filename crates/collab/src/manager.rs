@@ -1,6 +1,6 @@
 //! Per-document collaboration channels and gates. The registry lock is never
 //! held while applying an operation or waiting for a document's mutex.
-use super::session::{CollabSession, Subscription, UserCursor};
+use super::session::{CollabSession, Connection, Subscription, UserCursor};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, RwLock};
@@ -62,22 +62,31 @@ impl CollabManager {
             .join(user_id, username)
     }
 
-    pub async fn resubscribe(&self, document_id: Uuid, user_id: Uuid) -> Option<Subscription> {
+    pub async fn resubscribe(
+        &self,
+        document_id: Uuid,
+        connection: Connection,
+    ) -> Option<Subscription> {
         let session = self.sessions.read().await.get(&document_id).cloned()?;
-        Some(session.lock().await.subscribe(user_id))
+        Some(session.lock().await.subscribe(connection))
     }
 
-    pub async fn leave_session(&self, document_id: Uuid, user_id: Uuid) {
+    pub async fn leave_session(&self, document_id: Uuid, connection: Connection) {
         let session = self.sessions.read().await.get(&document_id).cloned();
         if let Some(session) = session {
-            session.lock().await.leave(user_id);
+            session.lock().await.leave(connection);
         }
         self.cleanup_empty_sessions().await;
     }
-    pub async fn update_cursor(&self, document_id: Uuid, cursor: UserCursor) {
+    pub async fn update_cursor(
+        &self,
+        document_id: Uuid,
+        connection: Connection,
+        cursor: UserCursor,
+    ) {
         let session = self.sessions.read().await.get(&document_id).cloned();
         if let Some(session) = session {
-            session.lock().await.update_cursor(cursor);
+            session.lock().await.update_cursor(connection, cursor);
         }
     }
     /// Publish only committed content and its database version. An older commit's
@@ -185,7 +194,7 @@ mod tests {
             .await;
         let held = manager.session(document).await;
         let weak = Arc::downgrade(&held);
-        manager.leave_session(document, user).await;
+        manager.leave_session(document, _receiver.connection).await;
         assert_eq!(manager.active_session_count().await, 1);
         assert_eq!(held.lock().await.version(), 1);
 
@@ -238,7 +247,9 @@ mod tests {
             .await;
         let held = manager.session(document).await;
         let weak = Arc::downgrade(&held);
-        manager.leave_session(document, before).await;
+        manager
+            .leave_session(document, _old_receiver.connection)
+            .await;
 
         let mut reaper = Box::pin(manager.clone().run_session_reaper());
         assert!(poll_once(reaper.as_mut()).await.is_pending());
@@ -261,9 +272,11 @@ mod tests {
             assert!(poll_once(reaper.as_mut()).await.is_pending());
             assert_eq!(manager.active_session_count().await, 1);
             let live = weak.upgrade().expect("the rejoined session remains owned");
-            assert_eq!(live.lock().await.subscribe(before).roster[0].user_id, after);
+            assert_eq!(live.lock().await.roster(before)[0].user_id, after);
         }
-        manager.leave_session(document, after).await;
+        manager
+            .leave_session(document, _new_receiver.connection)
+            .await;
         assert_eq!(manager.active_session_count().await, 0);
         assert!(weak.upgrade().is_none());
     }
@@ -276,7 +289,9 @@ mod tests {
         let _old_receiver = manager.join_session(document, user, "before".into()).await;
         let held = manager.session(document).await;
         let weak = Arc::downgrade(&held);
-        manager.leave_session(document, user).await;
+        manager
+            .leave_session(document, _old_receiver.connection)
+            .await;
         assert_eq!(manager.active_session_count().await, 1);
 
         // Arrange the lock queue without sleeps or production hooks. Cleanup
@@ -315,10 +330,7 @@ mod tests {
             .expect("the rejoined session's original owner must survive");
         let registered = manager.session(document).await;
         assert!(Arc::ptr_eq(&live, &registered));
-        assert_eq!(
-            live.lock().await.subscribe(Uuid::nil()).roster[0].user_id,
-            user
-        );
+        assert_eq!(live.lock().await.roster(Uuid::nil())[0].user_id, user);
     }
 
     #[tokio::test]
@@ -336,7 +348,7 @@ mod tests {
         )
         .await
         .unwrap();
-        manager.leave_session(b, user).await;
+        manager.leave_session(b, _rx.connection).await;
         assert_eq!(manager.active_session_count().await, 0);
     }
 
@@ -356,17 +368,17 @@ mod tests {
         manager
             .publish_snapshot(document, serde_json::json!({"committed":true}), 3)
             .await;
-        manager.leave_session(document, user).await;
+        manager.leave_session(document, receiver_a.connection).await;
         assert_eq!(manager.active_session_count().await, 1);
         {
             let live = weak
                 .upgrade()
                 .expect("the second connection still owns the session");
             let session = live.lock().await;
-            assert_eq!(session.subscribe(Uuid::nil()).roster[0].user_id, user);
+            assert_eq!(session.roster(Uuid::nil())[0].user_id, user);
             assert_eq!(session.version(), 3);
         }
-        manager.leave_session(document, user).await;
+        manager.leave_session(document, receiver_b.connection).await;
         assert_eq!(manager.active_session_count().await, 0);
         assert_eq!(manager.session_version(document).await, None);
         assert!(weak.upgrade().is_none());

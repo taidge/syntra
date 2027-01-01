@@ -977,8 +977,33 @@ async fn reconnect_receives_current_peers_and_tabs_do_not_duplicate_participants
     let mut tab = connect(&server, &doc, &member).await;
     assert_eq!(roster(&mut tab).await, ["author"]);
     snapshot(&mut tab).await;
-    b.close(None).await.unwrap();
+    for (sender, offset) in [(&mut b, 5), (&mut tab, 9)] {
+        let frame = CollabMessage::CursorUpdate(syntra_collab::UserCursor {
+            user_id: Uuid::nil(),
+            username: "untrusted".into(),
+            color: "red".into(),
+            position: syntra_collab::CursorPosition {
+                path: vec![],
+                offset,
+            },
+            selection: None,
+            last_active: chrono::Utc::now(),
+        });
+        sender
+            .send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
+            .await
+            .unwrap();
+        assert!(
+            matches!(next(&mut a).await, CollabMessage::CursorUpdate(cursor)
+            if cursor.position.offset == offset && cursor.username == "reader" && cursor.user_id.to_string() == recipient)
+        );
+    }
     tab.close(None).await.unwrap();
+    assert!(
+        matches!(next(&mut a).await, CollabMessage::CursorUpdate(cursor)
+        if cursor.position.offset == 5 && cursor.user_id.to_string() == recipient)
+    );
+    b.close(None).await.unwrap();
     assert!(
         matches!(next(&mut a).await, CollabMessage::UserLeft { user_id } if user_id.to_string() == recipient)
     );
@@ -1001,20 +1026,20 @@ async fn lagged_presence_recovers_roster_without_losing_the_next_document_commit
     let peer = Uuid::new_v4();
     // Do not yield this current-thread runtime while the presence channel
     // overwrites its oldest frames. The formerly connected peer must be absent.
-    tokio::task::unconstrained(async {
+    let rejoined = tokio::task::unconstrained(async {
         for _ in 0..150 {
-            server
+            let tab = server
                 .state
                 .collab
                 .join_session(id, peer, "Peer".to_owned())
                 .await;
-            server.state.collab.leave_session(id, peer).await;
+            server.state.collab.leave_session(id, tab.connection).await;
         }
         server
             .state
             .collab
             .join_session(id, peer, "Rejoined".to_owned())
-            .await;
+            .await
     })
     .await;
     assert_eq!(roster(&mut socket).await, ["Rejoined"]);
@@ -1023,7 +1048,11 @@ async fn lagged_presence_recovers_roster_without_losing_the_next_document_commit
     let next_version = rest_save(&server, &jwt, &document, &changed, version).await;
     assert_eq!(next_version, version + 1);
     assert_eq!(snapshot(&mut socket).await, (changed, next_version));
-    server.state.collab.leave_session(id, peer).await;
+    server
+        .state
+        .collab
+        .leave_session(id, rejoined.connection)
+        .await;
 }
 
 #[tokio::test]
@@ -1503,13 +1532,16 @@ async fn revocation_during_slow_operation_storage_write_prevents_the_final_trans
             .await
             .unwrap();
     });
-    let storage = StorageBackend::S3(S3Storage::new(
-        "bucket",
-        "us-east-1",
-        "test",
-        "test",
-        &format!("http://{address}"),
-    ));
+    let storage = StorageBackend::S3(
+        S3Storage::new(
+            "bucket",
+            "us-east-1",
+            "test",
+            "test",
+            &format!("http://{address}"),
+        )
+        .with_client(TestServer::loopback_client()),
+    );
     let db = server.db.clone();
     let document_id = document.clone();
     let mut operation = replacement(&initial, before.version as u64, "revoked during storage");

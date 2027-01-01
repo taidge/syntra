@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
-use horme::prelude::*;
 use uuid::Uuid;
 
 use diesel::sql_types::{Nullable, Text};
@@ -18,13 +18,7 @@ impl NotificationService {
         message: &str,
         link: Option<&str>,
     ) {
-        let mut conn = match pool.get() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("NotificationService: failed to get db connection: {e}");
-                return;
-            }
-        };
+        let mut conn = pool.clone();
 
         let id = Uuid::new_v4().to_string();
         let created_at = Utc::now().to_rfc3339();

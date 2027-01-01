@@ -1,11 +1,25 @@
 //! Bounded, namespace-prefix-independent helpers for standard OOXML imports.
-use quick_xml::{Reader, events::Event};
+use quick_xml::{NsReader, events::Event, name::ResolveResult};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 pub type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
+// The main slide list and the Office 2010 section list use the same
+// local element names. Resolve prefixes in scope, including redeclarations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Namespace {
+    Presentation,
+    PowerPoint2010,
+    ThreadedComments,
+    ExtendedProperties {
+        strict: bool,
+    },
+    #[default]
+    Other,
+}
 #[derive(Clone, Debug, Default)]
 pub struct Node {
+    pub namespace: Namespace,
     pub name: String,
     pub attrs: BTreeMap<String, String>,
     pub children: Vec<Node>,
@@ -62,7 +76,7 @@ impl Node {
     }
 }
 pub fn parse(xml: &str) -> Result<Node, String> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut stack = vec![Node::default()];
     let mut nodes = 0usize;
@@ -75,8 +89,27 @@ pub fn parse(xml: &str) -> Result<Node, String> {
                 if nodes > 200_000 || stack.len() > 128 {
                     return Err("OOXML XML node/depth budget exceeded".into());
                 }
+                let (scope, local) = reader.resolver().resolve_element(element.name());
                 let mut node = Node {
-                    name: std::str::from_utf8(element.local_name().as_ref())
+                    namespace: match scope {
+                        ResolveResult::Bound(ns) => match ns.as_ref() {
+                            b"http://schemas.microsoft.com/office/powerpoint/2010/main" => {
+                                Namespace::PowerPoint2010
+                            }
+                            b"http://schemas.openxmlformats.org/presentationml/2006/main"
+                            | b"http://purl.oclc.org/ooxml/presentationml/main" => {
+                                Namespace::Presentation
+                            }
+                            b"http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments" => Namespace::ThreadedComments,
+                            b"http://purl.oclc.org/ooxml/officeDocument/extendedProperties" =>
+                                Namespace::ExtendedProperties { strict: true },
+                            b"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" =>
+                                Namespace::ExtendedProperties { strict: false },
+                            _ => Namespace::Other,
+                        },
+                        _ => Namespace::Other,
+                    },
+                    name: std::str::from_utf8(local.as_ref())
                         .map_err(|e| e.to_string())?
                         .into(),
                     ..Default::default()
@@ -177,10 +210,15 @@ pub fn bytes_limit(archive: &mut Archive<'_>, path: &str, limit: usize) -> Resul
 // table dimensions, text margins, crop percentages, fonts, and gradients. The
 // limit comfortably exceeds normal Office coordinates but cannot overflow f32.
 fn validate_drawing_numbers(root: &Node) -> Result<(), String> {
+    use crate::ooxml_units::{coordinate, coordinate32, percent_units};
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        let attributes: &[&str] = match node.name.as_str() {
-            "off" | "chOff" => &["x", "y"],
+        let name = node.name.as_str();
+        if matches!(name, "colOff" | "rowOff") && coordinate(&node.text).is_none() {
+            return Err(format!("Invalid DrawingML coordinate {name}"));
+        }
+        let attributes: &[&str] = match name {
+            "off" | "chOff" | "pos" => &["x", "y"],
             "ext" | "chExt" | "sldSz" => &["cx", "cy"],
             "xfrm" => &["rot"],
             "ln" | "gridCol" => &["w"],
@@ -188,20 +226,21 @@ fn validate_drawing_numbers(root: &Node) -> Result<(), String> {
             "rPr" | "defRPr" | "endParaRPr" => &["sz"],
             "bodyPr" => &["lIns", "rIns", "tIns", "bIns"],
             "srcRect" => &["l", "t", "r", "b"],
+            "spcPct" => &["val"],
             "lin" => &["ang"],
             _ => &[],
         };
         for attribute in attributes {
             if let Some(raw) = node.attr(attribute) {
-                let value = raw.parse::<f64>().map_err(|_| {
-                    format!(
-                        "Invalid DrawingML numeric attribute {}.{attribute}",
-                        node.name
-                    )
-                })?;
-                if !value.is_finite() || value.abs() > 1_000_000_000_000.0 {
+                let parsed = match name {
+                    "off" | "chOff" | "pos" | "gridCol" | "tr" => coordinate(raw),
+                    "bodyPr" => coordinate32(raw),
+                    "srcRect" | "spcPct" => percent_units(raw).map(f64::from),
+                    _ => raw.parse::<f64>().ok(),
+                };
+                if !parsed.is_some_and(|n| n.abs() <= 1_000_000_000_000.0) {
                     return Err(format!(
-                        "DrawingML numeric attribute {}.{attribute} exceeds the finite geometry budget",
+                        "DrawingML numeric attribute {}.{attribute} is invalid or exceeds the finite geometry budget",
                         node.name
                     ));
                 }
@@ -229,6 +268,22 @@ pub struct Relationship {
     pub target: String,
     pub external: bool,
 }
+pub type Links = BTreeMap<String, Relationship>;
+
+/// Resolve a singleton internal relationship without guessing a ZIP name.
+pub fn target<'a>(links: &'a Links, kind: &str) -> Result<Option<&'a str>, String> {
+    let mut matches = links
+        .values()
+        .filter(|r| r.kind.rsplit('/').next() == Some(kind));
+    match matches.next() {
+        Some(r) if r.external || matches.next().is_some() => {
+            Err(format!("Invalid {kind} relationship"))
+        }
+        Some(r) => Ok(Some(&r.target)),
+        None => Ok(None),
+    }
+}
+
 pub fn resolve(source: &str, target: &str) -> Result<String, String> {
     if target.contains(['\\', '\0', '?', '#']) {
         return Err("Unsupported OOXML part target".into());
@@ -254,24 +309,25 @@ pub fn resolve(source: &str, target: &str) -> Result<String, String> {
     }
     Ok(parts.join("/"))
 }
-pub fn relationships(
-    archive: &mut Archive<'_>,
-    source: &str,
-) -> Result<BTreeMap<String, Relationship>, String> {
+pub fn relationships(archive: &mut Archive<'_>, source: &str) -> Result<Links, String> {
     relationships_matching(archive, source, |_| true)
+}
+
+pub fn relationships_path(source: &str) -> String {
+    let (base, file) = source.rsplit_once('/').unwrap_or(("", source));
+    if base.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{base}/_rels/{file}.rels")
+    }
 }
 
 pub fn relationships_matching(
     archive: &mut Archive<'_>,
     source: &str,
     include: impl Fn(&str) -> bool,
-) -> Result<BTreeMap<String, Relationship>, String> {
-    let (base, file) = source.rsplit_once('/').unwrap_or(("", source));
-    let path = if base.is_empty() {
-        format!("_rels/{file}.rels")
-    } else {
-        format!("{base}/_rels/{file}.rels")
-    };
+) -> Result<Links, String> {
+    let path = relationships_path(source);
     let Some(root) = optional(archive, &path)? else {
         return Ok(BTreeMap::new());
     };

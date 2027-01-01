@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use syntra_core::dto::ApiResponse;
 pub use syntra_core::dto::{
     AuthResponse, CreateFolderRequest, FileResponse, LoginRequest, RecentFileResponse,
-    RegisterRequest, UserProfile,
+    RegisterRequest, UploadResponse, UserProfile,
 };
 use uuid::Uuid;
 use wasm_bindgen::JsCast;
@@ -56,15 +56,6 @@ pub(crate) struct EditorDocument {
 
 pub(crate) async fn record_file_open(file_id: Uuid, token: &str) {
     let _ = fetch_with_opts(&format!("{API_BASE}/recent/{file_id}"), "POST", None, token).await;
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct UploadResponse {
-    #[serde(flatten)]
-    pub file: FileResponse,
-    #[serde(default)]
-    pub import_warnings: Vec<String>,
-    pub original_download_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -480,14 +471,81 @@ fn download_blob(file_name: &str, blob: &web_sys::Blob) -> Result<(), String> {
     Ok(())
 }
 
+// Keep import preferences local to this account and browser. Never read the
+// server locale or infer number punctuation from the UI translation.
+pub(crate) fn writer_preference(auth: &AuthState) -> Option<(web_sys::Storage, String)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = auth;
+        None
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let user = auth.user.as_ref()?;
+        let storage = web_sys::window()?.local_storage().ok()??;
+        Some((storage, format!("syntra.writer.separators.{}", user.id)))
+    }
+}
+
+pub(crate) const WRITER_REGIONS: [(&str, char, char); 4] = [
+    ("dot-comma", '.', ','),
+    ("comma-semicolon", ',', ';'),
+    ("dot-semicolon", '.', ';'),
+    ("arabic", '٫', '؛'),
+];
+
+pub(crate) fn writer_region(auth: &AuthState) -> String {
+    writer_preference(auth)
+        .and_then(|(storage, key)| storage.get_item(&key).ok().flatten())
+        .filter(|value| WRITER_REGIONS.iter().any(|(id, _, _)| id == value))
+        .unwrap_or_else(|| "auto".into())
+}
+
+fn writer_defaults(auth: &AuthState) -> syntra_doc_engine::writer::FieldSymbols {
+    use syntra_doc_engine::writer::FieldSymbols;
+    let prefs = writer_region(auth);
+    if let Some((_, decimal, list)) = WRITER_REGIONS.into_iter().find(|(id, _, _)| *id == prefs) {
+        return FieldSymbols {
+            decimal: Some(decimal),
+            list: Some(list),
+        };
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::prelude::*;
+        #[wasm_bindgen(module = "/src/pages/writer-surface.js")]
+        extern "C" {
+            #[wasm_bindgen(catch,js_name=browserRadix)]
+            fn browser_radix() -> Result<String, JsValue>;
+        }
+        let (decimal, list) = match browser_radix().as_deref() {
+            Ok(",") => (',', ';'),
+            Ok("٫") => ('٫', '؛'),
+            _ => ('.', ','),
+        };
+        FieldSymbols {
+            decimal: Some(decimal),
+            list: Some(list),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    FieldSymbols::default()
+}
+
 /// Upload a file with multipart/form-data to the backend.
 pub async fn upload_file(
     file: File,
     parent_id: Option<Uuid>,
-    token: &str,
+    auth: &AuthState,
 ) -> Result<UploadResponse, String> {
+    let token = auth.token.as_deref().unwrap_or_default();
     let url = format!("{API_BASE}/files/upload");
     let form = FormData::new().map_err(|e| format!("{:?}", e))?;
+    if file.name().to_ascii_lowercase().ends_with(".docx") {
+        let symbols = serde_json::to_string(&writer_defaults(auth)).map_err(|e| e.to_string())?;
+        form.append_with_str("writer_field_symbols", &symbols)
+            .map_err(|e| format!("{e:?}"))?;
+    }
     form.append_with_blob_and_filename("file", &file, &file.name())
         .map_err(|e| format!("{:?}", e))?;
     if let Some(parent_id) = parent_id {

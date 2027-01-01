@@ -1,8 +1,7 @@
 use super::render_error;
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -25,7 +24,7 @@ async fn hash_share_password(password: &str) -> Result<String, AppError> {
 }
 
 async fn authorize_share_management(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     share_id: &str,
     user_id: &str,
     new_permission: Option<&str>,
@@ -49,7 +48,7 @@ async fn authorize_share_management(
 }
 
 async fn load_shareable_file(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     file_id: &str,
     user: &str,
     role: &str,
@@ -94,13 +93,7 @@ pub async fn create_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Sharing is a delegated capability. A removed room member must not be
     // able to mint new links merely because they originally created the file.
@@ -316,13 +309,7 @@ pub async fn get_share(req: &mut Request, depot: &mut Depot, res: &mut Response)
 
     let share_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if let Err(error) = authorize_share_management(&mut conn, &share_id_param, &uid, None).await {
         render_error(res, error);
@@ -450,13 +437,7 @@ pub async fn update_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if let Err(error) =
         authorize_share_management(&mut conn, &share_id_param, &uid, body.permission.as_deref())
@@ -537,13 +518,7 @@ pub async fn delete_share(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let share_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(
         s::shares
@@ -591,13 +566,7 @@ pub async fn list_file_shares(req: &mut Request, depot: &mut Depot, res: &mut Re
 
     let file_id_param: String = req.param("file_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match load_shareable_file(&mut conn, &file_id_param, &uid, "editor").await {
         Ok(_) => {}
@@ -685,13 +654,7 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Look up the share by its public token.
     let share = s::shares
@@ -808,6 +771,8 @@ pub async fn access_public_share(req: &mut Request, depot: &mut Depot, res: &mut
             return;
         }
     };
+    super::convert::export::headers(res, &data.diagnostics);
+    let data = data.data;
     res.status_code(StatusCode::OK);
     if let Ok(ct_val) = ct.parse() {
         res.headers_mut().insert("content-type", ct_val);

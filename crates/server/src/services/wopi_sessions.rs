@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::database::RunQueryDsl;
 use crate::database::schema::{sessions::dsl as s, users::dsl as u};
 use crate::error::AppError;
 use chrono::{DateTime, Duration, Utc};
 use diesel::prelude::*;
-use horme::{OptionalExtension, RunQueryDsl};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

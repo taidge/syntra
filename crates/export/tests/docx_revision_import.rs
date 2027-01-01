@@ -306,41 +306,283 @@ fn restores_whole_deleted_paragraph_format_and_matches_trailing_added_separator(
         ),
         (1, Some(0), "New")
     );
-    assert!(doc.metadata.import_warnings.is_empty());
+    assert!(doc.metadata.import_diagnostics.is_empty());
 }
 
 #[test]
-fn splits_inserted_text_offsets_at_an_inline_page_break() {
-    let inserted = change(
-        "ins",
-        1,
-        "<w:r><w:t>A</w:t><w:br w:type=\"page\"/><w:t>B</w:t></w:r>",
-    );
-    let doc = docx_to_writer(&standard_docx(&format!(
-        "<w:p>{}{inserted}{}</w:p>",
-        run("界"),
-        run("余")
+fn consecutive_page_breaks_keep_section_ownership_and_text_revisions() {
+    use syntra_doc_engine::writer::{
+        ReviewDecision::{Accept, Reject},
+        WriterDocument, review_changes,
+    };
+    let properties = r#"<w:pPr><w:sectPr><w:pgNumType w:start="7"/></w:sectPr></w:pPr>"#;
+    let page = r#"<w:r><w:br w:type="page"/></w:r>"#;
+    let left = run("Before") + &change("ins", 1, &run("X"));
+    let right = change("del", 2, "<w:r><w:delText>Y</w:delText></w:r>") + &run("After");
+    for boundary in 1..=3 {
+        let blocks = [&left, page, page, &right];
+        let body = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, runs)| {
+                let props = if index + 1 == boundary {
+                    properties
+                } else {
+                    ""
+                };
+                format!("<w:p>{props}{runs}</w:p>")
+            })
+            .collect::<String>();
+        let mut doc = docx_to_writer(&standard_docx(&body)).unwrap();
+        let check = |doc: &WriterDocument, first: &str, last: &str| {
+            assert_eq!(doc.professional.first_section.page_number_start, Some(7));
+            let [section] = doc.professional.sections.as_slice() else {
+                panic!()
+            };
+            assert_eq!(section.start_block, boundary);
+            let [a, Block::PageBreak, Block::PageBreak, b] = doc.body.as_slice() else {
+                panic!()
+            };
+            assert_eq!(text(paragraph(a)), first);
+            assert_eq!(text(paragraph(b)), last);
+        };
+        check(&doc, "BeforeX", "After");
+        assert_eq!(doc.find_replace("After", "After!"), 1);
+        for _ in 0..2 {
+            doc = docx_to_writer(&writer_to_docx(&doc).unwrap()).unwrap();
+            check(&doc, "BeforeX", "After!");
+            let [ins, del] = doc.professional.revisions.as_slice() else {
+                panic!()
+            };
+            assert_eq!(
+                (ins.block_index, ins.offset, ins.text.as_str()),
+                (0, Some(6), "X")
+            );
+            assert_eq!(
+                (del.block_index, del.offset, del.text.as_str()),
+                (3, Some(0), "Y")
+            );
+        }
+        let edited = serde_json::to_value(&doc).unwrap();
+        for (decision, first, last) in
+            [(Accept, "BeforeX", "After!"), (Reject, "Before", "YAfter!")]
+        {
+            let resolved: WriterDocument =
+                serde_json::from_value(review_changes(&edited, None, decision).unwrap()).unwrap();
+            let saved = docx_to_writer(&writer_to_docx(&resolved).unwrap()).unwrap();
+            assert!(saved.professional.revisions.is_empty());
+            check(&saved, first, last);
+        }
+    }
+}
+
+fn review_copy(
+    doc: &syntra_doc_engine::writer::WriterDocument,
+    id: Option<uuid::Uuid>,
+    decision: syntra_doc_engine::writer::ReviewDecision,
+) -> syntra_doc_engine::writer::WriterDocument {
+    use syntra_doc_engine::writer::review_changes;
+    let value = review_changes(&serde_json::json!(doc), id, decision).unwrap();
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn tracked_page_break_is_atomic_with_inserted_and_deleted_text() {
+    use syntra_doc_engine::writer::ReviewDecision::{Accept, Reject};
+    for (kind, tag, keep, remove) in [
+        ("ins", "t", Accept, Reject),
+        ("del", "delText", Reject, Accept),
+    ] {
+        let changed = change(
+            kind,
+            1,
+            &format!(
+                r#"<w:r><w:rPr><w:b/></w:rPr><w:{tag}>A</w:{tag}><w:br w:type="page"/><w:{tag}>B</w:{tag}></w:r>"#
+            ),
+        );
+        let data = standard_docx(&format!(
+            r#"<w:p><w:pPr><w:spacing w:after="180"/><w:sectPr><w:pgNumType w:start="8"/></w:sectPr></w:pPr>{}{changed}{}</w:p><w:p>{}</w:p>"#,
+            run("界🙂"),
+            run("余"),
+            run("Next")
+        ));
+        let mut doc = docx_to_writer(&data).unwrap();
+        for _ in 0..2 {
+            let marks = &doc.professional.revisions;
+            assert_eq!(marks.len(), 1);
+            assert_eq!(marks[0].offset, Some(2));
+            assert_eq!(marks[0].text, "A\u{c}B");
+            assert_eq!(
+                text(paragraph(&doc.body[0])),
+                if kind == "ins" {
+                    "界🙂A\u{c}B余"
+                } else {
+                    "界🙂余"
+                }
+            );
+            let saved = writer_to_docx(&doc).unwrap();
+            let mut xml = String::new();
+            zip::ZipArchive::new(Cursor::new(&saved))
+                .unwrap()
+                .by_name("word/document.xml")
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            assert!(!xml.contains('\u{c}'));
+            let scope = xml
+                .split_once(&format!("<w:{kind} "))
+                .unwrap()
+                .1
+                .split_once(&format!("</w:{kind}>"))
+                .unwrap()
+                .0;
+            assert_eq!(scope.matches(r#"<w:br w:type="page"/>"#).count(), 1);
+            doc = docx_to_writer(&saved).unwrap();
+        }
+        let mark = doc.professional.revisions[0].id;
+        let mut columns = doc.clone();
+        columns.professional.sections[0].layout.columns =
+            Some(syntra_doc_engine::writer::TextColumns::Equal {
+                count: 2,
+                gap: 480,
+                separator: false,
+            });
+        let html = syntra_export::writer_to_text(columns, syntra_export::ExportFormat::Html, keep)
+            .unwrap();
+        let (before, after) = html.split_once("column-count:2;").unwrap();
+        assert!(before.contains("page-break-after: always") && before.contains("余"));
+        assert!(!after.contains("余") && after.contains("Next"));
+        let accepted_html =
+            syntra_export::pdf::document_to_print_html(&serde_json::json!(doc), "writer")
+                .unwrap()
+                .html;
+        assert_eq!(
+            accepted_html.matches("class=\"writer-page-break\"").count(),
+            usize::from(kind == "ins")
+        );
+        let split = review_copy(&doc, Some(mark), keep);
+        let joined = review_copy(&doc, None, remove);
+        for split in [
+            split.clone(),
+            docx_to_writer(&writer_to_docx(&split).unwrap()).unwrap(),
+        ] {
+            assert!(split.professional.revisions.is_empty());
+            assert_eq!(split.professional.sections[0].start_block, 3);
+            assert_eq!(split.body.len(), 4);
+            assert!(matches!(split.body[1], Block::PageBreak));
+            assert_eq!(text(paragraph(&split.body[0])), "界🙂A");
+            assert_eq!(text(paragraph(&split.body[2])), "B余");
+            assert!(paragraph(&split.body[0]).last().unwrap().bold);
+            assert!(paragraph(&split.body[2])[0].bold);
+        }
+        for joined in [
+            joined.clone(),
+            docx_to_writer(&writer_to_docx(&joined).unwrap()).unwrap(),
+        ] {
+            assert!(joined.professional.revisions.is_empty());
+            assert_eq!(joined.professional.sections[0].start_block, 1);
+            assert_eq!(joined.body.len(), 2);
+            assert_eq!(text(paragraph(&joined.body[0])), "界🙂余");
+        }
+    }
+}
+
+#[test]
+fn reviewed_break_relocates_comments_and_copies_paragraph_formats() {
+    use syntra_doc_engine::writer::{
+        CommentAnchor, DocumentComment,
+        ReviewDecision::{Accept, Reject},
+    };
+    let mut doc = docx_to_writer(&standard_docx(&format!(
+        r#"<w:p><w:pPr><w:keepNext/></w:pPr>{}{}{}</w:p>"#,
+        run("甲🙂"),
+        change("del", 1, r#"<w:r><w:br w:type="page"/></w:r>"#),
+        run("Beta")
     )))
     .unwrap();
-    assert!(matches!(doc.body[1], Block::PageBreak));
-    let marks = &doc.professional.revisions;
-    assert_eq!(marks.len(), 2);
-    assert_eq!(
-        (
-            marks[0].block_index,
-            marks[0].offset,
-            marks[0].text.as_str()
-        ),
-        (0, Some(1), "A")
+    let Block::Paragraph(p) = &doc.body[0] else {
+        panic!()
+    };
+    doc.professional.comments.push(DocumentComment {
+        id: 9,
+        author: "A".into(),
+        timestamp: None,
+        text: "right".into(),
+        start: CommentAnchor {
+            block_id: p.id,
+            offset: 4,
+        },
+        end: CommentAnchor {
+            block_id: p.id,
+            offset: 6,
+        },
+    });
+    let pending = docx_to_writer(&writer_to_docx(&doc).unwrap()).unwrap();
+    for (choice, index, start) in [(Accept, 0, 3), (Reject, 2, 1)] {
+        let copy = review_copy(&pending, None, choice);
+        for doc in [
+            copy.clone(),
+            docx_to_writer(&writer_to_docx(&copy).unwrap()).unwrap(),
+        ] {
+            let Block::Paragraph(target) = &doc.body[index] else {
+                panic!()
+            };
+            let [comment] = doc.professional.comments.as_slice() else {
+                panic!()
+            };
+            assert_eq!(comment.start.block_id, target.id);
+            assert_eq!(comment.end.block_id, target.id);
+            assert_eq!(
+                (comment.start.offset, comment.end.offset),
+                (start, start + 2)
+            );
+            assert!(
+                doc.professional
+                    .paragraph_formats
+                    .iter()
+                    .any(|f| f.block_id == target.id && f.keep_next == Some(true))
+            );
+        }
+    }
+}
+
+#[test]
+fn tracked_break_decisions_keep_other_offsets_and_nested_cell_addresses() {
+    use syntra_doc_engine::writer::ReviewDecision::{Accept, Reject};
+    let br = r#"<w:r><w:br w:type="page"/></w:r>"#;
+    let body = format!(
+        r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2400"/></w:tblGrid><w:tr><w:tc><w:p>{}{}{}{}{}</w:p></w:tc></w:tr></w:tbl>"#,
+        run("甲"),
+        change("ins", 1, br),
+        run("乙"),
+        change("del", 2, br),
+        run("丙")
     );
-    assert_eq!(
-        (
-            marks[1].block_index,
-            marks[1].offset,
-            marks[1].text.as_str()
-        ),
-        (2, Some(0), "B")
-    );
+    let doc = docx_to_writer(&standard_docx(&body)).unwrap();
+    assert_eq!(doc.professional.revisions.len(), 2);
+    let partial = review_copy(&doc, Some(doc.professional.revisions[0].id), Reject);
+    let partial = docx_to_writer(&writer_to_docx(&partial).unwrap()).unwrap();
+    let [pending] = partial.professional.revisions.as_slice() else {
+        panic!()
+    };
+    assert_eq!(pending.offset, Some(2));
+    assert_eq!(pending.kind, RevisionKind::Delete);
+    for (choice, expected) in [(Accept, 1), (Reject, 3)] {
+        let resolved = review_copy(&partial, Some(pending.id), choice);
+        let copy = docx_to_writer(&writer_to_docx(&resolved).unwrap()).unwrap();
+        let Block::Table(table) = &copy.body[0] else {
+            panic!()
+        };
+        let blocks = &table.rows[0].cells[0].blocks;
+        assert_eq!(blocks.len(), expected);
+        if expected == 1 {
+            assert_eq!(text(paragraph(&blocks[0])), "甲乙丙");
+        } else {
+            assert!(matches!(blocks[1], Block::PageBreak));
+            assert_eq!(text(paragraph(&blocks[0])), "甲乙");
+            assert_eq!(text(paragraph(&blocks[2])), "丙");
+        }
+    }
 }
 
 #[test]
@@ -361,7 +603,7 @@ fn keeps_standalone_separators_in_paragraph_mark_properties_with_both_paragraphs
             .collect::<Vec<_>>(),
         ["😀First", "Second", "Last"]
     );
-    assert!(doc.metadata.import_warnings.is_empty());
+    assert!(doc.metadata.import_diagnostics.is_empty());
     let marks = &doc.professional.revisions;
     assert_eq!(marks.len(), 2);
     for (i, m) in marks.iter().enumerate() {
@@ -525,5 +767,292 @@ fn anchors_removed_cell_and_trailing_child_list_paragraph_at_the_surviving_bound
         panic!("deleted list item")
     };
     assert_eq!(snapshot["runs"][0]["text"], "Gone");
-    assert!(doc.metadata.import_warnings.is_empty());
+    assert!(doc.metadata.import_diagnostics.is_empty());
+}
+
+#[test]
+fn reviews_mixed_docx_and_reopens_remaining_ranges() {
+    use syntra_doc_engine::writer::{
+        ReviewDecision::{Accept, Reject},
+        review_changes,
+    };
+    let doc = docx_to_writer(include_bytes!("fixtures/review-mixed.docx")).unwrap();
+    let marks = &doc.professional.revisions;
+    assert_eq!(marks.len(), 5);
+    let id = |token| marks.iter().find(|m| m.text == token).unwrap().id;
+    let base = serde_json::to_value(&doc).unwrap();
+    let stage = review_changes(&base, Some(id("+")), Reject).unwrap();
+    let partial = review_changes(&stage, Some(id("!")), Accept).unwrap();
+    let reopen = |value| {
+        let bytes = writer_to_docx(&serde_json::from_value(value).unwrap()).unwrap();
+        docx_to_writer(&bytes).unwrap()
+    };
+    let pending = reopen(partial);
+    assert_eq!(pending.professional.revisions.len(), 3);
+    for m in &pending.professional.revisions {
+        let prior = marks.iter().find(|p| p.text == m.text).unwrap();
+        assert!(matches!(m.text.as_str(), "draft" | "final" | "X"));
+        assert_eq!(
+            (&m.author, m.timestamp, &m.path, m.block_index, m.offset),
+            (
+                &prior.author,
+                prior.timestamp,
+                &prior.path,
+                prior.block_index,
+                prior.offset
+            )
+        );
+    }
+    for (decision, expected) in [(Accept, "Review final"), (Reject, "Review draft")] {
+        let final_doc = reopen(review_changes(&base, None, decision).unwrap());
+        assert_eq!(text(paragraph(&final_doc.body[0])), expected);
+        assert!(final_doc.professional.revisions.is_empty());
+    }
+}
+
+#[test]
+fn paragraph_marks_join_physical_neighbors_inside_cells_and_across_list_levels() {
+    use syntra_doc_engine::writer::{
+        ReviewDecision::{Accept, Reject},
+        review_changes,
+    };
+    let doc = docx_to_writer(include_bytes!("fixtures/review-boundaries.docx")).unwrap();
+    let marks = &doc.professional.revisions;
+    assert_eq!(marks.len(), 6);
+    assert_eq!(doc.professional.comments.len(), 4);
+    let base = serde_json::to_value(&doc).unwrap();
+    let read = |v: serde_json::Value| {
+        let bytes = writer_to_docx(&serde_json::from_value(v).unwrap()).unwrap();
+        docx_to_writer(&bytes).unwrap()
+    };
+    let partial = review_changes(&base, Some(marks[4].id), Accept).unwrap();
+    let reopened = read(partial.clone());
+    assert_eq!(reopened.professional.revisions.len(), 5);
+    let remaining = &reopened.professional.revisions[4];
+    assert_eq!(
+        remaining.path,
+        vec![
+            RevisionPathStep::ListItem { index: 0 },
+            RevisionPathStep::ListItem { index: 0 }
+        ]
+    );
+    assert_eq!(remaining.offset, Some(7));
+    for (action, body, north, south, items) in [
+        (
+            Accept,
+            ["AlphaBeta", "Gamma"],
+            vec!["NorthEast"],
+            vec!["South", "West"],
+            vec![
+                ("ParentChild", vec!["Sibling"]),
+                ("Next", vec!["Leaf"]),
+                ("Last", vec![]),
+            ],
+        ),
+        (
+            Reject,
+            ["Alpha", "BetaGamma"],
+            vec!["North", "East"],
+            vec!["SouthWest"],
+            vec![
+                ("Parent", vec!["Child", "SiblingNext", "Leaf"]),
+                ("Last", vec![]),
+            ],
+        ),
+    ] {
+        let result = read(review_changes(&base, None, action).unwrap());
+        assert!(result.professional.revisions.is_empty());
+        assert_eq!(result.body.len(), 5);
+        let comments = &result.professional.comments;
+        assert_eq!(comments.len(), 4);
+        let comment = |id| comments.iter().find(|c| c.id == id).unwrap();
+        let c = comment(10);
+        assert_eq!(c.author, "Alex");
+        assert_eq!(
+            (c.start.offset, c.end.offset),
+            if action == Accept { (2, 7) } else { (2, 2) }
+        );
+        assert_eq!(c.start.block_id == c.end.block_id, action == Accept);
+        let cells = comment(12);
+        assert_eq!((cells.start.offset, cells.end.offset), (2, 3));
+        assert_ne!(cells.start.block_id, cells.end.block_id);
+        let levels = comment(19);
+        assert_eq!(
+            (levels.start.offset, levels.end.offset),
+            if action == Reject { (3, 9) } else { (3, 2) }
+        );
+        assert_eq!(
+            levels.start.block_id == levels.end.block_id,
+            action == Reject
+        );
+        let child = comment(25);
+        assert_eq!(
+            (child.start.offset, child.end.offset),
+            if action == Accept { (9, 10) } else { (3, 4) }
+        );
+        assert_eq!(
+            result.body[..2]
+                .iter()
+                .map(|b| text(paragraph(b)))
+                .collect::<Vec<_>>(),
+            body
+        );
+        let Block::Table(table) = &result.body[2] else {
+            panic!()
+        };
+        for (cell, expected) in table.rows[0].cells.iter().zip([north, south]) {
+            assert_eq!(
+                cell.blocks
+                    .iter()
+                    .map(|b| text(paragraph(b)))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        let Block::List(list) = &result.body[3] else {
+            panic!()
+        };
+        assert_eq!(list.items.len(), items.len());
+        for (item, (parent, children)) in list.items.iter().zip(items) {
+            assert_eq!(text(&item.runs), parent);
+            assert_eq!(
+                item.children
+                    .iter()
+                    .map(|c| text(&c.runs))
+                    .collect::<Vec<_>>(),
+                children
+            );
+        }
+        assert_eq!(text(paragraph(&result.body[4])), "End");
+    }
+}
+
+#[test]
+fn comment_endpoints_follow_ordinary_edits_and_reviewed_unicode_replacements() {
+    use syntra_doc_engine::writer::{
+        ReviewDecision::{Accept, Reject},
+        WriterDocument, review_changes, track_text_changes,
+    };
+    let mut doc = docx_to_writer(include_bytes!("fixtures/review-boundaries.docx")).unwrap();
+    doc.professional.revisions.clear();
+    let base = serde_json::to_value(&doc).unwrap();
+    let mut next = base.clone();
+    next["body"][0]["runs"][0]["text"] = serde_json::json!("\u{1f600}\u{4e2d}Al");
+    track_text_changes(&base, &mut next, None);
+    assert_eq!(next["professional"]["comments"][0]["start"]["offset"], 4);
+    let mut draft = next.clone();
+    draft["body"][0]["runs"][0]["text"] = serde_json::json!("A");
+    track_text_changes(&next, &mut draft, Some("Dev"));
+    for (choice, offset) in [(Accept, 1), (Reject, 4)] {
+        let resolved: WriterDocument =
+            serde_json::from_value(review_changes(&draft, None, choice).unwrap()).unwrap();
+        let reloaded = docx_to_writer(&writer_to_docx(&resolved).unwrap()).unwrap();
+        assert_eq!(reloaded.professional.comments[0].start.offset, offset);
+    }
+    doc.professional.comments[0].start.offset = 99;
+    assert!(writer_to_docx(&doc).is_err());
+}
+
+#[test]
+fn review_across_plain_and_numbered_paragraphs_retains_left_layout_and_anchors() {
+    use syntra_doc_engine::writer::{
+        ReviewDecision::{Accept, Reject},
+        WriterDocument, review_changes,
+    };
+    let doc = docx_to_writer(include_bytes!("fixtures/review-transitions.docx")).unwrap();
+    let base = serde_json::to_value(&doc).unwrap();
+    let marks = &doc.professional.revisions;
+    assert_eq!(marks.len(), 4);
+    let reopen = |v| {
+        let reviewed: WriterDocument = serde_json::from_value(v).unwrap();
+        docx_to_writer(&writer_to_docx(&reviewed).unwrap()).unwrap()
+    };
+    let partial = review_changes(&base, Some(marks[0].id), Accept).unwrap();
+    let saved = reopen(partial.clone());
+    assert_eq!(saved.professional.revisions.len(), 3);
+    assert_eq!(
+        saved.professional.revisions[0].path,
+        [
+            RevisionPathStep::ListItem { index: 0 },
+            RevisionPathStep::ListItem { index: 0 }
+        ]
+    );
+    for input in [&base, &partial] {
+        let accepted = reopen(review_changes(input, None, Accept).unwrap());
+        assert!(accepted.professional.revisions.is_empty());
+        assert_eq!(text(paragraph(&accepted.body[0])), "IntroFirst");
+        let Block::List(first) = &accepted.body[1] else {
+            panic!()
+        };
+        assert_eq!(text(&first.items[0].runs), "Second");
+        assert_eq!(text(&first.items[0].children[0].runs), "Child");
+        let Block::List(last) = &accepted.body[6] else {
+            panic!()
+        };
+        assert_eq!(text(&last.items[0].runs), "LastAfter");
+        let comments = &accepted.professional.comments;
+        assert_eq!(comments.len(), 4);
+        assert_eq!(comments[0].start.block_id, comments[0].end.block_id);
+        assert_eq!(comments[0].end.offset, 7);
+        assert_eq!(comments[3].end.offset, 6);
+    }
+    let rejected = reopen(review_changes(&base, None, Reject).unwrap());
+    assert!(rejected.professional.revisions.is_empty());
+    let Block::List(first) = &rejected.body[1] else {
+        panic!()
+    };
+    assert_eq!(text(&first.items[1].children[0].runs), "ChildTail");
+    assert_eq!(text(paragraph(&rejected.body[2])), "LeadSolo");
+    assert_eq!(text(paragraph(&rejected.body[3])), "Middle");
+    assert_eq!(rejected.professional.comments[1].end.offset, 7);
+    assert_eq!(rejected.professional.comments[2].end.offset, 6);
+}
+
+#[test]
+fn reviewing_table_terminators_never_joins_cells_or_consumes_surrounding_paragraphs() {
+    use syntra_doc_engine::writer::{
+        ReviewDecision::{Accept, Reject},
+        WriterDocument, review_changes,
+    };
+    let doc = docx_to_writer(include_bytes!("fixtures/review-edges.docx")).unwrap();
+    let base = serde_json::to_value(&doc).unwrap();
+    let marks = &doc.professional.revisions;
+    assert_eq!(marks.len(), 4);
+    for action in [Accept, Reject] {
+        let mut individual = base.clone();
+        for (i, mark) in marks.iter().enumerate() {
+            individual = review_changes(&individual, Some(mark.id), action).unwrap();
+            assert_eq!(
+                individual["professional"]["revisions"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3 - i
+            );
+        }
+        let bulk = review_changes(&base, None, action).unwrap();
+        assert_eq!(individual, bulk);
+        let result: WriterDocument = serde_json::from_value(bulk).unwrap();
+        let saved = docx_to_writer(&writer_to_docx(&result).unwrap()).unwrap();
+        assert_eq!(text(paragraph(&saved.body[0])), "Before");
+        let Block::Table(table) = &saved.body[1] else {
+            panic!()
+        };
+        let cells = &table.rows[0].cells;
+        assert_eq!(text(paragraph(&cells[0].blocks[0])), "East");
+        assert_eq!(text(paragraph(&cells[1].blocks[0])), "West");
+        assert_eq!(
+            text(paragraph(&saved.body[2])),
+            if action == Reject {
+                "AfterEnd"
+            } else {
+                "After"
+            }
+        );
+        assert_eq!(saved.professional.comments.len(), 2);
+        assert_eq!(
+            saved.professional.comments[1].end.offset,
+            if action == Reject { 7 } else { 2 }
+        );
+    }
 }

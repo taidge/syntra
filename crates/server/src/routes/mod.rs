@@ -163,7 +163,7 @@ fn file_routes() -> Router {
                     Router::with_path("pdf")
                         .get(handlers::pdf::get_pdf)
                         .put(handlers::pdf::save_pdf)
-                        .push(Router::with_path("restore").post(handlers::pdf::restore_pdf))
+                        .push(Router::with_path("restore").post(handlers::pdf::save_pdf))
                         .push(Router::with_path("convert").post(handlers::pdf::convert_pdf)),
                 )
                 .push(Router::with_path("order").put(handlers::files::set_file_order))
@@ -210,6 +210,7 @@ fn document_routes() -> Router {
                 .push(
                     Router::with_path("export/{format}").post(handlers::documents::export_document),
                 )
+                .push(Router::with_path("note-preview").post(handlers::documents::note_preview))
                 .push(Router::with_path("versions").get(handlers::documents::list_versions))
                 .push(Router::with_path("versions/diff").get(handlers::documents::diff_versions))
                 .push(

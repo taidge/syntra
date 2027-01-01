@@ -22,6 +22,8 @@ DROP INDEX conversion_ready;
 CREATE INDEX conversion_fifo ON conversion_jobs(created_at,id)
     WHERE status IN ('pending','processing');
 ",
+    "ALTER TABLE conversion_jobs ADD COLUMN diagnostics_json TEXT;",
+    "CREATE UNIQUE INDEX users_username ON users(username); DROP INDEX idx_users_email;",
 ];
 
 #[derive(diesel::QueryableByName, PartialEq)]
@@ -143,6 +145,38 @@ mod tests {
                 "SELECT COUNT(*) AS total FROM pragma_table_info('users') WHERE name='tenant_id'"
             ),
             1
+        );
+    }
+
+    #[test]
+    fn duplicate_usernames_block_migration_without_reassigning_accounts() {
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        let previous = &BATCHES[..5];
+        apply(&mut conn, previous).unwrap();
+        conn.batch_execute(
+            "INSERT INTO users(id,username,email,password_hash) VALUES
+            ('one','same','a@example.test','a'), ('two','same','b@example.test','b')",
+        )
+        .unwrap();
+        assert!(run(&mut conn).is_err());
+        assert_eq!(
+            count(
+                &mut conn,
+                "SELECT count(*) AS total FROM users WHERE username='same'"
+            ),
+            2
+        );
+        assert_eq!(apply(&mut conn, previous).unwrap(), 0);
+        conn.batch_execute("UPDATE users SET username='different' WHERE id='two'")
+            .unwrap();
+        run(&mut conn).unwrap();
+        assert!(
+            conn.batch_execute("UPDATE users SET username='same' WHERE id='two'")
+                .is_err()
+        );
+        assert!(
+            conn.batch_execute("UPDATE users SET email='a@example.test' WHERE id='two'")
+                .is_err()
         );
     }
 

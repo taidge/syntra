@@ -3,6 +3,14 @@ use super::*;
 #[path = "calculation.rs"]
 mod calculation;
 use calculation::{CalculationCell, CalculationInput};
+use syntra_doc_engine::calc::{
+    AutoFilter, ColorFilter, DateGroup, FilterMask, FilterRule, TextRun,
+};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "office_history.rs"]
+mod office_history;
+#[path = "recovery.rs"]
+mod recovery;
 #[path = "snapshot_merge.rs"]
 mod snapshot_merge;
 
@@ -18,8 +26,14 @@ mod clipboard_events;
 #[cfg(target_arch = "wasm32")]
 #[path = "pointer_events.rs"]
 mod pointer_events;
+#[cfg(target_arch = "wasm32")]
+#[path = "print.rs"]
+mod print;
 
 pub(super) fn cell_input_text(cell: &serde_json::Value) -> String {
+    if !cell["array"]["member"].is_null() {
+        return String::new();
+    }
     if let Some(formula) = cell["formula"].as_str() {
         if formula.starts_with('=') {
             formula.into()
@@ -37,6 +51,7 @@ fn calculated_text(value: &syntra_doc_engine::calc::CellValue) -> String {
         CellValue::Number(n) => format_number_default(*n),
         CellValue::Boolean(v) => if *v { "TRUE" } else { "FALSE" }.into(),
         CellValue::Text(s) | CellValue::Date(s) => s.clone(),
+        CellValue::Error(s) if matches!(s.as_str(), "#SPILL!" | "#CALC!") => s.clone(),
         CellValue::Error(s) => format!("#ERR: {s}"),
     }
 }
@@ -72,6 +87,8 @@ type CalculatedCells = HashMap<CellKey, syntra_doc_engine::calc::CellValue>;
 #[derive(Clone)]
 struct CalculationCache {
     values: CalculatedCells,
+    spills: HashMap<usize, std::collections::HashSet<(u32, u32)>>,
+    filters: HashMap<usize, FilterMask>,
     #[cfg(target_arch = "wasm32")]
     pending: Option<Rc<CalculationInput>>,
 }
@@ -99,7 +116,7 @@ struct Book {
     dirty: bool,
     calculation: RefCell<Option<CalculationCache>>,
     conflict: Option<serde_json::Value>,
-    conflict_cell: Option<CellKey>,
+    conflict_location: Option<String>,
 }
 impl Default for Book {
     fn default() -> Self {
@@ -119,56 +136,12 @@ impl Default for Book {
             dirty: false,
             calculation: RefCell::new(None),
             conflict: None,
-            conflict_cell: None,
+            conflict_location: None,
         }
     }
 }
 impl Book {
-    fn hydrate(&mut self, mut content: serde_json::Value) {
-        // Normalize historical keyed cells before both the editor and the
-        // serializer index them, retaining their typed payload and comments.
-        for sheet in content
-            .get_mut("sheets")
-            .and_then(|value| value.as_array_mut())
-            .into_iter()
-            .flatten()
-        {
-            let Some(cells) = sheet["cells"].as_object() else {
-                continue;
-            };
-            let coordinates = cells
-                .keys()
-                .map(|key| syntra_doc_engine::CellRef::from_legacy_key(key))
-                .collect::<Option<Vec<_>>>();
-            if let Some(coordinates) = coordinates {
-                let cells = sheet["cells"].take();
-                if let serde_json::Value::Object(entries) = cells {
-                    sheet["cells"] = serde_json::Value::Array(
-                        coordinates
-                            .into_iter()
-                            .zip(entries)
-                            .map(|(point, (_, cell))| serde_json::json!([point, cell]))
-                            .collect(),
-                    );
-                }
-            }
-        }
-        // Structural edits read the raw pivot metadata. Apply the engine's migration
-        // before any edits, preserving unrelated fields in the original JSON.
-        if content["pivot_tables"]
-            .as_array()
-            .is_some_and(|pivots| pivots.iter().any(|p| p.get("output_rows").is_none()))
-            && let Ok(book) = serde_json::from_value::<syntra_doc_engine::Workbook>(content.clone())
-            && let Some(pivots) = content["pivot_tables"].as_array_mut()
-        {
-            for (raw, migrated) in pivots.iter_mut().zip(book.pivot_tables) {
-                if raw.get("output_rows").is_none() {
-                    raw["output_rows"] = migrated.output_rows.into();
-                    raw["source_start"]["row"] = migrated.source_start.row.into();
-                    raw["target"]["row"] = migrated.target.row.into();
-                }
-            }
-        }
+    fn hydrate(&mut self, content: serde_json::Value) {
         let content = Native::from_doc(content);
         let (mut sheets, mut cells, mut styles, merged_cells) = hydrate_workbook(&content);
         if sheets.is_empty() {
@@ -179,7 +152,7 @@ impl Book {
         }
         self.calculation.borrow_mut().take();
         self.conflict = None;
-        self.conflict_cell = None;
+        self.conflict_location = None;
         self.snapshot = CalcSnapshot {
             sheets,
             cells,
@@ -194,21 +167,13 @@ impl Book {
         self.revision += 1;
     }
     fn recovery_json(&self, base_version: i32, remote_version: i32) -> Result<String, String> {
-        #[derive(serde::Serialize)]
-        struct Recovery<'a> {
-            base_version: i32,
-            remote_version: i32,
-            base: serde_json::Value,
-            local: serde_json::Value,
-            remote: &'a serde_json::Value,
-        }
         let remote = self.conflict.as_ref().ok_or("Conflict already resolved")?;
-        serde_json::to_string(&Recovery {
+        serde_json::to_string(&recovery::Recovery {
             base_version,
             remote_version,
             base: self.baseline.as_ref().clone().into_document(),
             local: self.serialize_raw(),
-            remote,
+            remote: remote.clone(),
         })
         .map_err(|e| e.to_string())
     }
@@ -216,21 +181,25 @@ impl Book {
         incoming > base && (self.conflict.is_none() || incoming > remote)
     }
     fn apply_snapshot(&mut self, remote: serde_json::Value) -> bool {
+        let valid = Native::valid_remote(&remote);
+        if !valid || self.conflict.is_some() {
+            self.conflict_location = (!valid)
+                .then(|| "Invalid server workbook. Download both versions to recover.".into());
+            self.conflict = Some(remote);
+            return false;
+        }
         if !self.dirty && self.undo.entries.is_empty() && self.redo.entries.is_empty() {
             self.hydrate(remote);
             return true;
-        }
-        if self.conflict.is_some() || !Native::valid_remote(&remote) {
-            self.conflict_cell = None;
-            self.conflict = Some(remote);
-            return false;
         }
         let remote = Native::from_doc(remote);
         let merged = match snapshot_merge::merge(&self.baseline, self, &remote) {
             Ok(plan) => plan,
             Err(cell) => {
-                self.conflict_cell = cell;
-                if let Some((mut projected, plan)) = snapshot_merge::project(self, &remote) {
+                let mut location = None;
+                if let Some((mut projected, plan)) =
+                    snapshot_merge::project(self, &remote, &mut location)
+                {
                     projected.accept_merge(remote, plan);
                     *self = projected;
                     return true;
@@ -242,6 +211,14 @@ impl Book {
                 if self.baseline.layout.is_null() && !self.content["id"].is_string() {
                     self.content = Rc::new(remote.clone());
                 }
+                self.conflict_location = Some(match cell {
+                    Some((si, r, c)) => format!(
+                        "Conflict at {}!{}",
+                        self.snapshot.sheets[si],
+                        cell_ref(r, c)
+                    ),
+                    None => location.unwrap_or_else(|| "Workbook conflict".into()),
+                });
                 self.conflict = Some(remote.into_document());
                 return false;
             }
@@ -288,7 +265,6 @@ impl Book {
         self.undo.capture(&self.snapshot, keys);
         self.changed();
     }
-    #[cfg(any(test, target_arch = "wasm32"))]
     fn clear_cells(
         &mut self,
         sheet: usize,
@@ -429,7 +405,8 @@ impl Book {
                 Some(v) => Cow::Borrowed(v),
                 None => Cow::Owned(serde_json::json!({"comment":null})),
             };
-            if original.is_none_or(|v| cell_input_text(v) != value) {
+            let replaced = original.is_none_or(|v| cell_input_text(v) != value);
+            if replaced {
                 let edited = CalculationCell::edited(value);
                 let changed = cell.to_mut();
                 changed["formula"] = serde_json::json!(edited.formula);
@@ -441,6 +418,11 @@ impl Book {
                 .unwrap_or_default();
             let default_style = CellStyle::default();
             let next = self.snapshot.styles.get(&key).unwrap_or(&default_style);
+            if (replaced || previous.text_color != next.text_color)
+                && cell.get("text_runs").is_some()
+            {
+                cell.to_mut().as_object_mut().unwrap().remove("text_runs");
+            }
             if &previous != next {
                 let before = style_to_value(&previous);
                 let after = style_to_value(next);
@@ -494,25 +476,48 @@ impl Book {
             return;
         }
         let input = CalculationInput::from_workbook(&self.snapshot, &self.content);
-        let mut values = input.constants();
+        let mut cache = CalculationCache {
+            values: input.constants(),
+            filters: HashMap::new(),
+            spills: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            pending: None,
+        };
         #[cfg(target_arch = "wasm32")]
         if input.needs_worker() {
-            *self.calculation.borrow_mut() = Some(CalculationCache {
-                values,
-                pending: Some(Rc::new(input)),
-            });
+            cache.pending = Some(Rc::new(input));
+            *self.calculation.borrow_mut() = Some(cache);
             return;
         }
-        values.extend(
+        self.store_results(
+            &mut cache,
             input
                 .calculate(usize::MAX)
                 .expect("calculation fits in memory"),
         );
-        *self.calculation.borrow_mut() = Some(CalculationCache {
-            values,
-            #[cfg(target_arch = "wasm32")]
-            pending: None,
-        });
+        *self.calculation.borrow_mut() = Some(cache);
+    }
+
+    fn store_results(&self, cache: &mut CalculationCache, results: calculation::FormulaResults) {
+        for (key, value) in results {
+            // Worker results at coordinates with no formula input and no
+            // fixed-array owner exist only for the current spill extent.
+            if self.snapshot.cells.get(&key).is_none_or(String::is_empty)
+                && self
+                    .content
+                    .records
+                    .get(&key)
+                    .is_none_or(|v| v["array"].is_null())
+            {
+                cache
+                    .spills
+                    .entry(key.0)
+                    .or_default()
+                    .insert((key.1, key.2));
+            }
+            cache.values.insert(key, value);
+        }
+        cache.filters.clear();
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -547,8 +552,94 @@ impl Book {
         if cache.pending.take().is_none() {
             return false;
         }
-        cache.values.extend(values);
+        self.store_results(cache, values);
         true
+    }
+
+    fn auto_filter(&self, si: usize) -> Option<AutoFilter> {
+        AutoFilter::deserialize(self.content.fields(si).get("auto_filter")?).ok()
+    }
+
+    fn text_runs(&self, key: CellKey) -> Vec<TextRun> {
+        let Some(record) = self.content.records.get(&key) else {
+            return vec![];
+        };
+        let Some(runs) = record.get("text_runs") else {
+            return vec![];
+        };
+        let Some(value) = self.snapshot.cells.get(&key) else {
+            return vec![];
+        };
+        let current = self.snapshot.styles.get(&key).map_or("", |s| &s.text_color);
+        if cell_input_text(record) != *value
+            || style_from_json(&record["format"]).text_color != current
+        {
+            return vec![];
+        }
+        <Vec<TextRun> as serde::Deserialize>::deserialize(runs)
+            .ok()
+            .filter(|runs| TextRun::valid(value, runs))
+            .unwrap_or_default()
+    }
+
+    fn filter_mask(&self, si: usize) -> Option<FilterMask> {
+        self.content.fields(si).get("auto_filter")?;
+        self.ensure_calculated();
+        let mut cache = self.calculation.borrow_mut();
+        let cache = cache.as_mut()?;
+        if let Some(mask) = cache.filters.get(&si) {
+            return Some(mask.clone());
+        }
+        let filter = self.auto_filter(si)?;
+        let extra = cache
+            .spills
+            .get(&si)
+            .into_iter()
+            .flatten()
+            .map(|&(r, c)| (si, r, c))
+            .filter(|k| !self.snapshot.cells.contains_key(k));
+        let cells = self
+            .snapshot
+            .cells
+            .sheet(si)
+            .map(|(key, _)| key)
+            .chain(extra)
+            .filter_map(|key| cache.values.get(&key).map(|value| (key.1, key.2, value)));
+        let colored_blanks = filter
+            .columns
+            .values()
+            .any(|rule| matches!(rule, FilterRule::Color(_)))
+            .then(|| self.snapshot.styles.sheet(si))
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !cache.values.contains_key(key))
+            .map(|((_, row, col), _)| (row, col, &CellValue::Empty));
+        let mask = filter.project(
+            cells.chain(colored_blanks),
+            self.content["metadata"]["date1904"] == true,
+            |row, col, value, color| {
+                let selected = |style: &CellStyle| {
+                    let text = if color.font {
+                        &style.text_color
+                    } else {
+                        &style.fill_color
+                    };
+                    (!text.is_empty()).then(|| color.matches(text))
+                };
+                let inherited = conditional_style_for(&self.content, si, row, col, value)
+                    .as_ref()
+                    .and_then(selected)
+                    .or_else(|| self.snapshot.styles.get(&(si, row, col)).and_then(selected))
+                    .unwrap_or(color.rgb.is_none());
+                if color.font {
+                    color.matches_runs(inherited, &self.text_runs((si, row, col)))
+                } else {
+                    inherited
+                }
+            },
+        );
+        cache.filters.insert(si, mask.clone());
+        Some(mask)
     }
 
     fn display(&self, si: usize, row: u32, col: u32) -> String {
@@ -562,6 +653,29 @@ impl Book {
             .map(calculated_text)
             .or_else(|| self.snapshot.cells.get(&(si, row, col)).cloned())
             .unwrap_or_default()
+    }
+    fn alignment_class(&self, key: CellKey, align: &str) -> &'static str {
+        use syntra_doc_engine::calc::HAlign;
+        let resolved = match align {
+            "left" => HAlign::Left,
+            "center" => HAlign::Center,
+            "right" => HAlign::Right,
+            _ => {
+                self.ensure_calculated();
+                let cache = self.calculation.borrow();
+                HAlign::General.resolve(
+                    cache
+                        .as_ref()
+                        .and_then(|c| c.values.get(&key))
+                        .unwrap_or(&CellValue::Empty),
+                )
+            }
+        };
+        match resolved {
+            HAlign::Right => " cell-align-right",
+            HAlign::Center => " cell-align-center",
+            _ => " cell-align-left",
+        }
     }
     fn numeric(&self, si: usize, row: u32, col: u32) -> Option<f64> {
         self.ensure_calculated();
@@ -584,7 +698,12 @@ impl Book {
                 .snapshot
                 .cells
                 .get(&key)
-                .is_some_and(|input| input.starts_with('=')))
+                .is_some_and(|input| input.starts_with('='))
+                && !self
+                    .content
+                    .records
+                    .get(&key)
+                    .is_some_and(|v| !v["array"].is_null()))
             .then_some(&CellValue::Empty)
         })
     }
@@ -596,12 +715,114 @@ impl Book {
         conditional_style_for(&self.content, si, row, col, value)
     }
 
+    /// On a report sheet refresh the report. On a source sheet selecting its
+    /// full rectangle, including headings, can extend all linked reports.
+    fn refresh_pivots(&mut self, si: usize, range: MergedRange) -> Result<usize, String> {
+        use syntra_doc_engine::calc::PivotTable;
+        let ids = self.snapshot.cells.ids();
+        let mut layout = self.layout_fields();
+        let missing = || crate::i18n::t("calc.pivot_refresh_selection");
+        let mut patches = Vec::new();
+        let mut outputs = std::collections::HashSet::new();
+        let mut first = None;
+        self.ensure_calculated();
+        {
+            let cache = self.calculation.borrow();
+            let values = &cache.as_ref().expect("calculated").values;
+            for raw in layout["pivot_tables"].as_array_mut().ok_or_else(missing)? {
+                let mut pivot: PivotTable =
+                    serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+                let from_source = ids[si] == pivot.source_sheet_id
+                    && range.start
+                        == (
+                            pivot.source_start.row.saturating_sub(1),
+                            pivot.source_start.col,
+                        )
+                    && range.end.1 == pivot.source_end.col
+                    && range.end.0 >= pivot.source_end.row;
+                if from_source {
+                    pivot.source_end.row = range.end.0;
+                } else if ids[si] != pivot.target_sheet_id {
+                    continue;
+                }
+                let src = ids
+                    .iter()
+                    .position(|id| *id == pivot.source_sheet_id)
+                    .ok_or_else(missing)?;
+                let dest = ids
+                    .iter()
+                    .position(|id| *id == pivot.target_sheet_id)
+                    .ok_or_else(missing)?;
+                first.get_or_insert(dest);
+                let result = pivot.project(|row, col| {
+                    self.resolved_cell(values, (src, row, col))
+                        .ok_or_else(|| crate::i18n::t("calc.pivot_needs_values"))
+                })?;
+                let rows = result.len() as u32;
+                pivot.validate_output(rows, |row, col| {
+                    let key = (dest, row, col);
+                    self.snapshot.cells.get(&key).is_some_and(|s| !s.is_empty())
+                        || self
+                            .content
+                            .records
+                            .get(&key)
+                            .is_some_and(|v| !v["array"].is_null())
+                })?;
+                let extent = pivot.output_rows.max(rows);
+                if patches.len() + 2 * extent as usize > MAX_RANGE_CELLS {
+                    return Err(format!("Pivot output exceeds {MAX_RANGE_CELLS} cells"));
+                }
+                for offset in 0..extent {
+                    let pair = result.get(offset as usize);
+                    for col in 0..2 {
+                        let key = (dest, pivot.target.row + offset, pivot.target.col + col);
+                        if !outputs.insert(key) {
+                            return Err("Pivot reports overlap".into());
+                        }
+                        let mut record = self
+                            .content
+                            .records
+                            .get(&key)
+                            .map(|v| (**v).clone())
+                            .unwrap_or_else(|| serde_json::json!({"comment":null}));
+                        let value = match pair {
+                            Some((name, _)) if col == 0 => CellValue::Text(name.clone()),
+                            Some((_, amount)) => CellValue::Number(*amount),
+                            None => CellValue::Empty,
+                        };
+                        record["formula"] = serde_json::Value::Null;
+                        record["value"] = serde_json::json!(value);
+                        record.as_object_mut().unwrap().remove("text_runs");
+                        let text = cell_input_text(&record);
+                        patches.push((key, text, record));
+                    }
+                }
+                pivot.output_rows = rows;
+                *raw = serde_json::json!(pivot);
+            }
+        }
+        let first = first.ok_or_else(missing)?;
+        self.validate_edits(patches.iter().map(|(key, text, _)| (*key, text.as_str())))?;
+        let mut change = StructuralChange::new(self, layout, None);
+        change.replacements = patches
+            .into_iter()
+            .map(|(k, text, record)| (k, Some(text), Some(record)))
+            .collect();
+        if !self.commit_structure(change) {
+            return Err("Pivot refresh exceeds undo budget".into());
+        }
+        Ok(first)
+    }
+
     fn add_pivot(
         &mut self,
         si: usize,
         range: MergedRange,
     ) -> std::result::Result<usize, &'static str> {
         use syntra_doc_engine::calc::{PivotTable, Sheet};
+        if !range.fits_batch() {
+            return Err("calc.pivot_selection");
+        }
         let mut content = self.layout_fields();
         // Project only the selection, preserving typed constants and requiring
         // all selected formulas to have completed in the worker.
@@ -668,7 +889,7 @@ impl Book {
             for pair in sheet["cells"].as_array_mut().into_iter().flatten() {
                 let row = pair[0]["row"].as_u64().unwrap_or(0) as u32;
                 let col = pair[0]["col"].as_u64().unwrap_or(0) as u32;
-                if !pair[1]["formula"].is_null() {
+                if !pair[1]["formula"].is_null() || !pair[1]["array"].is_null() {
                     pair[1]["value"] = serde_json::to_value(
                         cache
                             .values
@@ -696,14 +917,18 @@ struct Editor {
     extra: Cage<Vec<(u32, u32)>>,
     extend: Cage<bool>,
     additive: Cage<bool>,
-    filter: Cage<Option<(u32, String)>>,
     formula: Cage<String>,
     formula_draft: Cage<Option<(usize, u32, u32)>>,
     editing: Cage<Option<(usize, u32, u32)>>,
     fill_preview: Cage<Option<MergedRange>>,
     resize_preview: Cage<Option<(bool, u32, f64)>>,
     status: Cage<String>,
-    layout: Cage<u64>,
+    filter_error: Cage<String>,
+}
+enum FilterEdit {
+    Set(FilterRule),
+    ClearColumn,
+    ClearAll,
 }
 impl Editor {
     fn range(self) -> MergedRange {
@@ -718,7 +943,6 @@ impl Editor {
         if !window.contains(point) {
             self.window.revise(|v| *v = window.reveal(point));
             self.pending_focus.revise(|v| *v = Some(point));
-            self.layout.revise(|v| *v += 1);
         }
     }
     fn check_size(self, range: MergedRange) -> bool {
@@ -742,7 +966,7 @@ impl Editor {
             })
             .or_else(|| {
                 self.book
-                    .with(|b| resolve_named_range(b.content.as_ref(), address))
+                    .with(|b| resolve_named_range(&b.content, self.sheet.get(), address))
             });
         let Some((sheet, range)) = destination else {
             self.status
@@ -752,10 +976,8 @@ impl Editor {
         if !self.check_size(range) || !self.finish_edit(false) {
             return;
         }
-        if sheet != self.sheet.get() || self.filter.get().is_some() {
+        if sheet != self.sheet.get() {
             self.sheet.revise(|v| *v = sheet);
-            self.filter.revise(|v| *v = None);
-            self.layout.revise(|v| *v += 1);
         }
         if range.start == range.end {
             self.activate(range.start);
@@ -772,6 +994,13 @@ impl Editor {
             return;
         }
         let raw = self.book.with(|b| {
+            if b.content
+                .records
+                .get(&(si, r, c))
+                .is_some_and(|v| !v["array"]["member"].is_null())
+            {
+                return b.display(si, r, c);
+            }
             b.snapshot
                 .cells
                 .get(&(si, r, c))
@@ -913,33 +1142,38 @@ impl Editor {
             (origin.0 as i32 + dr).clamp(0, NUM_ROWS as i32 - 1) as u32,
             (origin.1 as i32 + dc).clamp(0, NUM_COLS as i32 - 1) as u32,
         );
-        // A sparse filtered sheet can have a million empty rows between matches.
-        if dr != 0
-            && let Some((column, query)) = self.filter.get()
-        {
-            let query = query.to_lowercase();
-            let row = self.book.with(|book| {
-                book.snapshot
-                    .cells
-                    .iter()
-                    .filter_map(|((sheet, row, col), value)| {
-                        (sheet == si
-                            && col == column
-                            && (if dr > 0 {
-                                row >= target.0 && row < NUM_ROWS
-                            } else {
-                                row <= target.0
-                            })
-                            && value.to_lowercase().contains(&query))
-                        .then_some(row)
-                    })
-                    .min_by_key(|row| row.abs_diff(target.0))
-            });
-            match row {
-                Some(row) => target.0 = row,
-                None if dr < 0 => target.0 = 0, // Header
-                None => return,
+        if !self.book.with(|book| {
+            let fields = book.content.fields(si);
+            for (index, delta, column, limit) in [
+                (&mut target.0, dr, false, NUM_ROWS),
+                (&mut target.1, dc, true, NUM_COLS),
+            ] {
+                if delta == 0 {
+                    continue;
+                }
+                let mask = if column { None } else { book.filter_mask(si) };
+                loop {
+                    if let Some(mask) = &mask {
+                        let Some(next) = mask.visible_from(*index, delta > 0) else {
+                            return false;
+                        };
+                        *index = next;
+                    }
+                    if !axis_hidden(fields, column, *index) {
+                        break;
+                    }
+                    let Some(next) = index
+                        .checked_add_signed(delta.signum())
+                        .filter(|&i| i < limit)
+                    else {
+                        return false;
+                    };
+                    *index = next;
+                }
             }
+            true
+        }) {
+            return;
         }
         if extend || self.extend.get() {
             let target = self.book.with(|b| {
@@ -983,14 +1217,7 @@ impl Editor {
         self.anchor.revise(|v| *v = point);
         self.end.revise(|v| *v = point);
         self.extra.revise(Vec::clear);
-        let raw = self.book.with(|b| {
-            b.snapshot
-                .cells
-                .get(&(sheet, point.0, point.1))
-                .cloned()
-                .unwrap_or_default()
-        });
-        self.formula.revise(|v| *v = raw);
+        self.read_active();
     }
     fn edit_formula(self, value: String) {
         let (r, c) = self.active.get();
@@ -1007,6 +1234,21 @@ impl Editor {
             .revise(|draft| *draft = dirty.then_some(target));
         self.formula.revise(|formula| *formula = value);
     }
+    fn apply_formula(self) {
+        if !self.finish_edit(false) {
+            return;
+        }
+        let point = self.active.get();
+        if self.filtered_out(self.sheet.get(), point.0) {
+            self.step(1, 0, false);
+            if self.active.get() == point {
+                self.step(-1, 0, false);
+            }
+        }
+        let active = self.active.get();
+        self.pending_focus.revise(|v| *v = Some(active));
+    }
+
     fn commit(self, value: String) {
         let (r, c) = self.active.get();
         let target = self.formula_draft.get().unwrap_or((self.sheet.get(), r, c));
@@ -1077,12 +1319,35 @@ impl Editor {
             }
         });
     }
+    // Preserve selection by identity across reorders, remote replacements
+    // and history. Never navigate to a hidden tab by its old ordinal.
+    fn update_book(self, update: impl FnOnce(&mut Book)) {
+        let index = self.sheet.get_untracked();
+        let (next, changed) = self.book.revise(|book| {
+            let old = book.snapshot.cells.ids().get(index).copied();
+            update(book);
+            let ids = book.snapshot.cells.ids();
+            let visible = |i: &usize| book.content.visibility(*i).is_visible();
+            let selected = old
+                .and_then(|id| ids.iter().position(|v| *v == id))
+                .filter(visible);
+            let next = selected
+                .or_else(|| (0..book.snapshot.sheets.len()).find(visible))
+                .unwrap_or(0);
+            (next, selected.is_none())
+        });
+        if changed || next != index {
+            self.finish_edit(true);
+            self.sheet.revise(|v| *v = next);
+            self.activate(if changed {
+                (0, 0)
+            } else {
+                self.active.get_untracked()
+            });
+        }
+    }
     fn history(self, redo: bool) {
-        self.book.revise(|b| b.travel(redo));
-        let count = self.book.with(|b| b.snapshot.sheets.len());
-        self.sheet
-            .revise(|v| *v = (*v).min(count.saturating_sub(1)));
-        self.layout.revise(|v| *v += 1);
+        self.update_book(|b| b.travel(redo));
         self.activate(self.active.get());
     }
     fn merge(self, unmerge: bool) {
@@ -1092,8 +1357,39 @@ impl Editor {
             end: self.end.get(),
         }
         .normalized();
+        if !unmerge && self.intersects_array(si, range) {
+            return;
+        }
         self.book.revise(|b| b.change_merge(si, range, unmerge));
-        self.layout.revise(|v| *v += 1);
+    }
+    fn intersects_array(self, si: usize, range: MergedRange) -> bool {
+        let overlap = self.book.with(|b| {
+            b.content.records.arrays(si).any(|(p, a)| {
+                a.end(&p).is_some_and(|end| {
+                    p.row <= range.end.0
+                        && end.row >= range.start.0
+                        && p.col <= range.end.1
+                        && end.col >= range.start.1
+                })
+            })
+        });
+        if overlap {
+            self.status
+                .revise(|v| *v = "Cannot change part of an array formula".into());
+        }
+        overlap
+    }
+    fn clear_selection(self, styles: bool) {
+        let si = self.sheet.get();
+        let cells = self.selected();
+        let mut result = Ok(());
+        self.book
+            .revise(|b| result = b.clear_cells(si, cells, styles));
+        if let Err(error) = result {
+            self.status.revise(|v| *v = error);
+        } else {
+            self.read_active();
+        }
     }
     fn sort(self, descending: bool) {
         let si = self.sheet.get();
@@ -1105,6 +1401,15 @@ impl Editor {
         } else {
             (a.0.min(z.0), a.0.max(z.0))
         };
+        if self.intersects_array(
+            si,
+            MergedRange {
+                start: (first, 0),
+                end: (last, NUM_COLS - 1),
+            },
+        ) {
+            return;
+        }
         let col = self.active.get().1;
         if self.book.with(|b| {
             merged_range_overlaps(
@@ -1165,6 +1470,185 @@ impl Editor {
         };
         self.drag_fill(source, range);
     }
+    // Only structural changes rebuild the grid. Ordinary filters toggle existing
+    // rows. With merged cells the physical span depends on the visible axes.
+    fn grid_shape(self) -> GridShape {
+        let si = self.sheet.get();
+        let window = self.window.get();
+        self.book.with(|book| {
+            let ranges: Vec<_> = book
+                .snapshot
+                .merged_cells
+                .get(&si)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|range| range.overlaps(window))
+                .collect();
+            let sheet = book.content.fields(si);
+            let mask = if ranges.is_empty() {
+                None
+            } else {
+                let _ = self.calculation_epoch.get();
+                book.filter_mask(si)
+            };
+            let rows: Vec<_> = (window.start.0..=window.end.0)
+                .filter(|&r| {
+                    !axis_hidden(sheet, false, r) && !mask.as_ref().is_some_and(|m| m.hidden(r))
+                })
+                .collect();
+            let columns: Vec<_> = (window.start.1..=window.end.1)
+                .filter(|&c| !axis_hidden(sheet, true, c))
+                .collect();
+            // Only rich cells need child widgets. Keep the normal label path for plain grids.
+            let mut rich = Vec::new();
+            for &row in &rows {
+                for &col in &columns {
+                    if book
+                        .content
+                        .records
+                        .get(&(si, row, col))
+                        .is_some_and(|v| v.get("text_runs").is_some())
+                    {
+                        rich.push((row, col));
+                    }
+                }
+            }
+            GridShape {
+                rich,
+                si,
+                window,
+                ranges,
+                rows,
+                columns,
+            }
+        })
+    }
+
+    fn filtered_out(self, si: usize, row: u32) -> bool {
+        let _ = self.calculation_epoch.get();
+        self.book
+            .with(|book| book.filter_mask(si).is_some_and(|m| m.hidden(row)))
+    }
+
+    fn color_column(self, font: bool, input: &str) {
+        if let Some(color) = ColorFilter::parse(font, input.trim()) {
+            self.change_filter(FilterEdit::Set(FilterRule::Color(color)));
+        } else {
+            self.filter_error.revise(|s| {
+                *s = if font {
+                    "Enter a color such as #3366FF or auto in Column filter"
+                } else {
+                    "Enter a color such as #3366FF or none in Column filter"
+                }
+                .into()
+            });
+        }
+    }
+
+    fn date_column(self, input: &str) {
+        let dates: Option<std::collections::BTreeSet<_>> =
+            input.split(',').map(DateGroup::parse).collect();
+        if let Some(dates) = dates {
+            self.change_filter(FilterEdit::Set(FilterRule::Values {
+                values: Default::default(),
+                dates,
+                blank: false,
+            }))
+        } else {
+            self.filter_error.revise(|s| {
+                *s = "Enter dates such as 2024, 2025-02 or 2026-03-01 09:30 in Column filter".into()
+            });
+        }
+    }
+
+    fn rank_column(self, top: bool, input: &str) {
+        let text = input.trim();
+        let percent = text.ends_with('%');
+        let amount = text.strip_suffix('%').unwrap_or(text).trim().parse().ok();
+        if let Some(rule) = amount.and_then(|n| FilterRule::rank(top, percent, n)) {
+            self.change_filter(FilterEdit::Set(rule));
+        } else {
+            self.filter_error
+                .revise(|s| *s = "Enter 1 to 500 items or 1% to 100% in Column filter".into());
+        }
+    }
+    fn change_filter(self, edit: FilterEdit) {
+        self.filter_error.revise(String::clear);
+        if !self.finish_edit(false) {
+            return;
+        }
+        let si = self.sheet.get();
+        let col = self.active.get().1;
+        let selection = self.range();
+        let mut filter = self.book.with(|b| b.auto_filter(si));
+        if let FilterEdit::Set(rule) = edit {
+            if self.book.with(|b| {
+                b.snapshot
+                    .merged_cells
+                    .get(&si)
+                    .is_some_and(|v| !v.is_empty())
+            }) {
+                self.filter_error
+                    .revise(|v| *v = "Unmerge cells before filtering rows".into());
+                return;
+            }
+            let current = filter.get_or_insert_with(|| {
+                let range = if selection.start.0 != selection.end.0 {
+                    selection
+                } else {
+                    let end = self.book.with(|b| {
+                        b.snapshot
+                            .cells
+                            .sheet(si)
+                            .fold((0, col), |(r, c), ((_, row, column), _)| {
+                                (r.max(row), c.max(column))
+                            })
+                    });
+                    MergedRange { start: (0, 0), end }
+                };
+                AutoFilter {
+                    range: range.into(),
+                    columns: Default::default(),
+                }
+            });
+            if !(current.range.start.col..=current.range.end.col).contains(&col) {
+                self.filter_error
+                    .revise(|v| *v = "Select a column inside the filter range".into());
+                return;
+            }
+            current.columns.insert(col, rule);
+        } else {
+            let Some(current) = &mut filter else {
+                return;
+            };
+            if matches!(edit, FilterEdit::ClearAll) {
+                filter = None;
+            } else {
+                current.columns.remove(&col);
+            }
+        }
+        let header = filter.as_ref().map(|f| f.range.start.row);
+        self.metadata(|content, si, _| {
+            let sheet = &mut content["sheets"][si];
+            if let Some(filter) = filter {
+                sheet["auto_filter"] = serde_json::json!(filter);
+            } else {
+                sheet.as_object_mut().unwrap().remove("auto_filter");
+            }
+        });
+        // Do not leave the formula bar targeting a row the user just filtered out.
+        if let Some(row) = header
+            && self.book.with(|b| {
+                !axis_hidden(b.content.fields(si), false, row)
+                    && b.filter_mask(si)
+                        .is_some_and(|mask| mask.hidden(self.active.get().0))
+            })
+        {
+            self.activate((row, col));
+        }
+    }
+
     fn metadata(self, operation: impl FnOnce(&mut serde_json::Value, usize, MergedRange)) {
         let si = self.sheet.get();
         let range = MergedRange {
@@ -1192,12 +1676,15 @@ impl Editor {
     }
     fn move_sheet(self, right: bool) {
         let from = self.sheet.get();
-        let to = if right {
-            from + 1
-        } else {
-            from.saturating_sub(1)
-        };
-        if from != to && to < self.book.with(|b| b.snapshot.sheets.len()) {
+        let to = self.book.with(|book| {
+            let visible = |i: &usize| book.content.visibility(*i).is_visible();
+            if right {
+                (from + 1..book.snapshot.sheets.len()).find(visible)
+            } else {
+                (0..from).rev().find(visible)
+            }
+        });
+        if let Some(to) = to {
             self.sheet_command(SheetEdit::MoveTo(to));
         }
     }
@@ -1217,17 +1704,17 @@ impl Editor {
         self.sheet_command(SheetEdit::Axis(edit));
     }
     fn sheet_command(self, edit: SheetEdit) {
+        self.sheet_command_at(self.sheet.get(), edit);
+    }
+    fn sheet_command_at(self, target: usize, edit: SheetEdit) {
         if !self.finish_edit(false) {
             return;
         }
         let reset = matches!(
             edit,
-            SheetEdit::Add | SheetEdit::Duplicate | SheetEdit::Delete
+            SheetEdit::Add | SheetEdit::Duplicate | SheetEdit::Delete | SheetEdit::Visibility(_)
         );
-        match self
-            .book
-            .revise(|book| book.edit_sheet(self.sheet.get(), edit))
-        {
+        match self.book.revise(|book| book.edit_sheet(target, edit)) {
             Ok(index) => {
                 self.sheet.revise(|v| *v = index);
                 self.status.revise(String::clear);
@@ -1236,7 +1723,6 @@ impl Editor {
                 } else {
                     self.read_active();
                 }
-                self.layout.revise(|v| *v += 1);
             }
             Err(error) => self.status.revise(|v| *v = error),
         }
@@ -1394,19 +1880,19 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         extra: scope.cage(Vec::new()),
         extend: scope.cage(false),
         additive: scope.cage(false),
-        filter: scope.cage(None),
         formula: scope.cage(String::new()),
         formula_draft: scope.cage(None),
         editing: scope.cage(None),
         fill_preview: scope.cage(None),
         resize_preview: scope.cage(None),
+        filter_error: scope.cage(String::new()),
         status: scope.cage("Loading document…".to_owned()),
-        layout: scope.cage(0),
     };
     #[cfg(target_arch = "wasm32")]
     {
         pointer_events::install(&scope, ed);
         clipboard_events::install(&scope, ed);
+        print::install(&scope, ed);
     }
     let loaded = scope.cage(false);
     let version = scope.cage(0i32);
@@ -1432,7 +1918,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                         .book
                         .with(|b| b.conflict.is_none() || doc.version > remote_version.get())
                 {
-                    ed.book.revise(|book| {
+                    ed.update_book(|book| {
                         book.apply_snapshot(doc.content);
                     });
                     if ed.book.with(|book| book.conflict.is_some()) {
@@ -1454,7 +1940,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     }
                 }
                 loaded.revise(|v| *v = true);
-                ed.layout.revise(|v| *v += 1);
                 record_file_open(doc.file_id, &load_token).await;
             }
             Err(error) => ed
@@ -1493,7 +1978,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             ed.book.revise(|book| book.observe_commit(content, None));
                             version.revise(|value| *value = server_version);
                         } else {
-                            ed.book.revise(|book| {
+                            ed.update_book(|book| {
                                 book.apply_snapshot(content);
                             });
                             if ed.book.with(|book| book.conflict.is_some()) {
@@ -1511,7 +1996,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                                 });
                             }
                             loaded.revise(|value| *value = true);
-                            ed.layout.revise(|value| *value += 1);
                         }
                     }
                     CollabMessage::Participants { users } => collaborators.revise(|peers| {
@@ -1644,7 +2128,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     }
                     DocumentSave::Changed(snapshot) => {
                         if ed.book.with(|book|book.accepts_version(snapshot.version,version.get(),remote_version.get())) {
-                            ed.book.revise(|book| {
+                            ed.update_book(|book| {
                                 book.apply_snapshot(snapshot.content);
                             });
                             if ed.book.with(|book| book.conflict.is_some()) {
@@ -1652,7 +2136,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             } else {
                                 version.revise(|value| *value = snapshot.version);
                             }
-                            ed.layout.revise(|value| *value += 1);
                         }
                         failed.revise(|value| *value = ed.book.with(|book| book.dirty));
                         ed.status.revise(|value| {
@@ -1824,6 +2307,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         ),
         Box::new(text().class("calc-document-name").content(title)),
         Box::new(text().class("save-status").content(ed.status)),
+        Box::new(recovery::controls(&scope, auth, ed.status)),
         action("Save", {
             let save = save_edits.clone();
             move || save()
@@ -1835,15 +2319,16 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 let save = save.clone();
                 move || {
                     let save = save.clone();
+                    let can_resolve = scope.bond(move || {
+                        ed.book
+                            .with(|b| b.conflict.as_ref().is_some_and(Native::valid_remote))
+                    });
                     row().class("editor-conflict").fill((
                         text().content(scope.bond(move || {
-                            ed.book.with(|b| match b.conflict_cell {
-                                Some((si, r, c)) => format!(
-                                    "Conflict at {}!{}",
-                                    b.snapshot.sheets[si],
-                                    syntra_doc_engine::CellRef::new(r, c).to_a1()
-                                ),
-                                None => "Workbook conflict".into(),
+                            ed.book.with(|b| {
+                                b.conflict_location
+                                    .clone()
+                                    .unwrap_or_else(|| "Workbook conflict".into())
                             })
                         })),
                         sapid::button()
@@ -1869,11 +2354,12 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                         sapid::button()
                             .theme(crate::components::ui::theme())
                             .label("Use server version")
+                            .enabled(can_resolve)
                             .on_press(move || {
                                 let remote = ed.book.with(|book| book.conflict.clone());
-                                if let Some(remote) = remote {
+                                if let Some(remote) = remote.filter(|_| can_resolve.get()) {
                                     ed.finish_edit(true);
-                                    ed.book.revise(|book| book.hydrate(remote));
+                                    ed.update_book(|book| book.hydrate(remote));
                                     ed.read_active();
                                     version.revise(|value| *value = remote_version.get());
                                     failed.revise(|value| *value = false);
@@ -1883,11 +2369,15 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                         sapid::button()
                             .theme(crate::components::ui::theme())
                             .label("Keep my version")
+                            .enabled(can_resolve)
                             .on_press(move || {
+                                if !can_resolve.get() {
+                                    return;
+                                }
                                 version.revise(|value| *value = remote_version.get());
                                 ed.book.revise(|book| {
                                     book.conflict = None;
-                                    book.conflict_cell = None;
+                                    book.conflict_location = None;
                                     book.changed();
                                 });
                                 failed.revise(|value| *value = false);
@@ -1970,18 +2460,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         toolbar_action("Sort descending", move || ed.sort(true)),
         toolbar_action("Fill down", move || ed.fill(true)),
         toolbar_action("Fill right", move || ed.fill(false)),
-        toolbar_action("Clear cells", move || {
-            let si = ed.sheet.get();
-            let cells = ed.selected();
-            ed.book.revise(|b| {
-                b.checkpoint_cells(cells.iter().map(|&(r, c)| (si, r, c)));
-                for (r, c) in cells {
-                    b.snapshot.cells.remove(&(si, r, c));
-                    b.snapshot.styles.remove(&(si, r, c));
-                }
-            });
-            ed.formula.revise(String::clear);
-        }),
+        toolbar_action("Clear cells", move || ed.clear_selection(true)),
         toolbar_action(
             "Copy selection",
             clipboard_command(scope.downgrade(), ed, ClipboardCommand::Copy),
@@ -2003,8 +2482,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     "charts",
                     serde_json::json!({
                         "id":uuid::Uuid::new_v4(),"title":"Chart","chart_type":"Bar",
-                        "data_start":{"row":range.start.0,"col":range.start.1},
-                        "data_end":{"row":range.end.0,"col":range.end.1},
+                        "source":{"Selection":{"start":{"row":range.start.0,"col":range.start.1},"end":{"row":range.end.0,"col":range.end.1}}},
                         "anchor_start":{"row":row,"col":col},
                         "anchor_end":{"row":row+12,"col":col+8}
                     }),
@@ -2127,8 +2605,11 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             pending_export.revise(|request| *request = None);
         }
     });
-    let export: Vec<Box<dyn Widget>> = ["xlsx", "csv", "pdf"]
-        .into_iter()
+    let export: Vec<Box<dyn Widget>> = syntra_core::types::DocumentType::Calc
+        .exports()
+        .server
+        .iter()
+        .copied()
         .map(|format| {
             let id = id.clone();
             let token = token.clone();
@@ -2193,9 +2674,11 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             .item(
                 sapid::menu_item("print")
                     .label(crate::i18n::t("menu.file.print"))
-                    .on_activate(|| {
+                    .on_activate(move || {
                         #[cfg(target_arch = "wasm32")]
-                        if let Some(window) = web_sys::window() {
+                        if ed.finish_edit(false)
+                            && let Some(window) = web_sys::window()
+                        {
                             let _ = window.print();
                         }
                     }),
@@ -2407,6 +2890,18 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 let current=content["sheets"][si]["frozen_cols"].as_u64().unwrap_or(0);
                 content["sheets"][si]["frozen_cols"]=serde_json::json!(if current>0{0}else{range.start.1+1});
             })),
+            sapid::button().theme(crate::components::ui::theme()).label("Refresh pivot").on_press(move||{
+                if !ed.finish_edit(false) { return; }
+                let si = ed.sheet.get();
+                let range = ed.range();
+                match ed.book.revise(|book| book.refresh_pivots(si,range)) {
+                    Ok(target) => {
+                        ed.sheet.revise(|v| *v = target);
+                        ed.activate((0,0));
+                    }
+                    Err(message) => ed.status.revise(|v| *v=message),
+                }
+            }),
             sapid::button().theme(crate::components::ui::theme()).label("Pivot summary").on_press(move||{
                 if !ed.finish_edit(false) { return; }
                 let si = ed.sheet.get();
@@ -2415,7 +2910,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     Ok(target) => {
                         ed.sheet.revise(|v| *v = target);
                         ed.activate((0,0));
-                        ed.layout.revise(|v| *v += 1);
                     }
                     Err(message) => ed.status.revise(|v| *v=crate::i18n::t(message)),
                 }
@@ -2466,9 +2960,9 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                     if let glory::render::Event::Keyboard { command, .. } = event {
                         match command {
                             glory::render::KeyboardCommand::Submit => {
-                                ed.commit(ed.formula.get());
-                                let (r, c) = ed.active.get();
-                                ed.activate(((r + 1).min(NUM_ROWS - 1), c));
+                                if ed.finish_edit(false) {
+                                    ed.step(1,0,false);
+                                }
                             }
                             glory::render::KeyboardCommand::Dismiss => {
                                 ed.finish_edit(true);
@@ -2483,7 +2977,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 }),
             sapid::button().theme(crate::components::ui::theme())
                 .name("Apply formula").label("✓")
-                .on_press(move || ed.commit(ed.formula.get())),
+                .on_press(move || ed.apply_formula()),
         )),
         row().class("clipboard-toolbar").style(clipboard_open.map(|open|Style::new().display(if *open { Display::Flex } else { Display::None }))).fill((
             sapid::text_field().theme(crate::components::ui::theme()).name("Selection data (tab separated)").multiline(true).value(clipboard)
@@ -2494,7 +2988,8 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 clipboard_events::request_paste_text(ed, clipboard.get());
             }),
         )),
-        row().class("selection-toolbar").style(selection_open.map(|open|Style::new().display(if *open { Display::Flex } else { Display::None }))).fill((
+        col().style(selection_open.map(|open|Style::new().display(if *open { Display::Flex } else { Display::None })))
+        .fill(row().class("selection-toolbar").fill((
             control("Selection range", selection, move |v| {
                 selection.revise(|s| *s = v)
             }),
@@ -2516,23 +3011,32 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 }),
             sapid::checkbox().theme(crate::components::ui::theme()).label("Add cells to selection").checked(ed.additive)
                 .on_checked_change(move|value|ed.additive.revise(|v|*v=value)),
-            control("Column filter",filter_query,move|value|filter_query.revise(|v|*v=value)),
-            sapid::button().theme(crate::components::ui::theme()).label("Filter column").on_press(move||{
-                if ed.book.with(|b|b.snapshot.merged_cells.get(&ed.sheet.get()).is_some_and(|v|!v.is_empty())) {
-                    ed.status.revise(|v|*v="Unmerge cells before filtering rows".into());return;
-                }
-                ed.filter.revise(|v|*v=Some((ed.active.get().1,filter_query.get())));ed.layout.revise(|v|*v+=1);
+            control("Column filter",filter_query,move|value| {
+                ed.filter_error.revise(String::clear);
+                filter_query.revise(|v|*v=value);
             }),
-            sapid::button().theme(crate::components::ui::theme()).label("Clear filter").on_press(move||{ed.filter.revise(|v|*v=None);ed.layout.revise(|v|*v+=1);}),
-        )),
+            sapid::button().theme(crate::components::ui::theme()).label("Filter column").on_press(move||{
+                let text = filter_query.get();
+                ed.change_filter(if text.is_empty() {FilterEdit::ClearColumn} else {FilterEdit::Set(FilterRule::contains(&text))});
+            }),
+            sapid::button().theme(crate::components::ui::theme()).label("Filter dates").on_press(move||ed.date_column(&filter_query.get())),
+            sapid::button().theme(crate::components::ui::theme()).label("Filter fill").on_press(move||ed.color_column(false, &filter_query.get())),
+            sapid::button().theme(crate::components::ui::theme()).label("Filter font").on_press(move||ed.color_column(true, &filter_query.get())),
+            sapid::button().theme(crate::components::ui::theme()).label("Top N or %").on_press(move||ed.rank_column(true,&filter_query.get())),
+            sapid::button().theme(crate::components::ui::theme()).label("Bottom N or %").on_press(move||ed.rank_column(false,&filter_query.get())),
+            sapid::button().theme(crate::components::ui::theme()).label("Clear filter").on_press(move||{
+                filter_query.revise(String::clear);
+                ed.change_filter(FilterEdit::ClearAll);
+            }),
+        ))).fill(text().class("filter-error").content(ed.filter_error)),
         when(loaded, {
             let weak = scope.downgrade();
             move || {
                 let weak = weak.clone();
-                each(scope_bond(&weak, move || vec![ed.layout.get()]))
-                    .key(|generation| *generation)
-                    .children(move |_| {
-                        widget(move|scope| grid_context(scope,ed).build(scope))
+                each(scope_bond(&weak, move || vec![ed.grid_shape()]))
+                    .key(|shape| shape.clone())
+                    .children(move |row| {
+                        widget(move|scope| grid_context(scope,ed,row.value.get()).build(scope))
                     })
             }
         }),
@@ -2544,6 +3048,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                             .sheets
                             .iter()
                             .enumerate()
+                            .filter(|(i, _)| b.content.visibility(*i).is_visible())
                             .map(|(i, n)| (i, n.clone()))
                             .collect::<Vec<_>>()
                     })
@@ -2558,7 +3063,6 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                         .label(scope_label(sheet)).on_press(move || {
                         ed.sheet.revise(|v| *v = index);
                         ed.activate((0, 0));
-                        ed.layout.revise(|v| *v += 1);
                     })
                 }),
             sapid::button().theme(crate::components::ui::theme()).name("Add sheet").label("+").class("sheet-tab-add").on_press(move || {
@@ -2573,6 +3077,19 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             }),
             sapid::button().theme(crate::components::ui::theme()).label("Rename sheet")
                 .on_press(move || ed.rename_sheet(sheet_name.get())),
+            sapid::button().theme(crate::components::ui::theme()).label("Hide sheet").on_press(move || {
+                ed.sheet_command(SheetEdit::Visibility(SheetVisibility::Hidden));
+            }),
+            each(scope.bond(move || ed.book.with(|b| {
+                b.snapshot.sheets.iter().enumerate()
+                    .filter(|(i, _)| b.content.visibility(*i) == SheetVisibility::Hidden)
+                    .map(|(i, name)| (i, format!("Unhide {name}")))
+                    .collect::<Vec<_>>()
+            }))).key(|(i,_)| *i).children(move |row| {
+                let index = row.value.get().0;
+                sapid::button().theme(crate::components::ui::theme()).label(scope_label(row.value))
+                    .on_press(move || ed.sheet_command_at(index, SheetEdit::Visibility(SheetVisibility::Visible)))
+            }),
             sapid::button().theme(crate::components::ui::theme()).label("Delete sheet").on_press(move || {
                 ed.sheet_command(SheetEdit::Delete);
             }),)),
@@ -2587,17 +3104,14 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 }
                 let si = ed.sheet.get();
                 let active = ed.active.get();
-                let mut found = ed.book.with(|b| {
-                    b.snapshot
-                        .cells
-                        .iter()
-                        .filter(|((s, _, _), v)| *s == si && v.contains(&query))
-                        .map(|((_, r, c), _)| (r, c))
-                        .collect::<Vec<_>>()
+                let found = ed.book.with(|b| {
+                    b.snapshot.cells.sheet(si)
+                        .filter(|(_, value)| value.contains(&query))
+                        .map(|((_, row, col), _)| (row, col))
+                        .min_by_key(|point| (*point <= active, *point))
                 });
-                found.sort_unstable();
-                if let Some(point) = found.iter().find(|p| **p > active).or(found.first()) {
-                    ed.activate(*point);
+                if let Some(point) = found {
+                    ed.activate(point);
                 } else {
                     ed.status.revise(|v| *v = "No matches".into());
                 }
@@ -2607,7 +3121,7 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 let replacement = replace.get();
                 if !query.is_empty() {
                     ed.book.revise(|b| {
-                        let keys: Vec<_> = b.snapshot.cells.iter()
+                        let keys: Vec<_> = b.snapshot.cells.sheet(ed.sheet.get())
                             .filter(|(_, v)| v.contains(&query)).map(|(k, _)| k).collect();
                         if keys.is_empty() { return; }
                         let replacements:Vec<_>=keys.iter().map(|key|b.snapshot.cells[key].replace(&query,&replacement)).collect();
@@ -2628,6 +3142,11 @@ pub fn Calc(scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
         crate::components::version_history::VersionHistory(scope.clone(),auth,id.clone(),versions_open, version),
         when(ai_open,{let id=id.clone();move||{let id=id.clone();widget(move|scope|crate::components::ai_assist::AiAssist(scope.clone(),auth,id.clone()).build(scope))}}),)),
         row().class("status-bar").fill((
+            when(scope.bond(move || ed.book.with(|b| b.undo.notice.or(b.redo.notice).is_some())), move || {
+                text().class("calc-history-notice").content(ed.book.map(|b| {
+                    b.undo.notice.or(b.redo.notice).map(crate::i18n::t).unwrap_or_default()
+                }))
+            }),
             text().content(scope.bond(move || {
                 let _ = ed.calculation_epoch.get();
                 let (r, c) = ed.active.get();
@@ -2702,7 +3221,7 @@ fn color(value: &str) -> Option<Color> {
     let n = u32::from_str_radix(value, 16).ok()?;
     Some(Color((n >> 16) as u8, (n >> 8) as u8, n as u8, 255))
 }
-use syntra_doc_engine::calc::{SheetEdit, sheet_name_taken};
+use syntra_doc_engine::calc::{SheetEdit, SheetVisibility, sheet_name_taken};
 impl Book {
     fn layout_fields(&self) -> serde_json::Value {
         let mut root = self.content.metadata();
@@ -2727,7 +3246,6 @@ impl Book {
     // The engine validates and edits sheet geometry and references. The cell
     // store stays resident and applies the same coordinate transform in place.
     fn edit_sheet(&mut self, index: usize, edit: SheetEdit) -> Result<usize, String> {
-        use syntra_doc_engine::calc::{Sheet, Workbook};
         if let SheetEdit::MoveTo(to) = edit
             && self.content["sheets"]
                 .as_array()
@@ -2750,6 +3268,19 @@ impl Book {
             }
             return Ok(to);
         }
+        let (active, change) = self.prepare_structure(index, edit)?;
+        if !self.commit_structure(change) {
+            return Err(crate::i18n::t("calc.undo_budget"));
+        }
+        Ok(active)
+    }
+
+    fn prepare_structure(
+        &self,
+        index: usize,
+        edit: SheetEdit,
+    ) -> Result<(usize, StructuralChange), String> {
+        use syntra_doc_engine::calc::{Sheet, Workbook};
         let mut content = if matches!(edit, SheetEdit::Axis(_)) {
             self.content.axis_metadata(index)
         } else {
@@ -2757,6 +3288,19 @@ impl Book {
         };
         let mut model = Workbook::new(String::new());
         model.sheets.clear();
+        // Only hydrate geometry whose references can move. Never load image bytes or chart caches.
+        let target = self.snapshot.cells.ids().get(index).copied();
+        let delete = matches!(edit, SheetEdit::Delete);
+        let affected = delete || matches!(edit, SheetEdit::Axis(_));
+        let dependent = |id: &uuid::Uuid| {
+            let target = target?;
+            if !affected || *id == target {
+                return None;
+            }
+            self.content.drawings.get(id).filter(|d| {
+                d.chart_sheets.contains(&target) || (delete && d.chart_scopes.contains(&target))
+            })
+        };
         // Axis changes patch other validation references separately.
         for si in 0..self.snapshot.sheets.len() {
             if si != index
@@ -2765,12 +3309,18 @@ impl Book {
             {
                 let mut shell = Sheet::new(self.snapshot.sheets[si].clone());
                 shell.id = self.snapshot.cells.ids()[si];
+                if let Some(bundle) = dependent(&shell.id) {
+                    shell.charts =
+                        Vec::deserialize(&bundle.geometry["charts"]).map_err(|e| e.to_string())?;
+                }
                 model.sheets.push(shell);
                 continue;
             }
             let mut fields = self.sheet_fields(si);
             if si == index && matches!(edit, SheetEdit::Axis(_) | SheetEdit::Duplicate) {
                 self.content.attach(si, &mut fields, false);
+            } else if let Some(bundle) = self.snapshot.cells.ids().get(si).and_then(dependent) {
+                fields["charts"] = bundle.geometry["charts"].clone();
             }
             if fields.get("id").is_none() || fields.get("frozen_rows").is_none() {
                 let mut defaults = serde_json::json!(Sheet::new(String::new()));
@@ -2785,6 +3335,14 @@ impl Book {
                 .push(serde_json::from_value(fields).map_err(|e| e.to_string())?);
         }
         let axis = if let SheetEdit::Axis(axis) = &edit {
+            if self
+                .content
+                .records
+                .arrays(index)
+                .any(|(point, a)| !a.permits(&point, *axis))
+            {
+                return Err("Cannot split an array formula".into());
+            }
             let keys = self
                 .snapshot
                 .cells
@@ -2800,7 +3358,6 @@ impl Book {
             None
         };
         let duplicate = matches!(edit, SheetEdit::Duplicate);
-        let delete = matches!(edit, SheetEdit::Delete);
         let rename = matches!(edit, SheetEdit::Rename(_));
         if let Some(value) = content.get_mut("pivot_tables") {
             model.pivot_tables = serde_json::from_value(value.take()).map_err(|e| e.to_string())?;
@@ -2817,7 +3374,8 @@ impl Book {
                 PivotConflict => "calc.pivot_edit_conflict",
                 InvalidName => "editor.calc.invalid_sheet_name",
                 DuplicateName => "editor.calc.duplicate_sheet_name",
-                MissingSheet | InvalidPosition | LastSheet => "calc.invalid_sheet_edit",
+                MissingSheet | InvalidPosition => "calc.invalid_sheet_edit",
+                LastSheet => "calc.last_visible_sheet",
             })
         })?;
         if duplicate {
@@ -2830,18 +3388,30 @@ impl Book {
                 .iter()
                 .enumerate()
                 .map(|(si, s)| {
-                    if axis.is_some() && si != index && self.content["sheets"].get(si).is_some() {
+                    let mut fields = if axis.is_some()
+                        && si != index
+                        && self.content["sheets"].get(si).is_some()
+                    {
                         serde_json::json!({"id":s.id,"name":s.name})
                     } else {
                         serde_json::json!(s)
+                    };
+                    if let Some(bundle) = dependent(&s.id) {
+                        fields["charts"] = serde_json::json!(s.charts);
+                        if let Some(images) = bundle.geometry.get("images") {
+                            fields["images"] = images.clone();
+                        }
                     }
+                    fields
                 })
                 .collect(),
         );
         if content.get("pivot_tables").is_some() {
             content["pivot_tables"] = serde_json::json!(model.pivot_tables);
         }
-        if let Some(names) = content
+        if (duplicate || delete) && content.get("named_ranges").is_some() {
+            content["named_ranges"] = serde_json::json!(model.named_ranges);
+        } else if let Some(names) = content
             .get_mut("named_ranges")
             .and_then(|n| n.as_array_mut())
         {
@@ -2866,14 +3436,28 @@ impl Book {
             }
             change.rewrite(self, index);
         }
-        if !self.commit_structure(change) {
-            return Err(crate::i18n::t("calc.undo_budget"));
-        }
-        Ok(active)
+        Ok((active, change))
     }
 }
 
+fn axis_hidden(sheet: &serde_json::Value, column: bool, index: u32) -> bool {
+    sheet[if column {
+        "hidden_columns"
+    } else {
+        "hidden_rows"
+    }]
+    .as_array()
+    .is_some_and(|hidden| {
+        hidden
+            .binary_search_by_key(&u64::from(index), |v| v.as_u64().unwrap_or(u64::MAX))
+            .is_ok()
+    })
+}
+
 fn sheet_axis_size(sheet: &serde_json::Value, column: bool, index: u32) -> f64 {
+    if axis_hidden(sheet, column, index) {
+        return 0.;
+    }
     let (key, default, maximum) = if column {
         (
             "column_widths",
@@ -2881,7 +3465,11 @@ fn sheet_axis_size(sheet: &serde_json::Value, column: bool, index: u32) -> f64 {
             2048.0,
         )
     } else {
-        ("row_heights", 24.0, 400.0)
+        (
+            "row_heights",
+            sheet["default_row_height"].as_f64().unwrap_or(24.),
+            400.0,
+        )
     };
     sheet[key][index.to_string()]
         .as_f64()
@@ -2919,14 +3507,14 @@ fn cell_style(style: &CellStyle) -> Style {
     out = out.line_height(style.font_size.parse::<f64>().unwrap_or(11.) * 96. / 72. * 1.2);
     out
 }
-fn grid_context(scope: &Scope, ed: Editor) -> impl Widget {
+fn grid_context(scope: &Scope, ed: Editor, shape: GridShape) -> impl Widget {
     let mut menu = sapid::context_menu("calc-context")
         .theme(crate::components::ui::theme())
         .size(sapid::Size::Small)
         .name("Cell actions")
         .label("Cell actions")
         .target_name("Spreadsheet actions")
-        .target(grid(scope, ed));
+        .target(grid(scope, ed, shape));
     #[cfg(target_arch = "wasm32")]
     {
         for (key, label, cut) in [("copy", "Copy", false), ("cut", "Cut", true)] {
@@ -2966,15 +3554,7 @@ fn grid_context(scope: &Scope, ed: Editor) -> impl Widget {
                 .label("Clear cells")
                 .on_activate(move || {
                     ed.finish_edit(true);
-                    let cells = ed.selected();
-                    let si = ed.sheet.get();
-                    ed.book.revise(|b| {
-                        b.checkpoint_cells(cells.iter().map(|&(r, c)| (si, r, c)));
-                        for (r, c) in cells {
-                            b.snapshot.cells.remove(&(si, r, c));
-                        }
-                    });
-                    ed.read_active();
+                    ed.clear_selection(false);
                 }),
         )
         .separator("structure")
@@ -3001,16 +3581,25 @@ fn grid_context(scope: &Scope, ed: Editor) -> impl Widget {
     view().class("calc-grid-workspace").fill(menu)
 }
 
-fn grid(scope: &Scope, ed: Editor) -> impl Widget {
-    let si = ed.sheet.get();
-    let window = ed.window.get();
-    let ranges = ed.book.with(|b| {
-        b.snapshot
-            .merged_cells
-            .get(&si)
-            .cloned()
-            .unwrap_or_default()
-    });
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GridShape {
+    rich: Vec<(u32, u32)>,
+    si: usize,
+    window: MergedRange,
+    ranges: Vec<MergedRange>,
+    rows: Vec<u32>,
+    columns: Vec<u32>,
+}
+
+fn grid(scope: &Scope, ed: Editor, shape: GridShape) -> impl Widget {
+    let GridShape {
+        rich,
+        si,
+        window,
+        ranges,
+        rows,
+        columns,
+    } = shape;
     let mut head = sapid::table_row("head").cell(
         sapid::table_header_cell("corner")
             .class("corner-cell row-header")
@@ -3022,7 +3611,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                     .on(EventKind::Activate, move |_| ed.select_range(window))
             }),
     );
-    for c in window.start.1..=window.end.1 {
+    for &c in &columns {
         head = head.cell(
             sapid::table_header_cell(format!("h{c}"))
                 .style(scope.bond(move || {
@@ -3067,21 +3656,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
     }
     let mut nodes = HashMap::new();
     let mut body = sapid::table_body();
-    for r in window.start.0..=window.end.0 {
-        if r > 0
-            && ed.filter.with(|filter| {
-                filter.as_ref().is_some_and(|(col, query)| {
-                    ed.book.with(|b| {
-                        !b.snapshot
-                            .cells
-                            .get(&(si, r, *col))
-                            .is_some_and(|v| v.to_lowercase().contains(&query.to_lowercase()))
-                    })
-                })
-            })
-        {
-            continue;
-        }
+    for &r in &rows {
         let mut row = sapid::table_row(format!("r{r}")).cell(
             sapid::table_row_header(format!("rh{r}"))
                 .class("row-header")
@@ -3090,23 +3665,9 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         let sheet = book.content.fields(si);
                         let mut style = Style::new();
                         if (r as u64) < sheet["frozen_rows"].as_u64().unwrap_or(0) {
+                            let mask = book.filter_mask(si);
                             let preceding_height: f64 = (window.start.0..r)
-                                .filter(|prior| {
-                                    *prior == 0
-                                        || !ed.filter.with(|filter| {
-                                            filter.as_ref().is_some_and(|(column, query)| {
-                                                !book
-                                                    .snapshot
-                                                    .cells
-                                                    .get(&(si, *prior, *column))
-                                                    .is_some_and(|value| {
-                                                        value
-                                                            .to_lowercase()
-                                                            .contains(&query.to_lowercase())
-                                                    })
-                                            })
-                                        })
-                                })
+                                .filter(|&prior| !mask.as_ref().is_some_and(|m| m.hidden(prior)))
                                 .map(|prior| ed.dimension(sheet, false, prior))
                                 .sum();
                             style = style.position(Position::Sticky);
@@ -3135,23 +3696,31 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                     ))
                 }),
         );
-        for c in window.start.1..=window.end.1 {
+        for &c in &columns {
             let merged = ranges
                 .iter()
                 .find(|range| range.contains((r, c)))
-                .map(|range| MergedRange {
-                    start: (
-                        window.start.0.max(range.start.0),
-                        window.start.1.max(range.start.1),
-                    ),
-                    end: (window.end.0.min(range.end.0), window.end.1.min(range.end.1)),
+                .map(|range| {
+                    let top = rows.partition_point(|&i| i < range.start.0);
+                    let left = columns.partition_point(|&i| i < range.start.1);
+                    (
+                        MergedRange {
+                            start: (rows[top], columns[left]),
+                            end: (window.end.0.min(range.end.0), window.end.1.min(range.end.1)),
+                        },
+                        rows.partition_point(|&i| i <= range.end.0) - top,
+                        columns.partition_point(|&i| i <= range.end.1) - left,
+                    )
                 });
-            if merged.is_some_and(|range| range.start != (r, c)) {
+            if merged.is_some_and(|(range, _, _)| range.start != (r, c)) {
                 continue;
             }
+            let spans = merged.map(|(_, height, width)| (height, width));
+            let merged = merged.map(|(range, _, _)| range);
             let node = scope.cage(None);
             nodes.insert((r, c), node);
             let name = cell_ref(r, c);
+            let has_runs = rich.binary_search(&(r, c)).is_ok();
             let cell_scope = scope.downgrade();
             let mut cell = sapid::table_cell(format!("c{c}"))
                 .style(scope.bond(move || {
@@ -3179,22 +3748,9 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         }
                         if (r as u64) < sheet["frozen_rows"].as_u64().unwrap_or(0) {
                             style = style.position(Position::Sticky);
+                            let mask = b.filter_mask(si);
                             let preceding_height: f64 = (window.start.0..r)
-                                .filter(|prior| {
-                                    *prior == 0
-                                        || !ed.filter.with(|filter| {
-                                            filter.as_ref().is_some_and(|(col, query)| {
-                                                !b.snapshot
-                                                    .cells
-                                                    .get(&(si, *prior, *col))
-                                                    .is_some_and(|value| {
-                                                        value
-                                                            .to_lowercase()
-                                                            .contains(&query.to_lowercase())
-                                                    })
-                                            })
-                                        })
-                                })
+                                .filter(|&prior| !mask.as_ref().is_some_and(|m| m.hidden(prior)))
                                 .map(|prior| ed.dimension(sheet, false, prior))
                                 .sum();
                             style = style.top(Length::Px(24.0 + preceding_height));
@@ -3213,6 +3769,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                     let active = ed.active.get() == (r, c);
                     let selected = in_selection((r, c), ed.anchor.get(), ed.end.get())
                         || ed.extra.with(|v| v.contains(&(r, c)));
+                    let _ = ed.calculation_epoch.get();
                     let extra = ed.book.with(|b| {
                         let style = b
                             .snapshot
@@ -3237,12 +3794,7 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                                 ""
                             },
                             if style.borders.left { " border-l" } else { "" },
-                            match style.align.as_str() {
-                                "left" => " cell-align-left",
-                                "center" => " cell-align-center",
-                                "right" => " cell-align-right",
-                                _ => "",
-                            }
+                            b.alignment_class((si, r, c), &style.align)
                         );
                         classes.push_str(if style.wrap_text.unwrap_or_default() {
                             " cell-wrap"
@@ -3380,8 +3932,37 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         },
                     )
                     .otherwise(move || {
-                        glory::ui::button()
-                            .label(value)
+                        let button = glory::ui::button();
+                        let button = if has_runs {
+                            button.fill(
+                                each(button_scope.bond(move || {
+                                    let display = value.get();
+                                    let runs = ed.book.with(|b| b.text_runs((si, r, c)));
+                                    if runs.is_empty() || !TextRun::valid(&display, &runs) {
+                                        return vec![(0, display, None)];
+                                    }
+                                    TextRun::parts(&display, &runs)
+                                        .enumerate()
+                                        .map(|(i, (part, color))| (i, part.to_owned(), color.css()))
+                                        .collect()
+                                }))
+                                .key(|(i, ..)| *i)
+                                .children(|row| {
+                                    text()
+                                        .class("calc-text-run")
+                                        .content(row.value.map(|v| v.1.clone()))
+                                        .style(row.value.map(|v| {
+                                            match v.2.as_deref().and_then(color) {
+                                                Some(rgb) => Style::new().color(rgb),
+                                                None => Style::new(),
+                                            }
+                                        }))
+                                }),
+                            )
+                        } else {
+                            button.label(value)
+                        };
+                        button
                             .name(name.clone())
                             .class("cell-button")
                             .node_ref(node)
@@ -3498,12 +4079,19 @@ fn grid(scope: &Scope, ed: Editor) -> impl Widget {
                         }),
                     ))
                 });
-            if let Some(range) = merged {
-                cell = cell
-                    .row_span(range.row_span() as u16)
-                    .column_span(range.col_span() as u16);
+            if let Some((height, width)) = spans {
+                cell = cell.row_span(height as u16).column_span(width as u16);
             }
             row = row.cell(cell);
+        }
+        if ranges.is_empty() {
+            row = row.class(scope.bond(move || {
+                if ed.filtered_out(si, r) {
+                    "calc-filtered-row".to_owned()
+                } else {
+                    String::new()
+                }
+            }));
         }
         body = body.row(row);
     }
@@ -3675,7 +4263,7 @@ fn sheet_drawing_image(book: &Book, si: usize, window: MergedRange) -> String {
     let Ok(sheet) = Sheet::deserialize(serde::de::value::MapDeserializer::new(fields)) else {
         return svg_image("<svg xmlns=\"http://www.w3.org/2000/svg\"/>".into());
     };
-    let layout = sheet.drawing_layout();
+    let layout = sheet.drawing_layout_with_filter(book.filter_mask(si).unwrap_or_default());
     let x = layout.column_offset(window.start.1);
     let y = layout.row_offset(window.start.0);
     let width = layout.column_offset(window.end.1 + 1) - x;
@@ -3736,28 +4324,40 @@ fn worksheet_chart_data(
     let cache = book.calculation.borrow();
     let values = &cache.as_ref().expect("calculated").values;
     let pending_source = std::cell::Cell::new(false);
-    let data = chart.data_with(|r, c| {
-        let key = (si, r, c);
-        let value = values.get(&key);
-        if value.is_none()
-            && book
-                .snapshot
-                .cells
-                .get(&key)
-                .is_some_and(|s| s.starts_with('='))
-        {
-            pending_source.set(true);
-        }
-        value.map(|value| {
-            (
-                value,
-                book.snapshot
-                    .styles
-                    .get(&key)
-                    .map(|style| style.number_format.as_str()),
-            )
-        })
-    });
+    let data = chart
+        .data_with(
+            book.content["metadata"]["date1904"] == true,
+            100_000,
+            |scope, name| book.content.chart_name(scope, name),
+            |id| match id {
+                Some(id) => book.snapshot.cells.ids().iter().position(|i| *i == id),
+                None => Some(si),
+            },
+            |owner, r, c| {
+                let key = (owner, r, c);
+                let value = values.get(&key);
+                if value.is_none()
+                    && book
+                        .snapshot
+                        .cells
+                        .get(&key)
+                        .is_some_and(|s| s.starts_with('='))
+                {
+                    pending_source.set(true);
+                }
+                value.map(|value| {
+                    (
+                        value,
+                        book.snapshot
+                            .styles
+                            .get(&key)
+                            .map(|style| style.number_format.as_str()),
+                    )
+                })
+            },
+        )
+        .ok()?
+        .data;
     // A pending/cancelled worker has supplied no value for this binding yet.
     // Literal/cache-only charts never depend on those bindings and stay visible.
     (!pending_source.get()).then_some(data)
@@ -3932,16 +4532,15 @@ mod tests {
                 extra: scope.cage(Vec::new()),
                 extend: scope.cage(false),
                 additive: scope.cage(false),
-                filter: scope.cage(None),
                 formula: scope.cage(String::new()),
                 formula_draft: scope.cage(None),
                 editing: scope.cage(None),
                 fill_preview: scope.cage(None),
                 resize_preview: scope.cage(None),
+                filter_error: scope.cage(String::new()),
                 status: scope.cage(String::new()),
-                layout: scope.cage(0),
             };
-            grid(scope, ed).build(scope)
+            grid(scope, ed, ed.grid_shape()).build(scope)
         }))
         .expect("valid merged grid and keyboard boundary");
         assert!(app.stats().nodes > 1300);
@@ -3991,7 +4590,132 @@ mod tests {
             });
             assert_eq!(ed.active.get(), last);
             assert_eq!(ed.selected(), [last]);
-            grid(scope, ed).build(scope)
+            grid(scope, ed, ed.grid_shape()).build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filtered_pivot_refresh_extends_all_reports_atomically_with_undo() {
+        use syntra_export::xlsx::{workbook_to_xlsx, xlsx_to_workbook};
+        let mut model = xlsx_to_workbook(include_bytes!(
+            "../../../../export/tests/fixtures/report-pivots.xlsx"
+        ))
+        .unwrap();
+        model.sheets[0].set_cell(9, 0, CellValue::Text("North".into()));
+        model.sheets[0].set_cell(9, 1, CellValue::Number(9.));
+        model.sheets[0].set_cell(9, 2, CellValue::Text("Web".into()));
+        model.sheets[0].set_cell(9, 3, CellValue::Text("Paid".into()));
+        let mut book = Book::default();
+        book.hydrate(serde_json::json!(model));
+        let range = MergedRange {
+            start: (0, 0),
+            end: (9, 3),
+        };
+        book.snapshot.cells.insert((3, 6, 1), "Other".into());
+        let before = book.serialize();
+        assert!(book.refresh_pivots(0, range).is_err());
+        assert_eq!(book.serialize(), before);
+        book.snapshot.cells.remove(&(3, 6, 1));
+        let before = book.serialize();
+        assert_eq!(book.refresh_pivots(0, range), Ok(1));
+        let after = book.serialize();
+        let result = serde_json::from_value(after.clone()).unwrap();
+        let restored = xlsx_to_workbook(&workbook_to_xlsx(&result).unwrap()).unwrap();
+        for (i, p) in restored.pivot_tables.iter().enumerate() {
+            assert_eq!((p.output_rows, p.source_end.row), (3, 9));
+            assert!(
+                matches!(&restored.sheets[i+1].get_cell(5,0).unwrap().value,CellValue::Text(s) if s=="North")
+            );
+        }
+        book.travel(false);
+        assert_eq!(book.serialize(), before);
+        book.travel(true);
+        assert_eq!(book.serialize(), after);
+    }
+
+    #[test]
+    fn worksheet_filter_follows_native_axis_history_and_xlsx_reopen() {
+        use syntra_export::xlsx::{workbook_to_xlsx, xlsx_to_workbook};
+        let mut book = Book::default();
+        book.hydrate(serde_json::json!(
+            xlsx_to_workbook(include_bytes!(
+                "../../../../export/tests/fixtures/filtered.xlsx"
+            ))
+            .unwrap()
+        ));
+        let before = book.serialize_raw()["sheets"][0]["auto_filter"].clone();
+        for edit in [
+            AxisEdit::insert(SheetAxis::Row, 1, 1),
+            AxisEdit::insert(SheetAxis::Column, 2, 1),
+        ] {
+            book.edit_sheet(0, SheetEdit::Axis(edit)).unwrap();
+        }
+        let after = book.auto_filter(0).unwrap();
+        assert_eq!(after.range.start.to_a1(), "B3");
+        assert_eq!(after.range.end.to_a1(), "E10");
+        assert!(after.columns.keys().copied().eq([1, 3]));
+        for _ in 0..2 {
+            book.travel(false);
+        }
+        assert_eq!(book.serialize_raw()["sheets"][0]["auto_filter"], before);
+        for _ in 0..2 {
+            book.travel(true);
+        }
+        let model = serde_json::from_value(book.serialize()).unwrap();
+        let restored = xlsx_to_workbook(&workbook_to_xlsx(&model).unwrap()).unwrap();
+        let sheet = &restored.sheets[0];
+        assert!(sheet.filter_mask(false).hidden_rows().eq([4, 5, 9]));
+        assert!(sheet.hidden_rows.iter().copied().eq([6, 11]));
+        assert_eq!(
+            serde_json::json!(sheet.auto_filter),
+            serde_json::json!(after)
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn worksheet_filter_recalculates_and_never_overwrites_manual_hiding() {
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let model = syntra_export::xlsx::xlsx_to_workbook(include_bytes!(
+                "../../../../export/tests/fixtures/filtered.xlsx"
+            ))
+            .unwrap();
+            let mut book = Book::default();
+            book.hydrate(serde_json::json!(model));
+            let ed = fill_test_editor(scope, book);
+            let visible = |row| ed.grid_shape().rows.contains(&row) && !ed.filtered_out(0, row);
+            assert!(visible(2) && !visible(3) && !visible(5));
+            ed.activate((2, 2));
+            ed.commit("=A1+10".into());
+            assert!(visible(2));
+            ed.activate((0, 0));
+            ed.commit("20".into());
+            assert!(!visible(2));
+            ed.history(false);
+            assert!(visible(2));
+            ed.activate((2, 1));
+            ed.change_filter(FilterEdit::Set(FilterRule::contains("West")));
+            assert_eq!(ed.active.get(), (1, 1));
+            assert!(!visible(2) && visible(3) && !visible(5));
+            let mut reopened = Book::default();
+            reopened.hydrate(ed.book.with(|b| b.serialize()));
+            let ed = fill_test_editor(scope, reopened);
+            ed.change_filter(FilterEdit::ClearAll);
+            assert!(
+                ed.grid_shape()
+                    .rows
+                    .into_iter()
+                    .take_while(|&r| r <= 11)
+                    .eq((0..=11).filter(|&r| r != 5 && r != 10))
+            );
+            ed.history(false);
+            assert!(ed.filtered_out(0, 2));
+            assert!(!ed.filtered_out(0, 3));
+            view().build(scope)
         }))
         .unwrap();
         app.clear().unwrap();
@@ -4020,7 +4744,7 @@ mod tests {
                 assert!(book.snapshot.styles[&(0, 0, right)].bold);
                 assert_eq!(book.snapshot.cells[&(0, far, 0)], "Match");
             });
-            ed.filter.revise(|v| *v = Some((0, "match".into())));
+            ed.change_filter(FilterEdit::Set(FilterRule::contains("match")));
             ed.step(1, 0, false);
             assert_eq!(ed.active.get(), (far, 0));
             assert_eq!(ed.window.get().end.0, far);
@@ -4073,15 +4797,70 @@ mod tests {
             extra: scope.cage(Vec::new()),
             extend: scope.cage(false),
             additive: scope.cage(false),
-            filter: scope.cage(None),
             formula: scope.cage(String::new()),
             formula_draft: scope.cage(None),
             editing: scope.cage(None),
             fill_preview: scope.cage(None),
             resize_preview: scope.cage(None),
+            filter_error: scope.cage(String::new()),
             status: scope.cage(String::new()),
-            layout: scope.cage(0),
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hidden_sheet_navigation_tracks_identity_after_history_and_remote_replacement() {
+        let app = App::memory();
+        app.mount(widget(|scope| {
+            let ed = fill_test_editor(scope, Book::default());
+            let mut book = syntra_export::xlsx::xlsx_to_workbook(include_bytes!(
+                "../../../../export/tests/fixtures/visibility.xlsx"
+            ))
+            .unwrap();
+            ed.update_book(|b| {
+                assert!(b.apply_snapshot(serde_json::json!(book)));
+            });
+            assert_eq!(ed.sheet.get(), 1);
+            ed.go_to("SecretInput");
+            assert_eq!(ed.sheet.get(), 1);
+            assert!(ed.status.get().contains("Unknown"));
+            book.sheets.swap(1, 3);
+            ed.update_book(|b| {
+                assert!(b.apply_snapshot(serde_json::json!(book)));
+            });
+            assert_eq!(ed.sheet.get(), 3);
+            ed.sheet_command(SheetEdit::Visibility(SheetVisibility::Hidden));
+            assert_eq!(ed.sheet.get(), 1);
+            ed.sheet_command(SheetEdit::Delete);
+            assert!(!ed.status.get().is_empty());
+            ed.history(false);
+            assert_eq!(
+                ed.book.with(|b| b.content.visibility(3)),
+                SheetVisibility::Visible
+            );
+            ed.history(true);
+            assert_eq!(
+                ed.book.with(|b| b.content.visibility(3)),
+                SheetVisibility::Hidden
+            );
+            ed.sheet_command_at(0, SheetEdit::Visibility(SheetVisibility::Visible));
+            assert_eq!(ed.sheet.get(), 0);
+            ed.history(false);
+            assert_eq!(ed.sheet.get(), 1);
+            assert_eq!(
+                ed.book.with(|b| b.content.visibility(0)),
+                SheetVisibility::Hidden
+            );
+            ed.history(true);
+            assert_eq!(
+                ed.book.with(|b| b.content.visibility(0)),
+                SheetVisibility::Visible
+            );
+            assert_eq!(ed.book.with(|b| b.numeric(3, 0, 1)), Some(18.));
+            view().build(scope)
+        }))
+        .unwrap();
+        app.clear().unwrap();
     }
 
     #[test]
@@ -4091,12 +4870,12 @@ mod tests {
         app.mount(widget(|scope| {
             let mut book = Book::default();
             book.hydrate(json!({"sheets":[
-                {"name":"Data","cells":{"A1":{"value":{"type":"Number","value":4}}}},
-                {"name":"Report","cells":{
-                    "A1":{"formula":"Data!A1","value":{"type":"Number","value":-8},"comment":"legacy"},
-                    "A2":{"value":{"type":"Text","value":"=Data!A1"}},
-                    "A3":{"value":{"type":"Text","value":"='Sam''s Data'!A1+1"}}
-                }}
+                {"name":"Data","cells":[[{"row":0,"col":0},{"value":{"type":"Number","value":4}}]]},
+                {"name":"Report","cells":[
+                    [{"row":0,"col":0},{"formula":"Data!A1","value":{"type":"Number","value":-8},"comment":"legacy"}],
+                    [{"row":1,"col":0},{"value":{"type":"Text","value":"=Data!A1"}}],
+                    [{"row":2,"col":0},{"value":{"type":"Text","value":"='Sam''s Data'!A1+1"}}]
+                ]}
             ]}));
             let ed = fill_test_editor(scope, book);
             ed.rename_sheet("rEpOrT".into());
@@ -4153,7 +4932,7 @@ mod tests {
         sheet.set_formula(1, 1, "=Inputs!A1+1".into());
         let mut chart: SheetChart = serde_json::from_value(serde_json::json!({
             "id":uuid::Uuid::new_v4(),"title":"Revenue","chart_type":"Bar",
-            "data_start":{"row":0,"col":0},"data_end":{"row":1,"col":1},
+            "source":{"Selection":{"start":{"row":0,"col":0},"end":{"row":1,"col":1}}},
             "anchor_start":{"row":3,"col":1},"anchor_end":{"row":6,"col":3}
         }))
         .unwrap();
@@ -4182,6 +4961,7 @@ mod tests {
         assert!(worksheet_chart_data(&book, 1, &chart).is_none());
         // An imported chart with only literal series still has usable data
         // when an unrelated formula is pending or its worker was cancelled.
+        chart.source = syntra_doc_engine::calc::ChartSource::Series(vec![]);
         chart.cached_data = Some(data);
         let literal = worksheet_chart_data(&book, 1, &chart).unwrap();
         assert_eq!(literal.datasets[0].values, [4.]);
@@ -4284,16 +5064,16 @@ mod tests {
             let point = json!({"row":1,"col":1});
             let content = json!({
                 "sheets":[
-                    {"id":"00000000-0000-4000-8000-000000000001","name":"Budget FY","cells":{
-                        "A1":cell(Some("$B$2+1"),json!({"type":"Number","value":8})),
-                        "A2":cell(None,text("=B2")),
-                        "B2":cell(None,json!({"type":"Number","value":7}))
-                    }},
-                    {"id":"00000000-0000-4000-8000-000000000002","name":"Report","cells":{
-                        "A1":cell(Some("'Budget FY'!$B$2+B2"),text("")),
-                        "B1":cell(Some("=B2"),text("")),
-                        "C1":cell(None,text("='Budget FY'!$B$3"))
-                    }}
+                    {"id":"00000000-0000-4000-8000-000000000001","name":"Budget FY","cells":[
+                        [{"row":0,"col":0},cell(Some("$B$2+1"),json!({"type":"Number","value":8}))],
+                        [{"row":1,"col":0},cell(None,text("=B2"))],
+                        [{"row":1,"col":1},cell(None,json!({"type":"Number","value":7}))]
+                    ]},
+                    {"id":"00000000-0000-4000-8000-000000000002","name":"Report","cells":[
+                        [{"row":0,"col":0},cell(Some("'Budget FY'!$B$2+B2"),text(""))],
+                        [{"row":0,"col":1},cell(Some("=B2"),text(""))],
+                        [{"row":0,"col":2},cell(None,text("='Budget FY'!$B$3"))]
+                    ]}
                 ],
                 "named_ranges":[
                     {"name":"Target","sheet_id":"00000000-0000-4000-8000-000000000001","start":{"row":1,"col":1,"legacy":17},"end":point,"note":"preserve"},
@@ -4329,8 +5109,8 @@ mod tests {
             let mut reopened = Book::default();
             reopened.hydrate(inserted.clone());
             assert_eq!(reopened.serialize(), inserted);
-            assert_eq!(resolve_named_range(&inserted, "Target").unwrap().1.start, (2,1));
-            assert!(resolve_named_range(&inserted, "Lost").is_none());
+            assert_eq!(resolve_named_range(&Native::from_doc(inserted.clone()), 0, "Target").unwrap().1.start, (2,1));
+            assert!(resolve_named_range(&Native::from_doc(inserted.clone()), 0, "Lost").is_none());
             ed.history(false);
             assert_eq!(ed.book.with(Book::serialize_raw), before);
             ed.history(true);
@@ -4340,8 +5120,8 @@ mod tests {
             let deleted = ed.book.with(Book::serialize_raw);
             assert_eq!(workbook_cells(&deleted)[&(0,0,0)]["formula"], "#REF!+1");
             assert_eq!(deleted["named_ranges"][0]["invalid_reference"], true);
-            assert!(resolve_named_range(&deleted, "Target").is_none());
-            assert!(resolve_named_range(&deleted, "Other").is_some());
+            assert!(resolve_named_range(&Native::from_doc(deleted.clone()), 0, "Target").is_none());
+            assert!(resolve_named_range(&Native::from_doc(deleted.clone()), 0, "Other").is_some());
             ed.history(false);
             assert_eq!(ed.book.with(Book::serialize_raw), before);
             ed.edit_formula("=B2+3".into());
@@ -4349,7 +5129,7 @@ mod tests {
             let inserted_column = ed.book.with(Book::serialize);
             assert_eq!(workbook_cells(&inserted_column)[&(0,1,1)]["formula"], "=C2+3");
             assert_eq!(workbook_cells(&inserted_column)[&(0,1,1)]["value"]["value"], 10.0);
-            assert_eq!(resolve_named_range(&inserted_column, "Target").unwrap().1.start, (1,2));
+            assert_eq!(resolve_named_range(&Native::from_doc(inserted_column.clone()), 0, "Target").unwrap().1.start, (1,2));
             ed.history(false);
             assert_eq!(ed.formula.get(), "=B2+3");
             ed.history(true);
@@ -4372,7 +5152,7 @@ mod tests {
                         sheet.set_cell(row, col, CellValue::Text("001".into()));
                         let cell = sheet.cells.get_mut(&CellRef::new(row, col)).unwrap();
                         cell.format.bold = true;
-                        cell.comment = Some("Original comment".into());
+                        sheet.set_comment(row, col, "Lee".into(), "Original comment".into());
                     }
                     sheet
                         .merged_cells
@@ -4403,7 +5183,9 @@ mod tests {
                         let cell = sheet.get_cell(r as u32, c as u32).unwrap();
                         assert!(matches!(&cell.value, CellValue::Text(s) if s == "001"));
                         assert!(cell.format.bold);
-                        assert_eq!(cell.comment.as_deref(), Some("Original comment"));
+                        let note = cell.note().unwrap();
+                        assert_eq!(note.author, "Lee");
+                        assert_eq!(note.text, "Original comment");
                     }
                     let expected = if column {
                         (59, if delete { 25 } else { 27 })
@@ -4450,8 +5232,8 @@ mod tests {
                     }])).unwrap();
                     sheet.charts = serde_json::from_value(serde_json::json!([{
                         "id": sheet.id, "title":"Sales", "chart_type":"Bar", "drawing":shape,
-                        "anchor_start":start, "anchor_end":end, "data_start":start, "data_end":end,
-                        "series_sources":[{"value_start":start,"value_end":end,"label_start":null,"label_end":end}]
+                        "anchor_start":start, "anchor_end":end,
+                        "source":{"Series":[{"values":{"kind":"Cells","start":start,"end":end},"labels":{"kind":"Cells","start":start,"end":end}}]}
                     }])).unwrap();
                     let mut book = Book::default();
                     book.hydrate(serde_json::to_value(&workbook).unwrap());
@@ -4483,12 +5265,12 @@ mod tests {
                     );
                     let coord = if column { "col" } else { "row" };
                     let drawing = &native["charts"][0];
-                    for point in [&native["images"][0]["anchor_start"], &drawing["data_start"],
-                        &drawing["anchor_start"], &drawing["series_sources"][0]["value_start"]] {
+                    for point in [&native["images"][0]["anchor_start"],
+                        &drawing["anchor_start"], &drawing["source"]["Series"][0]["values"]["start"]] {
                         assert_eq!(point[coord], if delete { 3 } else { 4 });
                     }
-                    for point in [&drawing["data_end"], &drawing["anchor_end"],
-                        &drawing["series_sources"][0]["value_end"], &drawing["series_sources"][0]["label_end"]] {
+                    for point in [&drawing["anchor_end"],
+                        &drawing["source"]["Series"][0]["values"]["end"], &drawing["source"]["Series"][0]["labels"]["end"]] {
                         assert_eq!(point[coord], if delete { 5 } else { 7 });
                     }
                     ed.history(false);
@@ -4560,14 +5342,14 @@ mod tests {
     }
 
     #[test]
-    fn insertion_at_a_full_worksheet_edge_preserves_legacy_cells() {
+    fn insertion_at_a_full_worksheet_edge_preserves_typed_cells() {
         let app = App::memory();
         app.mount(widget(move |scope| {
             let mut book = Book::default();
-            book.hydrate(serde_json::json!({"sheets":[{"name":"Legacy","cells":{
-                "1048575:26":{"value":{"type":"Text","value":"001"},"comment":"edge"},
-                "AA60":{"value":{"type":"Boolean","value":true}}
-            }}]}));
+            book.hydrate(serde_json::json!({"sheets":[{"name":"Boundary","cells":[
+                [{"row":1048575,"col":26},{"value":{"type":"Text","value":"001"},"comment":"edge"}],
+                [{"row":59,"col":26},{"value":{"type":"Boolean","value":true}}]
+            ]}]}));
             let ed = fill_test_editor(scope, book);
             ed.row_column(false, false);
             ed.book.with(|book| {
@@ -4860,7 +5642,7 @@ mod review_regressions {
 #[cfg(test)]
 mod snapshot_merge_regressions {
     use super::*;
-    fn book() -> Book {
+    pub(super) fn book() -> Book {
         let workbook = syntra_doc_engine::Workbook::new("Merge".into());
         let mut book = Book::default();
         book.hydrate(serde_json::to_value(workbook).unwrap());
@@ -4906,6 +5688,34 @@ mod snapshot_merge_regressions {
             assert_eq!(b.display(0, 2, 3), "");
         }
     }
+    #[test]
+    fn clean_snapshot_rejects_duplicates_keyed_maps_and_invalid_runs() {
+        let mut local = book();
+        let snapshot = local.serialize_raw();
+        let mut remote = peer(&snapshot, 1, 0, "peer");
+        let cells = &mut remote["sheets"][0]["cells"];
+        let pair = cells[0].clone();
+        for invalid in [
+            serde_json::json!([pair, pair]),
+            serde_json::json!({"A1":pair[1]}),
+            serde_json::json!([[{"row":0,"col":0},{"value":{"type":"Text","value":"x"},"text_runs":[{"end":2,"color":"Automatic"}]}]]),
+        ] {
+            let mut next = remote.clone();
+            next["sheets"][0]["cells"] = invalid;
+            assert!(serde_json::from_value::<syntra_doc_engine::Workbook>(next.clone()).is_err());
+            assert!(!local.apply_snapshot(next));
+            assert_eq!(local.serialize_raw(), snapshot);
+            assert!(
+                local
+                    .conflict_location
+                    .as_ref()
+                    .unwrap()
+                    .contains("Invalid server workbook")
+            );
+            local.conflict = None;
+        }
+    }
+
     #[test]
     fn duplicate_remote_coordinates_are_not_collapsed() {
         let mut b = book();
@@ -4992,6 +5802,203 @@ mod snapshot_merge_regressions {
     }
 
     #[test]
+    fn named_index_history_rebases_independent_area_owners() {
+        use syntra_doc_engine::calc::{ChartBinding, ChartSource, NamedRange};
+        let mut model = syntra_export::xlsx::xlsx_to_workbook(include_bytes!(
+            "../../../../export/tests/fixtures/index-series.xlsx"
+        ))
+        .unwrap();
+        for (name, definition) in [
+            ("WindowAlias", "WindowData"),
+            (
+                "WindowData",
+                "INDEX(PrimaryData,1):INDEX(PrimaryData,COUNT(Flags))",
+            ),
+            ("PrimaryData", "'Q1''s Data'!B2:B8"),
+            ("Flags", "Places!B2:B8"),
+        ] {
+            model
+                .named_ranges
+                .push(NamedRange::parse(name, definition, &model.sheets).unwrap());
+        }
+        let report = &mut model.sheets[0];
+        report.set_formula(0, 9, "=SUM(WindowAlias)".into());
+        let mut chart = report.charts[0].clone();
+        let ChartSource::Series(sources) = &mut chart.source else {
+            panic!()
+        };
+        sources[0].values = ChartBinding::Named {
+            scope_sheet_id: None,
+            name: "WindowAlias".into(),
+        };
+        let mut data = Book::default();
+        data.hydrate(serde_json::to_value(model).unwrap());
+        let mut labels = data.clone();
+        let check = |b: &Book| {
+            assert_eq!(b.numeric(0, 0, 9), Some(30.));
+            let dynamic = worksheet_chart_data(b, 0, &chart).unwrap();
+            assert_eq!(dynamic.datasets[0].values, [10., 20.]);
+            let chart =
+                serde_json::from_value(b.content.drawing(0).unwrap().full()["charts"][0].clone())
+                    .unwrap();
+            let projection = worksheet_chart_data(b, 0, &chart).unwrap();
+            assert_eq!(projection.datasets[0].values, [10., 20.]);
+            assert_eq!(projection.datasets[1].values, [1., 2., 3.]);
+            assert_eq!(projection.labels, ["East", "West", "South"]);
+        };
+        check(&data);
+        data.edit_sheet(
+            1,
+            SheetEdit::Axis(AxisEdit::insert(SheetAxis::Column, 1, 1)),
+        )
+        .unwrap();
+        labels
+            .edit_sheet(2, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 0, 2)))
+            .unwrap();
+        check(&data);
+        check(&labels);
+        let left = data.serialize_raw();
+        let right = labels.serialize_raw();
+        assert!(
+            data.apply_snapshot(right.clone()),
+            "{:?}",
+            data.conflict_location
+        );
+        assert!(
+            labels.apply_snapshot(left.clone()),
+            "{:?}",
+            labels.conflict_location
+        );
+        let names = data.serialize_raw()["named_ranges"].clone();
+        assert_eq!(names, labels.serialize_raw()["named_ranges"]);
+        for (b, peer) in [(&mut data, right), (&mut labels, left)] {
+            check(b);
+            b.travel(false);
+            assert_eq!(b.serialize_raw()["named_ranges"], peer["named_ranges"]);
+            check(b);
+            b.travel(true);
+            assert_eq!(b.serialize_raw()["named_ranges"], names);
+            check(b);
+        }
+    }
+
+    #[test]
+    fn linked_chart_rebases_two_sources_and_undo_keeps_the_other_users_change() {
+        use syntra_export::xlsx::xlsx_to_workbook;
+        let model = xlsx_to_workbook(include_bytes!(
+            "../../../../export/tests/fixtures/linked-series.xlsx"
+        ))
+        .unwrap();
+        let mut inputs = Book::default();
+        inputs.hydrate(serde_json::to_value(model).unwrap());
+        let mut labels = inputs.clone();
+        inputs
+            .edit_sheet(
+                1,
+                SheetEdit::Axis(AxisEdit::insert(SheetAxis::Column, 1, 1)),
+            )
+            .unwrap();
+        labels
+            .edit_sheet(2, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 0, 1)))
+            .unwrap();
+        let left = inputs.serialize_raw();
+        let right = labels.serialize_raw();
+        assert!(
+            inputs.apply_snapshot(right.clone()),
+            "{:?}",
+            inputs.conflict_location
+        );
+        assert!(
+            labels.apply_snapshot(left.clone()),
+            "{:?}",
+            labels.conflict_location
+        );
+        let joined = inputs.serialize_raw()["sheets"].clone();
+        assert_eq!(joined, labels.serialize_raw()["sheets"]);
+        let series = &joined[0]["charts"][0]["source"]["Series"][1];
+        assert_eq!(
+            series["values"]["start"],
+            serde_json::json!({"row":1,"col":3})
+        );
+        assert_eq!(
+            series["labels"]["start"],
+            serde_json::json!({"row":2,"col":0})
+        );
+        for (b, remote) in [(&mut inputs, right), (&mut labels, left)] {
+            b.travel(false);
+            assert_eq!(b.serialize_raw()["sheets"], remote["sheets"]);
+            b.travel(true);
+            assert_eq!(b.serialize_raw()["sheets"], joined);
+        }
+    }
+
+    #[test]
+    fn cross_sheet_chart_history_moves_only_the_referenced_coordinates() {
+        use syntra_export::xlsx::xlsx_to_workbook;
+        for source in [
+            include_bytes!("../../../../export/tests/fixtures/linked-series.xlsx").as_slice(),
+            include_bytes!("../../../../export/tests/fixtures/named-series.xlsx").as_slice(),
+        ] {
+            let model = xlsx_to_workbook(source).unwrap();
+            let mut b = Book::default();
+            b.hydrate(serde_json::to_value(model).unwrap());
+            let start = b.serialize_raw();
+            let original = b.content.clone();
+            let data = |b: &Book| {
+                let chart = serde_json::from_value(
+                    b.content.drawing(0).unwrap().full()["charts"][0].clone(),
+                )
+                .unwrap();
+                worksheet_chart_data(b, 0, &chart).unwrap()
+            };
+            assert_eq!(data(&b).datasets[1].values, [1., 2., 3.]);
+            b.edit_sheet(1, SheetEdit::Rename("Input's new".into()))
+                .unwrap();
+            b.edit_sheet(1, SheetEdit::MoveTo(2)).unwrap();
+            b.edit_sheet(
+                2,
+                SheetEdit::Axis(AxisEdit::insert(SheetAxis::Column, 1, 1)),
+            )
+            .unwrap();
+            b.edit_sheet(2, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 3, 1)))
+                .unwrap();
+            b.edit_sheet(1, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 3, 1)))
+                .unwrap();
+            let edited = b.serialize_raw();
+            for _ in 0..2 {
+                let live = data(&b);
+                assert_eq!(live.datasets[0].name, "Sales");
+                assert_eq!(live.datasets[0].values, [10., 20.]);
+                assert_eq!(live.datasets[1].values, [1., 2.]);
+                assert_eq!(live.labels, ["East", "West"]);
+                let base = original.drawing(0).unwrap();
+                let next = b.content.drawing(0).unwrap();
+                assert_eq!(
+                    base.geometry["charts"][0]["anchor_start"],
+                    next.geometry["charts"][0]["anchor_start"]
+                );
+                assert!(Rc::ptr_eq(
+                    base.payloads.values().next().unwrap(),
+                    next.payloads.values().next().unwrap()
+                ));
+                for _ in 0..5 {
+                    b.travel(false);
+                }
+                assert_eq!(b.serialize_raw(), start);
+                for _ in 0..5 {
+                    b.travel(true);
+                }
+                assert_eq!(b.serialize_raw(), edited);
+            }
+            b.edit_sheet(2, SheetEdit::Delete).unwrap();
+            assert!(data(&b).datasets[0].values.is_empty());
+            b.travel(false);
+            assert_eq!(b.serialize_raw(), edited);
+            assert_eq!(data(&b).datasets[1].values, [1., 2.]);
+        }
+    }
+
+    #[test]
     fn large_drawing_payloads_stay_shared_through_anchor_and_sheet_edits() {
         let mut model = syntra_doc_engine::Workbook::new("media".into());
         model.add_sheet("other".into());
@@ -5006,7 +6013,7 @@ mod snapshot_merge_regressions {
         doc["sheets"][0]["charts"] = serde_json::json!([{
             "id":chart,"title":"large","chart_type":"Bar",
             "cached_data":{"labels":["x".repeat(1_000_000)],"datasets":[]},
-            "data_start":{"row":3,"col":1},"data_end":{"row":6,"col":1},
+            "source":{"Selection":{"start":{"row":3,"col":1},"end":{"row":6,"col":1}}},
             "anchor_start":{"row":3,"col":2},"anchor_end":{"row":7,"col":4}
         }]);
         let mut b = Book::default();
@@ -5024,7 +6031,10 @@ mod snapshot_merge_regressions {
                 assert!(Rc::ptr_eq(&base.payloads[&k], &next.payloads[&k]));
             }
             assert_eq!(next.geometry["images"][0]["anchor_start"]["row"], 4);
-            assert_eq!(next.geometry["charts"][0]["data_end"]["row"], 7);
+            assert_eq!(
+                next.geometry["charts"][0]["source"]["Selection"]["end"]["row"],
+                7
+            );
             assert!(b.undo.bytes < 12_000);
             for _ in 0..3 {
                 b.travel(false);
@@ -5112,12 +6122,549 @@ mod snapshot_merge_regressions {
         b.travel(false);
         assert_eq!(b.serialize_raw(), base.document());
     }
-    fn saved_peer(b: &mut Book) -> Book {
+    pub(super) fn saved_peer(b: &mut Book) -> Book {
         let base = b.serialize_raw();
         b.observe_commit(base.clone(), Some(b.revision));
         let mut remote = Book::default();
         remote.hydrate(base);
         remote
+    }
+
+    #[test]
+    fn saved_sort_carries_deleted_row_identity_across_earlier_axes() {
+        for axis in [SheetAxis::Row, SheetAxis::Column] {
+            for insert in [false, true] {
+                let mut b = book();
+                for (r, text) in ["A", "B", "C"].into_iter().enumerate() {
+                    edit(&mut b, r as u32 + 1, 1, text);
+                }
+                let command = if insert {
+                    AxisEdit::insert(axis, 0, 1)
+                } else {
+                    AxisEdit::delete(axis, 0, 1)
+                };
+                b.edit_sheet(0, SheetEdit::Axis(command)).unwrap();
+                let (r, c) = match (axis, insert) {
+                    (SheetAxis::Row, true) => (2, 1),
+                    (SheetAxis::Row, false) => (0, 1),
+                    (SheetAxis::Column, true) => (1, 2),
+                    (SheetAxis::Column, false) => (1, 0),
+                };
+                b.permute_rows(0, HashMap::from([(r, r + 1), (r + 1, r + 2), (r + 2, r)]));
+                let mut peer = saved_peer(&mut b);
+                peer.edit_sheet(
+                    0,
+                    SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, r + 1, 1)),
+                )
+                .unwrap();
+                edit(&mut peer, r, c + 1, "peer");
+                assert!(b.apply_snapshot(peer.serialize_raw()));
+                assert_eq!(b.undo.entries.len(), 4);
+                b.travel(false);
+                assert_eq!(b.display(0, r, c), "B");
+                b.travel(false);
+                assert_eq!(b.display(0, 1, 1), "B");
+                assert_eq!(b.display(0, 2, 1), "C");
+                assert_eq!(b.display(0, 2, 2), "peer");
+                b.travel(false);
+                b.travel(false);
+                assert_eq!(b.display(0, 1, 1), "");
+                assert_eq!(b.display(0, 2, 1), "");
+                for _ in 0..4 {
+                    b.travel(true);
+                }
+                assert_eq!(b.display(0, r, c), "C");
+                assert_eq!(b.display(0, r + 1, c), "B");
+                assert_eq!(b.display(0, r, c + 1), "peer");
+                assert!(!b.snapshot.cells.iter().any(|(_, value)| value == "A"));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_mismatch_keeps_only_safe_suffix_and_explains_cut() {
+        let mut b = book();
+        b.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 1, 1)))
+            .unwrap();
+        // Simulate an untracked value in a row the saved inverse would erase.
+        b.snapshot.cells.insert((0, 1, 0), "protected".into());
+        edit(&mut b, 2, 0, "later");
+        let mut peer = saved_peer(&mut b);
+        peer.edit_sheet(
+            0,
+            SheetEdit::Axis(AxisEdit::insert(SheetAxis::Column, 0, 1)),
+        )
+        .unwrap();
+        edit(&mut peer, 0, 0, "remote");
+        assert!(b.apply_snapshot(peer.serialize_raw()));
+        assert_eq!(b.undo.notice, Some("calc.history_cells"));
+        assert_eq!(b.undo.entries.len(), 1);
+        b.travel(false);
+        b.travel(false);
+        assert_eq!(b.display(0, 1, 1), "protected");
+        assert_eq!(b.display(0, 0, 0), "remote");
+        assert_eq!(b.display(0, 2, 1), "");
+        b.hydrate(peer.serialize_raw());
+        assert_eq!(b.undo.notice, None);
+    }
+
+    pub(super) fn split_axis_book(axis: SheetAxis, gaps: &[u32]) -> Book {
+        let mut b = book();
+        edit(&mut b, 5, 5, "40");
+        edit(&mut b, 0, 0, "=F6+2");
+        b.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(axis, 2, 4)))
+            .unwrap();
+        let mut remote = saved_peer(&mut b);
+        for &at in gaps {
+            remote
+                .edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(axis, at, 1)))
+                .unwrap();
+            let (r, c) = if axis == SheetAxis::Row {
+                (at, 1)
+            } else {
+                (1, at)
+            };
+            edit(&mut remote, r, c, &at.to_string());
+        }
+        assert!(b.apply_snapshot(remote.serialize_raw()));
+        b
+    }
+
+    #[test]
+    fn split_axis_reprojects_redo_and_remote_formula() {
+        for axis in [SheetAxis::Row, SheetAxis::Column] {
+            let mut b = split_axis_book(axis, &[3, 5]);
+            b.travel(false);
+            let mut peer = saved_peer(&mut b);
+            peer.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(axis, 0, 1)))
+                .unwrap();
+            edit(
+                &mut peer,
+                0,
+                0,
+                if axis == SheetAxis::Row {
+                    "=F9+3"
+                } else {
+                    "=I6+3"
+                },
+            );
+            assert!(b.apply_snapshot(peer.serialize_raw()));
+            assert_eq!(b.redo.entries.len(), 1);
+            b.travel(true);
+            assert_eq!(b.display(0, 0, 0), "43");
+            let text = if axis == SheetAxis::Row {
+                "=F13+3"
+            } else {
+                "=M6+3"
+            };
+            assert_eq!(b.snapshot.cells.get(&(0, 0, 0)).unwrap(), text);
+            b.travel(false);
+            assert_eq!(b.display(0, 0, 0), "43");
+        }
+    }
+
+    #[test]
+    fn split_axis_keeps_remote_gaps_atomic() {
+        for axis in [SheetAxis::Row, SheetAxis::Column] {
+            let rows = axis == SheetAxis::Row;
+            for gaps in [&[3][..], &[4], &[5], &[5, 3], &[3, 5, 7]] {
+                let mut b = split_axis_book(axis, gaps);
+                let n = gaps.len() as u32;
+                let mut peer: Vec<_> = Vec::new();
+                for &gap in gaps {
+                    for (at, _) in &mut peer {
+                        if *at >= gap {
+                            *at += 1;
+                        }
+                    }
+                    peer.push((gap, gap.to_string()));
+                }
+                peer.sort();
+                let before = b.snapshot.clone();
+                assert_eq!(b.undo.entries.len(), 3);
+                for _ in 0..2 {
+                    b.travel(false);
+                    assert_eq!(b.redo.entries.len(), 1);
+                    for (i, (_, value)) in peer.iter().enumerate() {
+                        let at = 2 + i as u32;
+                        let (r, c) = if rows { (at, 1) } else { (1, at) };
+                        assert_eq!(&b.display(0, r, c), value);
+                    }
+                    let reference = if rows {
+                        format!("=F{}+2", 6 + n)
+                    } else {
+                        format!("={}6+2", (b'F' + n as u8) as char)
+                    };
+                    assert_eq!(b.snapshot.cells.get(&(0, 0, 0)), Some(&reference));
+                    assert_eq!(b.display(0, 0, 0), "42");
+                    b.travel(true);
+                    assert!(b.snapshot == before);
+                }
+                b.travel(false);
+                b.travel(false);
+                b.travel(false);
+                assert_eq!(b.snapshot.cells.iter().count(), gaps.len());
+            }
+        }
+    }
+
+    #[test]
+    fn saved_axis_history_survives_peer_edits_on_both_stacks() {
+        for axis in [SheetAxis::Row, SheetAxis::Column] {
+            let point = |n| {
+                if axis == SheetAxis::Row {
+                    (n, 0)
+                } else {
+                    (0, n)
+                }
+            };
+            for insert in [false, true] {
+                for redo in [false, true] {
+                    let mut b = book();
+                    let mut write = |n, value| {
+                        let (r, c) = point(n);
+                        edit(&mut b, r, c, value);
+                    };
+                    write(1, "removed");
+                    write(3, "original");
+                    let command = if insert {
+                        AxisEdit::insert(axis, 2, 1)
+                    } else {
+                        AxisEdit::delete(axis, 2, 1)
+                    };
+                    b.edit_sheet(0, SheetEdit::Axis(command)).unwrap();
+                    if redo {
+                        b.travel(false);
+                    }
+                    let mut remote = saved_peer(&mut b);
+                    remote
+                        .edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(axis, 1, 1)))
+                        .unwrap();
+                    remote
+                        .edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(axis, 0, 2)))
+                        .unwrap();
+                    edit(&mut remote, 0, 0, "peer");
+                    assert!(b.apply_snapshot(remote.serialize_raw()));
+                    let value = |b: &Book, n| {
+                        let (r, c) = point(n);
+                        b.display(0, r, c)
+                    };
+                    if redo {
+                        b.travel(true);
+                    }
+                    assert_eq!(value(&b, if insert { 5 } else { 3 }), "original");
+                    b.travel(false);
+                    assert_eq!(value(&b, 4), "original");
+                    b.travel(false);
+                    assert_eq!(value(&b, 4), "");
+                    assert!(b.undo.entries.is_empty());
+                    b.travel(true);
+                    b.travel(true);
+                    assert_eq!(value(&b, 0), "peer");
+                    assert_eq!(value(&b, if insert { 5 } else { 3 }), "original");
+                    assert!(!b.snapshot.cells.iter().any(|(_, v)| v == "removed"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_axis_all_four_row_orders_and_peer_intervals() {
+        // Permutation and deletion oracle uses only original row identities.
+        for code in 0..24 {
+            let mut digits = code;
+            let mut sorted = [1u32, 2, 3, 4];
+            for i in (1..4).rev() {
+                sorted.swap(i, digits % (i + 1));
+                digits /= i + 1;
+            }
+            for first in 0..4 {
+                for last in first..4 {
+                    let mut b = book();
+                    for n in 1..=5 {
+                        edit(&mut b, n, 0, &n.to_string());
+                    }
+                    b.edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 2, 1)))
+                        .unwrap();
+                    b.permute_rows(
+                        0,
+                        sorted
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &r)| (r, i as u32 + 1))
+                            .filter(|(a, b)| a != b)
+                            .collect(),
+                    );
+                    let mut peer = saved_peer(&mut b);
+                    peer.edit_sheet(
+                        0,
+                        SheetEdit::Axis(AxisEdit::delete(
+                            SheetAxis::Row,
+                            first as u32 + 1,
+                            (last - first + 1) as u32,
+                        )),
+                    )
+                    .unwrap();
+                    assert!(b.apply_snapshot(peer.serialize_raw()));
+                    let end = b.snapshot.clone();
+                    let mut order = sorted.to_vec();
+                    order.drain(first..=last);
+                    if !order.is_sorted() {
+                        b.travel(false);
+                    }
+                    b.travel(false);
+                    let mut values: Vec<_> = order
+                        .iter()
+                        .map(|&r| if r > 1 { r + 1 } else { r })
+                        .collect();
+                    values.push(2);
+                    values.sort();
+                    let got: Vec<_> = (1..=values.len())
+                        .map(|r| b.display(0, r as u32, 0))
+                        .collect();
+                    assert_eq!(
+                        got,
+                        values.iter().map(u32::to_string).collect::<Vec<_>>(),
+                        "permutation {sorted:?} delete {first}..={last}"
+                    );
+                    assert_eq!(b.undo.entries.len(), values.len());
+                    for _ in 0..values.len() {
+                        b.travel(false);
+                    }
+                    assert_eq!(b.snapshot.cells.iter().count(), 0);
+                    while !b.redo.entries.is_empty() {
+                        b.travel(true);
+                    }
+                    assert!(end == b.snapshot);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_axis_sort_and_restore_deleted_rows_in_original_order() {
+        for deleted in 1..=3 {
+            let mut b = book();
+            for (i, value) in ["A", "local", "B", "C", "D", "end"].iter().enumerate() {
+                edit(&mut b, i as u32 + 1, 0, value);
+            }
+            edit(&mut b, 0, 2, "=A7");
+            b.edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 2, 1)))
+                .unwrap();
+            b.permute_rows(0, HashMap::from([(1, 2), (2, 3), (3, 4), (4, 1)]));
+            let mut peer = saved_peer(&mut b);
+            peer.edit_sheet(
+                0,
+                SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, deleted, 2)),
+            )
+            .unwrap();
+            assert!(b.apply_snapshot(peer.serialize_raw()));
+            let merged = b.snapshot.clone();
+            if deleted != 1 {
+                b.travel(false);
+            }
+            b.travel(false);
+            let expected = match deleted {
+                1 => ["local", "B", "C", "end"],
+                2 => ["local", "C", "D", "end"],
+                _ => ["A", "local", "D", "end"],
+            };
+            let actual = [1, 2, 3, 4].map(|r| b.display(0, r, 0));
+            assert_eq!(actual, expected, "peer starting at {deleted}");
+            assert_eq!(b.snapshot.cells[&(0, 0, 2)], "=A5");
+            assert_eq!(b.undo.entries.len(), 5);
+            for _ in 0..5 {
+                b.travel(false);
+            }
+            assert_eq!(b.snapshot.cells.iter().count(), 0);
+            while !b.redo.entries.is_empty() {
+                b.travel(true);
+            }
+            assert!(merged == b.snapshot);
+        }
+    }
+
+    #[test]
+    fn split_axis_sort_moves_inserted_row_across_peer_deletion() {
+        for deleted in 1..=3 {
+            let mut b = book();
+            edit(&mut b, 1, 0, "A");
+            edit(&mut b, 2, 0, "B");
+            b.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 2, 1)))
+                .unwrap();
+            edit(&mut b, 2, 0, "local");
+            b.permute_rows(0, HashMap::from([(1, 2), (2, 3), (3, 1)]));
+            let mut peer = saved_peer(&mut b);
+            peer.edit_sheet(
+                0,
+                SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, deleted, 1)),
+            )
+            .unwrap();
+            edit(&mut peer, 1, 1, "peer");
+            assert!(b.apply_snapshot(peer.serialize_raw()));
+            let merged = b.snapshot.clone();
+            if deleted != 1 {
+                b.travel(false);
+            }
+            if deleted != 3 {
+                b.travel(false);
+                b.travel(false);
+            }
+            let values = match deleted {
+                1 => vec!["A"],
+                2 => vec!["B"],
+                _ => vec!["A", "B"],
+            };
+            assert_eq!(b.undo.entries.len(), values.len(), "deleted {deleted}");
+            for (i, name) in values.iter().enumerate() {
+                assert_eq!(&b.display(0, 1 + i as u32, 0), name);
+            }
+            let peer_row = if deleted == 3 { 2 } else { 1 };
+            assert_eq!(b.display(0, peer_row, 1), "peer");
+            for _ in 0..values.len() {
+                b.travel(false);
+            }
+            assert_eq!(b.snapshot.cells.iter().count(), 1);
+            while !b.redo.entries.is_empty() {
+                b.travel(true);
+            }
+            assert!(b.snapshot == merged);
+        }
+    }
+
+    #[test]
+    fn split_axis_restores_a_full_history_of_alternating_rows() {
+        let count = edit_history::HISTORY_LIMIT as u32;
+        let mut b = book();
+        for row in 0..=2 * count {
+            edit(&mut b, row, 0, &row.to_string());
+        }
+        for n in (0..count).rev() {
+            b.edit_sheet(
+                0,
+                SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 2 * n + 1, 1)),
+            )
+            .unwrap();
+        }
+        let mut peer = saved_peer(&mut b);
+        peer.edit_sheet(
+            0,
+            SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 0, count + 1)),
+        )
+        .unwrap();
+        let remote = peer.serialize_raw();
+        edit_history::AXIS_REPLAYS.with(|v| v.set(0));
+        let started = std::time::Instant::now();
+        assert!(b.apply_snapshot(remote));
+        let visits = edit_history::AXIS_REPLAYS.with(|v| v.get());
+        eprintln!(
+            "alternating rows: {visits} axis replays in {:?}",
+            started.elapsed()
+        );
+        assert_eq!(visits, count as usize);
+        assert_eq!(b.undo.entries.len(), count as usize);
+        for n in 0..count {
+            b.travel(false);
+            assert_eq!(b.display(0, n, 0), (2 * n + 1).to_string());
+        }
+        for _ in 0..count {
+            b.travel(true);
+        }
+        assert_eq!(b.snapshot.cells.iter().count(), 0);
+    }
+
+    #[test]
+    fn split_axis_restores_only_local_deletions_inside_peer_range() {
+        for axis in [SheetAxis::Row, SheetAxis::Column] {
+            let rows = axis == SheetAxis::Row;
+            let point = |n| if rows { (n, 1) } else { (1, n) };
+            for nested in [false, true] {
+                let mut b = book();
+                for n in 1..=7 {
+                    let (r, c) = point(n);
+                    edit(&mut b, r, c, &n.to_string());
+                }
+                edit(&mut b, 0, 0, if rows { "=B8+1" } else { "=H2+1" });
+                if nested {
+                    b.edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(axis, 5, 1)))
+                        .unwrap();
+                }
+                b.edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(axis, 2, 2)))
+                    .unwrap();
+                let mut peer = saved_peer(&mut b);
+                peer.edit_sheet(
+                    0,
+                    SheetEdit::Axis(AxisEdit::delete(axis, 1, if nested { 3 } else { 4 })),
+                )
+                .unwrap();
+                assert!(b.apply_snapshot(peer.serialize_raw()));
+                let check = |b: &Book, values: &[u32]| {
+                    assert_eq!(b.snapshot.cells.iter().count(), values.len() + 1);
+                    for (i, value) in values.iter().enumerate() {
+                        let (r, c) = point(i as u32 + 1);
+                        assert_eq!(b.display(0, r, c), value.to_string());
+                    }
+                    assert_eq!(b.display(0, 0, 0), "8");
+                };
+                check(&b, &[7]);
+                b.travel(false);
+                check(&b, &[2, 3, 7]);
+                if nested {
+                    b.travel(false);
+                    check(&b, &[2, 3, 5, 7]);
+                    b.travel(true);
+                    check(&b, &[2, 3, 7]);
+                }
+                b.travel(true);
+                check(&b, &[7]);
+                while !b.undo.entries.is_empty() {
+                    b.travel(false);
+                }
+                assert_eq!(b.snapshot.cells.iter().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_a_saved_deletion_keeps_only_local_payload_and_rewrites_references() {
+        let mut b = book();
+        edit(&mut b, 0, 0, "doomed");
+        edit(&mut b, 1, 0, "keep");
+        edit(&mut b, 2, 0, "=A2");
+        edit(&mut b, 3, 0, "=A1");
+        b.edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 2, 1)))
+            .unwrap();
+        let mut peer = saved_peer(&mut b);
+        peer.edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 0, 1)))
+            .unwrap();
+        assert!(b.apply_snapshot(peer.serialize_raw()));
+        b.travel(false);
+        assert_eq!(b.display(0, 0, 0), "keep");
+        assert_eq!(b.snapshot.cells[&(0, 1, 0)], "=A1");
+        assert!(b.snapshot.cells[&(0, 2, 0)].contains("#REF!"));
+        assert!(!b.snapshot.cells.iter().any(|(_, v)| v == "doomed"));
+        b.travel(true);
+        assert!(b.snapshot.cells[&(0, 1, 0)].contains("#REF!"));
+    }
+
+    #[test]
+    fn remote_removal_of_inserted_rows_elides_redundant_inverse() {
+        let mut b = book();
+        edit(&mut b, 4, 0, "old");
+        b.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 2, 2)))
+            .unwrap();
+        edit(&mut b, 2, 0, "deleted");
+        let mut remote = saved_peer(&mut b);
+        remote
+            .edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 2, 2)))
+            .unwrap();
+        assert!(b.apply_snapshot(remote.serialize_raw()));
+        assert_eq!(b.undo.entries.len(), 1);
+        b.travel(false);
+        assert_eq!(b.display(0, 4, 0), "");
+        b.travel(true);
+        assert_eq!(b.display(0, 4, 0), "old");
+        assert_eq!(b.display(0, 2, 0), "");
     }
 
     #[test]
@@ -5392,6 +6939,15 @@ mod snapshot_merge_regressions {
             assert!(!b.apply_snapshot(left.clone()));
             assert_eq!(a.serialize_raw(), left);
             assert_eq!(b.serialize_raw(), right);
+            for branch in [&a, &b] {
+                let location = branch.conflict_location.as_deref().unwrap();
+                assert!(location.contains("delete Source"), "{location}");
+                let owner = if si == 0 { "Source" } else { "Report" };
+                assert!(
+                    location.contains(&format!("{owner}!A{}", row + 1)),
+                    "{location}"
+                );
+            }
             assert_eq!(a.conflict, Some(right));
         }
     }
@@ -5500,62 +7056,50 @@ mod snapshot_merge_regressions {
     }
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    #[ignore = "uses layout-edited.xlsx generated by office_fixture_smoke"]
-    fn xlsx_axis_history() {
-        use syntra_export::xlsx::{workbook_to_xlsx, xlsx_to_workbook};
-        let root = std::path::PathBuf::from(
-            std::env::var_os("SYNTRA_OFFICE_OUTPUT").expect("fixture directory"),
+    fn scoped_names_follow_sheet_identity_through_history_and_worker_recalculation() {
+        use super::calculation::{CalculationInput, decode};
+        use syntra_export::xlsx::xlsx_to_workbook;
+        let model = xlsx_to_workbook(include_bytes!(
+            "../../../../export/tests/fixtures/scopes.xlsx"
+        ))
+        .unwrap();
+        let mut book = Book::default();
+        book.hydrate(serde_json::json!(model));
+        assert_eq!(book.numeric(0, 0, 1), Some(5.));
+        assert_eq!(
+            book.alignment_class((0, 0, 1), "General"),
+            " cell-align-right"
         );
-        let source =
-            xlsx_to_workbook(&std::fs::read(root.join("layout-edited.xlsx")).unwrap()).unwrap();
-        for name in ["rules.xlsx", "rules-roundtrip.xlsx"] {
-            let rules = xlsx_to_workbook(&std::fs::read(root.join(name)).unwrap()).unwrap();
-            let mut editor = Book::default();
-            editor.hydrate(serde_json::to_value(rules).unwrap());
-            for (r, limit) in [15, 25, 5].into_iter().enumerate() {
-                let key = (0, r as u32, 2);
-                assert_eq!(
-                    editor
-                        .validate_edits([(key, limit.to_string().as_str())])
-                        .unwrap_err(),
-                    "Invalid"
-                );
-                assert!(
-                    editor
-                        .validate_edits([(key, (limit + 1).to_string().as_str())])
-                        .is_ok()
-                );
-            }
+        assert_eq!(book.alignment_class((0, 0, 1), "left"), " cell-align-left");
+        book.edit_sheet(1, SheetEdit::MoveTo(0)).unwrap();
+        book.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 0, 1)))
+            .unwrap();
+        let copy = book.edit_sheet(1, SheetEdit::Duplicate).unwrap();
+        assert_eq!(book.content.named_ranges().len(), 6);
+        book.checkpoint_cells([(copy, 0, 0)]);
+        book.snapshot.cells.insert((copy, 0, 0), "12".into());
+        assert_eq!(book.numeric(copy, 0, 1), Some(15.));
+        assert_eq!(book.numeric(1, 0, 1), Some(5.));
+        assert_eq!(book.numeric(2, 0, 1), Some(72.));
+        let input = CalculationInput::from_workbook(&book.snapshot, &book.content);
+        assert!(input.needs_worker());
+        let worker = decode::<CalculationInput>(&serde_json::to_vec(&input).unwrap()).unwrap();
+        let results: HashMap<_, _> = worker.calculate(4096).unwrap().into_iter().collect();
+        assert!(matches!(results[&(0, 1, 1)], CellValue::Number(18.)));
+        assert!(matches!(results[&(copy, 0, 2)], CellValue::Number(8.)));
+        book.edit_sheet(0, SheetEdit::Delete).unwrap();
+        assert_eq!(book.content.named_ranges().len(), 5);
+        assert_eq!(book.display(0, 0, 2), "#ERR: #REF!");
+        book.travel(false);
+        assert_eq!(book.numeric(copy, 0, 2), Some(8.));
+        book.travel(true);
+        assert_eq!(book.display(0, 0, 2), "#ERR: #REF!");
+        for _ in 0..5 {
+            book.travel(false);
         }
-        let mut b = Book::default();
-        b.hydrate(serde_json::to_value(source).unwrap());
-        let before = b.serialize_raw();
-        let export = |book: &Book, name: &str| {
-            let mut doc: syntra_doc_engine::Workbook =
-                serde_json::from_value(book.serialize_raw()).unwrap();
-            doc.recalculate();
-            std::fs::write(root.join(name), workbook_to_xlsx(&doc).unwrap()).unwrap();
-        };
-        for edit in [
-            AxisEdit::insert(SheetAxis::Row, 0, 2),
-            AxisEdit::insert(SheetAxis::Column, 0, 2),
-            AxisEdit::delete(SheetAxis::Row, 0, 1),
-            AxisEdit::delete(SheetAxis::Column, 0, 1),
-        ] {
-            b.edit_sheet(0, SheetEdit::Axis(edit)).unwrap();
-        }
-        let edited = b.serialize_raw();
-        export(&b, "layout-axis.xlsx");
-        for _ in 0..4 {
-            b.travel(false);
-        }
-        assert_eq!(b.serialize_raw(), before);
-        export(&b, "layout-undo.xlsx");
-        for _ in 0..4 {
-            b.travel(true);
-        }
-        assert_eq!(b.serialize_raw(), edited);
-        export(&b, "layout-redo.xlsx");
+        assert_eq!(book.numeric(0, 0, 2), Some(8.));
+        assert_eq!(book.numeric(1, 0, 1), Some(18.));
+        assert_eq!(book.content.named_ranges().len(), 4);
     }
 
     #[test]
@@ -5606,6 +7150,24 @@ mod snapshot_merge_regressions {
     }
 
     #[test]
+    fn reports_conflict_in_the_actual_prefix_after_an_earlier_insert() {
+        let mut a = book();
+        let mut b = a.clone();
+        a.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 0, 4)))
+            .unwrap();
+        a.edit_sheet(0, SheetEdit::Axis(AxisEdit::delete(SheetAxis::Row, 5, 3)))
+            .unwrap();
+        b.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 2, 1)))
+            .unwrap();
+        assert!(!a.apply_snapshot(b.serialize_raw()));
+        let location = a.conflict_location.unwrap();
+        assert!(
+            location.contains("delete rows 6:8") && location.contains("insert rows 7:7"),
+            "{location}"
+        );
+    }
+
+    #[test]
     fn insert_on_deletion_boundary_survives_but_interior_is_a_conflict() {
         for axis in [SheetAxis::Row, SheetAxis::Column] {
             for at in 0..6 {
@@ -5630,6 +7192,16 @@ mod snapshot_merge_regressions {
                 assert_eq!(x.apply_snapshot(right.clone()), safe);
                 assert_eq!(y.apply_snapshot(left.clone()), safe);
                 if !safe {
+                    let location = x.conflict_location.as_deref().unwrap();
+                    assert!(location.contains(&x.snapshot.sheets[0]));
+                    assert!(
+                        location.contains(if axis == SheetAxis::Row {
+                            "delete rows 2:4"
+                        } else {
+                            "delete columns B:D"
+                        }),
+                        "{location}"
+                    );
                     assert_eq!(x.serialize_raw(), left);
                     assert_eq!(y.serialize_raw(), right);
                     continue;
@@ -5787,6 +7359,86 @@ mod snapshot_merge_regressions {
         }
     }
     #[test]
+    fn structural_history_reports_branch_and_replay_bounds() {
+        let mut b = book();
+        let mut peer = b.clone();
+        edit(&mut b, 0, 0, "local");
+        peer.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 2, 1)))
+            .unwrap();
+        let source = peer.serialize_raw();
+        let single = source["collaboration_structure"][0].clone();
+        let verify = |stamp: serde_json::Value, expected: &str| {
+            let mut ours = b.clone();
+            let mut remote = source.clone();
+            remote["collaboration_structure"] = stamp;
+            assert!(!ours.apply_snapshot(remote));
+            let message = ours.conflict_location.unwrap();
+            assert!(
+                message.contains("server")
+                    && message.contains(expected)
+                    && message.contains("unknown"),
+                "{message}"
+            );
+            assert_eq!(ours.snapshot.cells[&(0, 0, 0)], "local");
+        };
+        verify(serde_json::json!([]), "missing structural history");
+        verify(serde_json::json!([null]), "invalid structural step 1");
+        verify(
+            serde_json::json!(vec![single.clone(); 101]),
+            "101 steps exceed limit 100",
+        );
+        let mut wrong = single.clone();
+        wrong["parent"] = serde_json::json!(uuid::Uuid::new_v4());
+        verify(serde_json::json!([wrong]), "missing common version");
+        let sort = (0..65538).map(|i| (i, i ^ 1)).collect();
+        verify(
+            snapshot_merge::sort_stamp(&peer, 0, &sort),
+            "65538 rows, limit 65536",
+        );
+        let mut oversized = single;
+        oversized["op"] = serde_json::json!({"Rows":sort});
+        verify(
+            serde_json::json!([oversized]),
+            "65538 sort rows exceed limit 65536",
+        );
+        for _ in 0..100 {
+            peer.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 2, 1)))
+                .unwrap();
+        }
+        verify(
+            peer.serialize_raw()["collaboration_structure"].clone(),
+            "truncated at 100 steps",
+        );
+    }
+
+    #[test]
+    fn excessive_pair_count_identifies_both_branch_ranges() {
+        let mut left = book();
+        let mut right = left.clone();
+        for _ in 0..17 {
+            left.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 2, 1)))
+                .unwrap();
+            right
+                .edit_sheet(
+                    0,
+                    SheetEdit::Axis(AxisEdit::insert(SheetAxis::Column, 4, 1)),
+                )
+                .unwrap();
+        }
+        assert!(!left.apply_snapshot(right.serialize_raw()));
+        let message = left.conflict_location.unwrap();
+        for part in [
+            "289 operation pairs",
+            "limit 256",
+            "rows 3:3",
+            "columns E:E",
+            "unknown",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
     fn invalid_chain_cannot_clobber_pending_edits() {
         let mut b = book();
         let mut other = b.clone();
@@ -5802,6 +7454,11 @@ mod snapshot_merge_regressions {
         assert!(!b.apply_snapshot(incoming));
         assert_eq!(b.serialize_raw(), before);
         assert!(b.conflict.is_some());
+        assert!(
+            b.conflict_location
+                .unwrap()
+                .contains("broken version link at step 2")
+        );
     }
     #[test]
     fn multi_step_inserts_converge_and_undo_preserves_the_other_branch() {
@@ -6439,7 +8096,7 @@ mod snapshot_merge_regressions {
         edit(&mut b, 1, 2, "mine");
         edit(&mut peer, 1, 2, "theirs");
         assert!(!b.apply_snapshot(peer.serialize_raw()));
-        assert_eq!(b.conflict_cell, Some((0, 1, 2)));
+        assert!(b.conflict_location.as_ref().unwrap().ends_with("!C2"));
         assert!(!b.accepts_version(3, 2, 4));
         assert!(!b.accepts_version(4, 2, 4));
         assert!(b.accepts_version(5, 2, 4));
@@ -6583,17 +8240,9 @@ mod new_cell_format_regressions {
         ));
         assert!(matches!(
             result.sheets[target].get_cell(2, 1).unwrap().value,
-            CellValue::Number(7.)
+            CellValue::Number(0.)
         ));
         result.refresh_pivot(pivot.id).unwrap();
-        let mut legacy = serde_json::json!(result);
-        legacy["pivot_tables"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("output_rows");
-        let mut hydrated = Book::default();
-        hydrated.hydrate(legacy);
-        assert_eq!(hydrated.content["pivot_tables"][0]["output_rows"], 2);
         assert_eq!(before, serde_json::json!(result.sheets[target]));
         assert!(book.conditional_style(1, 1, 1).unwrap().bold);
         assert!(book.conditional_style(1, 2, 1).is_none());
@@ -6839,7 +8488,7 @@ fn calc_history_profile() {
         if i % 4 == 0 {
             assert_eq!(b.snapshot.cells[&(1, 0, 0)], "=Inputs!A10001");
             assert_eq!(
-                b.content.drawing(0).unwrap().geometry["charts"][0]["data_end"]["row"],
+                b.content.drawing(0).unwrap().geometry["charts"][0]["source"]["Selection"]["end"]["row"],
                 10000
             );
         }
@@ -6855,7 +8504,7 @@ fn calc_history_profile() {
     assert_eq!(b.snapshot.cells[&(1, 0, 0)], "=Inputs!A10000");
     assert_eq!(b.snapshot.cells[&(0, 9999, 0)], "9999");
     assert_eq!(
-        b.content.drawing(0).unwrap().geometry["charts"][0]["data_end"]["row"],
+        b.content.drawing(0).unwrap().geometry["charts"][0]["source"]["Selection"]["end"]["row"],
         9999
     );
     assert!(structural_bytes < 1024 * 1024);
@@ -6867,7 +8516,7 @@ fn calc_history_profile() {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn layout_profile() {
-    use syntra_doc_engine::calc::{CellRef, NamedRange};
+    use syntra_doc_engine::calc::{CellRef, NamedRange, PivotAggregation, PivotTable};
     let mut model = syntra_doc_engine::Workbook::new("layout".into());
     let other = model.add_sheet("Data".into());
     let id = other.id;
@@ -6878,12 +8527,28 @@ fn layout_profile() {
         });
     }
     for row in 0..10_000 {
-        model.named_ranges.push(NamedRange {
-            sheet_id: id,
-            name: format!("Area_{row}"),
-            start: CellRef::new(row, 0),
-            end: CellRef::new(row, 1),
-            invalid_reference: false,
+        model.named_ranges.push(NamedRange::rectangle(
+            format!("Area_{row}"),
+            if row == 5000 { model.sheets[0].id } else { id },
+            CellRef::new(row, 0),
+            CellRef::new(row, 1),
+        ));
+    }
+    for i in 0..1000 {
+        let owner = if i == 500 { model.sheets[0].id } else { id };
+        model.pivot_tables.push(PivotTable {
+            id: uuid::Uuid::new_v4(),
+            name: format!("Pivot{i}"),
+            source_sheet_id: owner,
+            source_start: CellRef::new(2, 4),
+            source_end: CellRef::new(4, 5),
+            target_sheet_id: owner,
+            target: CellRef::new(10 + i * 3, 7),
+            row_field_col: 4,
+            value_field_col: 5,
+            aggregation: PivotAggregation::Sum,
+            filters: vec![],
+            output_rows: 1,
         });
     }
     let mut b = Book::default();
@@ -6892,8 +8557,16 @@ fn layout_profile() {
     let ranges = b.snapshot.merged_cells[&1].as_ptr();
     let check = |book: &Book, si: usize| {
         assert!(std::ptr::eq(
-            &book.content["named_ranges"],
-            &original["named_ranges"]
+            book.content.reference("named_ranges", 0),
+            original.reference("named_ranges", 0)
+        ));
+        assert!(std::ptr::eq(
+            book.content.reference("named_ranges", 9999),
+            original.reference("named_ranges", 9999)
+        ));
+        assert!(std::ptr::eq(
+            book.content.reference("pivot_tables", 999),
+            original.reference("pivot_tables", 999)
         ));
         assert!(std::ptr::eq(book.content.fields(si), original.fields(1)));
         assert_eq!(book.snapshot.merged_cells[&si].as_ptr(), ranges);
@@ -6905,16 +8578,44 @@ fn layout_profile() {
     b.edit_sheet(0, SheetEdit::Axis(AxisEdit::insert(SheetAxis::Row, 0, 1)))
         .unwrap();
     let first = start.elapsed();
+    let row = |book: &Book| {
+        book.content.reference("named_ranges", 5000)["start"]["row"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(row(&b), 5001);
+    assert_eq!(
+        b.content.reference("pivot_tables", 500)["source_start"]["row"],
+        3
+    );
+    assert_eq!(
+        b.content.reference("pivot_tables", 500)["target"]["row"],
+        1511
+    );
     check(&b, 1);
     b.travel(false);
+    assert_eq!(row(&b), 5000);
+    assert_eq!(
+        b.content.reference("pivot_tables", 500),
+        original.reference("pivot_tables", 500)
+    );
     check(&b, 1);
     b.travel(true);
+    assert_eq!(row(&b), 5001);
+    assert_eq!(
+        b.content.reference("pivot_tables", 500)["source_start"]["row"],
+        3
+    );
+    assert_eq!(
+        b.content.reference("pivot_tables", 500)["target"]["row"],
+        1511
+    );
     check(&b, 1);
     b.edit_sheet(0, SheetEdit::MoveTo(1)).unwrap();
     check(&b, 0);
     println!(
         "{}",
-        serde_json::json!({"scenario":"layout","names":10000,"merges":2000,"commands_us":first.as_micros(),
+        serde_json::json!({"scenario":"layout","names":10000,"pivots":1000,"affected_records":2,"merges":2000,"commands_us":first.as_micros(),
         "structural_bytes":b.undo.bytes,"setup_peak_bytes":before,"peak_rss_bytes":process_metrics::peak_rss_bytes()})
     );
 }
@@ -7015,7 +8716,7 @@ fn structure_fixture(drawings: bool) -> Book {
     model.sheets[0].charts.push(
         serde_json::from_value(serde_json::json!({
             "id":uuid::Uuid::new_v4(),"title":"Profile","chart_type":"Bar",
-            "data_start":{"row":0,"col":0},"data_end":{"row":9999,"col":0},
+            "source":{"Selection":{"start":{"row":0,"col":0},"end":{"row":9999,"col":0}}},
             "anchor_start":{"row":3,"col":1},"anchor_end":{"row":6,"col":3}
         }))
         .unwrap(),

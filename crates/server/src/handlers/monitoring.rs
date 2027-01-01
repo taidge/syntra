@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 
 use crate::database::schema::documents::dsl as d;
@@ -26,6 +26,7 @@ macro_rules! count_or_unavailable {
                     code: 503,
                     message: "Monitoring temporarily unavailable".into(),
                     details: None,
+                    diagnostics: Vec::new(),
                 })));
                 return;
             }
@@ -49,13 +50,7 @@ pub async fn get_monitoring(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let total_users = count_or_unavailable!(u::users.count().get_result::<i64>(&mut conn), res);
 
@@ -157,13 +152,7 @@ pub async fn get_document_stats(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Get all documents that have at least one active presence record.
     match up::user_presence
@@ -226,7 +215,9 @@ pub(super) struct QueueStats {
     pub unknown: i64,
 }
 // One consistent read. Never use unbounded job text or user data as metric labels.
-pub(super) async fn queue_stats(conn: &mut crate::state::DbPool) -> horme::Result<QueueStats> {
+pub(super) async fn queue_stats(
+    conn: &mut crate::state::DbPool,
+) -> diesel::QueryResult<QueueStats> {
     diesel::sql_query("SELECT
         count(*) FILTER (WHERE status='pending') pending,
         count(*) FILTER (WHERE status='processing') processing,
@@ -251,13 +242,7 @@ pub async fn prometheus_metrics(depot: &mut Depot, res: &mut Response) {
         return;
     }
     let state = crate::require_app_state!(depot, res);
-    let mut conn = match state.db.get() {
-        Ok(conn) => conn,
-        Err(error) => {
-            super::render_error(res, AppError::database(error));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
     let users = count_or_unavailable!(u::users.count().get_result::<i64>(&mut conn), res);
     let documents = count_or_unavailable!(d::documents.count().get_result::<i64>(&mut conn), res);
     let active = count_or_unavailable!(

@@ -1,6 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -39,13 +39,7 @@ pub async fn add_favorite(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let fav_id_val = Uuid::new_v4();
     use diesel::sql_types::Text;
@@ -104,13 +98,7 @@ pub async fn remove_favorite(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let file_id_param: String = req.param("file_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(
         fav::favorites

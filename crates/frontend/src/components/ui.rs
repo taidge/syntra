@@ -230,3 +230,43 @@ pub fn create_document(
             });
         })
 }
+
+/// Read a selected browser file in bounded chunks. Move the accumulator
+/// through the callbacks without copying earlier chunks.
+pub fn read_selected_file(
+    controller: sapid::FileController,
+    file: glory::render::FileInfo,
+    feedback: Cage<String>,
+    complete: impl FnOnce(glory::render::FileInfo, Vec<u8>) + 'static,
+) {
+    fn chunk(
+        controller: sapid::FileController,
+        file: glory::render::FileInfo,
+        feedback: Cage<String>,
+        mut data: Vec<u8>,
+        complete: impl FnOnce(glory::render::FileInfo, Vec<u8>) + 'static,
+    ) {
+        let offset = data.len() as u64;
+        if offset == file.size {
+            return complete(file, data);
+        }
+        let request = glory::render::FileRead {
+            file: file.token,
+            offset,
+            length: (file.size - offset).min(65536) as u32,
+        };
+        let next = controller.clone();
+        let result = controller.read(request, move |result| match result {
+            Ok(bytes) if !bytes.is_empty() && bytes.len() as u64 <= file.size - offset => {
+                data.extend(bytes);
+                chunk(next, file, feedback, data, complete);
+            }
+            Ok(_) => set(feedback, "File length changed while reading".into()),
+            Err(e) => set(feedback, e.to_string()),
+        });
+        if let Err(e) = result {
+            set(feedback, e.to_string());
+        }
+    }
+    chunk(controller, file, feedback, Vec::new(), complete);
+}

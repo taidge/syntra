@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -59,13 +58,7 @@ pub async fn create_ip_restriction(req: &mut Request, depot: &mut Depot, res: &m
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Validate restriction_type.
     if body.restriction_type != "allow" && body.restriction_type != "deny" {
@@ -122,13 +115,7 @@ pub async fn list_ip_restrictions(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match ip::ip_restrictions
         .order(ip::created_at.desc())
@@ -175,13 +162,7 @@ pub async fn get_ip_restriction(req: &mut Request, depot: &mut Depot, res: &mut 
     let state = crate::require_app_state!(depot, res);
     let restriction_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match ip::ip_restrictions
         .filter(ip::id.eq(&restriction_id_param))
@@ -232,13 +213,7 @@ pub async fn delete_ip_restriction(req: &mut Request, depot: &mut Depot, res: &m
     let state = crate::require_app_state!(depot, res);
     let restriction_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(ip::ip_restrictions.filter(ip::id.eq(&restriction_id_param)))
         .execute(&mut conn)

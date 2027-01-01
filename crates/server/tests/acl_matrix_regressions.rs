@@ -413,6 +413,24 @@ async fn canonical_room_acl_matrix_covers_rest_and_wopi_without_creator_bypass()
                 actor.role
             );
         }
+        let preview = matrix
+            .expect(
+                actor.role,
+                "note preview",
+                read_status,
+                server
+                    .client
+                    .post(format!("{document_url}/note-preview"))
+                    .query(&[("expected_version", &current["version"])])
+                    .bearer_auth(&actor.jwt),
+            )
+            .await;
+        if actor.read {
+            assert_eq!(
+                preview.json::<Value>().await.unwrap()["data"],
+                json!({"fields": {}, "pictures": {}})
+            );
+        }
         let history = matrix
             .expect(
                 actor.role,

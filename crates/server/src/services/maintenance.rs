@@ -57,7 +57,7 @@ impl Drop for WriteLease {
 impl WriteLease {
     pub async fn finish(self) -> Result<(), AppError> {
         let (path, token) = (self.path.clone(), self.token.clone());
-        self.db.run(move |conn| {
+        self.db.run_write(move |conn| {
             let changed=diesel::sql_query("UPDATE blob_inventory SET state='ready',lease_until=0,token=NULL WHERE path=? AND state='writing' AND token=?")
                 .bind::<Text,_>(path).bind::<Text,_>(token).execute(conn)?;
             if changed != 1 { return Err(AppError::Conflict("Blob write lease was fenced; retry with a new object".into())); }
@@ -69,7 +69,7 @@ impl WriteLease {
 pub(crate) async fn begin_write(db: &DbPool, path: &str) -> Result<WriteLease, AppError> {
     let token = Uuid::new_v4().to_string();
     let (key, claim) = (path.to_owned(), token.clone());
-    db.run(move |conn| observed_immediate_transaction::<_,AppError>(conn, TransactionStage::BlobReservation, |conn| {
+    db.run_write(move |conn| observed_immediate_transaction::<_,AppError>(conn, TransactionStage::BlobReservation, |conn| {
         let now=chrono::Utc::now().timestamp();
         // Bounded prefix count: all backend writes, not only multipart uploads,
         // stop admission when durable cleanup cannot keep pace.
@@ -1410,7 +1410,7 @@ mod tests {
                 "secret",
                 &format!("http://{address}"),
             )
-            .without_proxy_for_tests(),
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
         ));
         remote.attach_database(db.clone()).unwrap();
         let (worker_db, worker_storage) = (db.clone(), remote.clone());
@@ -1513,6 +1513,19 @@ mod tests {
         );
         assert!(storage.read_file(&path).await.is_err());
         assert!(storage.delete_file(&path).await.is_err());
+        assert!(
+            storage
+                .write_file(&path, b"bad", "text/plain")
+                .await
+                .is_err()
+        );
+        assert!(
+            storage
+                .write_file(&format!("{name}/new/file"), b"bad", "text/plain")
+                .await
+                .is_err()
+        );
+        assert!(!outside.path().join("new").exists());
         assert_eq!(std::fs::read(external).unwrap(), b"outside storage");
     }
     #[tokio::test]
@@ -1615,7 +1628,7 @@ mod tests {
                 "secret",
                 &format!("http://{address}"),
             )
-            .without_proxy_for_tests(),
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
         ));
         storage.attach_database(db.clone()).unwrap();
         let (writer_storage, key) = (storage.clone(), path.clone());
@@ -1781,6 +1794,7 @@ mod tests {
         )))
         .unwrap();
         let state = crate::state::AppState {
+            capacity: Default::default(),
             db: db.clone(),
             config,
             storage: storage.clone(),

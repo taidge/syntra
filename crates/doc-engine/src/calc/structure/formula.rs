@@ -92,6 +92,13 @@ struct Address<'a> {
     point: CellRef,
 }
 
+/// A complete A1 operand uses the same worksheet bounds as structural edits.
+/// Identifiers beyond XFD or row 1048576 may instead be defined names.
+pub(in crate::calc) fn cell_operand(text: &str) -> Option<CellRef> {
+    let address = Address::parse(text)?;
+    (!address.column.is_empty() && !address.row.is_empty()).then_some(address.point)
+}
+
 impl<'a> Address<'a> {
     fn parse(text: &'a str) -> Option<Self> {
         let bare = text.strip_prefix('$').unwrap_or(text);
@@ -196,6 +203,53 @@ fn on_edited_sheet(qualifier: Option<&str>, local: &str, edited: &str) -> bool {
             }
         }
     }
+}
+
+/// Convert native spill operands to the OOXML spelling without touching
+/// strings, external paths, or structured column names containing '#'.
+pub fn excel_formula(formula: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !formula.contains('#')
+        && !formula
+            .as_bytes()
+            .windows(8)
+            .any(|s| s.eq_ignore_ascii_case(b"sequence"))
+    {
+        return Cow::Borrowed(formula);
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < formula.len() {
+        if formula.as_bytes()[i] == b'"' {
+            i = quoted_end(formula, i, b'"');
+            continue;
+        }
+        let Some(term) = Term::read(formula, i) else {
+            i += formula[i..].chars().next().unwrap().len_utf8();
+            continue;
+        };
+        if term.sheet.is_none()
+            && term.address.eq_ignore_ascii_case("sequence")
+            && formula[term.end..].trim_start().starts_with('(')
+        {
+            out.push_str(&formula[copied..i]);
+            out.push_str("_xlfn.SEQUENCE");
+            copied = term.end;
+        } else if formula[term.end..].starts_with('#') && cell_operand(term.address).is_some() {
+            out.push_str(&formula[copied..i]);
+            out.push_str("_xlfn.ANCHORARRAY(");
+            out.push_str(&formula[i..term.end]);
+            out.push(')');
+            copied = term.end + 1;
+        }
+        i = term.end;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(formula);
+    }
+    out.push_str(&formula[copied..]);
+    Cow::Owned(out)
 }
 
 fn scan_operands(formula: &str, mut visit: impl FnMut(usize, usize, &Term<'_>, Option<&Term<'_>>)) {

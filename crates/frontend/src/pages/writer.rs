@@ -91,7 +91,9 @@ pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             "settings" => settings.revise(|value| *value = !*value),
             "tracking" => tracking.revise(|value| *value = !*value),
             "insert-controls" => insert_open.revise(|value| *value = !*value),
-            command if command.starts_with("insert-") => insert_writer_kind(&menu_session, command),
+            command if command.starts_with("insert-") => {
+                insert_writer_kind(&menu_session, controller, command)
+            }
             command if command.starts_with("format-") => {
                 if let Some(controller) = controller.get() {
                     let format = match command {
@@ -113,8 +115,7 @@ pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
             .fill((
                 editor_header(
                     &session,
-                    "Writer",
-                    &["docx", "pdf", "html", "markdown", "odt", "txt"],
+                    syntra_core::types::DocumentType::Writer,
                     menu_commands,
                 ),
                 writer_formatting(controller, session.loaded, tracking, settings),
@@ -170,7 +171,7 @@ pub fn Writer(_scope: Scope, auth: Cage<AuthState>, id: String) -> impl Widget {
                 }),
                 when(insert_open, {
                     let session = session.clone();
-                    move || writer_insert_controls(session.clone())
+                    move || writer_insert_controls(session.clone(), controller)
                 }),
                 row().class("editor-main writer-main").fill((
                     when(sidebar_open, move || {
@@ -344,6 +345,149 @@ fn writer_formatting(
     })
 }
 
+fn review_button(
+    session: &EditorSession,
+    selected: Option<uuid::Uuid>,
+    decision: syntra_doc_engine::writer::ReviewDecision,
+) -> impl Widget {
+    use syntra_doc_engine::writer::{ReviewDecision, review_changes};
+    let session = session.clone();
+    let label = match (selected, decision) {
+        (None, ReviewDecision::Accept) => "Accept all tracked changes",
+        (None, ReviewDecision::Reject) => "Reject all tracked changes",
+        (Some(_), ReviewDecision::Accept) => "Accept",
+        (Some(_), ReviewDecision::Reject) => "Reject",
+    };
+    sapid::button()
+        .theme(crate::components::ui::theme())
+        .label(label)
+        .on_press(move || {
+            let reviewed = session
+                .content
+                .with_untracked(|content| review_changes(content, selected, decision));
+            match reviewed {
+                Ok(next) => session.edit(next),
+                Err(error) => session.status.revise(|status| *status = error),
+            }
+        })
+}
+
+fn separator_preview(doc: &Value, mark: &Value) -> Option<String> {
+    use syntra_doc_engine::writer::RevisionPathStep;
+    let mut node = doc["body"].get(mark["block_index"].as_u64()? as usize)?;
+    for step in mark["path"].as_array().into_iter().flatten() {
+        node = match serde_json::from_value::<RevisionPathStep>(step.clone()).ok()? {
+            RevisionPathStep::Note { .. } => return None,
+            RevisionPathStep::Blockquote { block } => node["blocks"].get(block)?,
+            RevisionPathStep::TableCell { row, cell, block } => {
+                node["rows"][row]["cells"][cell]["blocks"].get(block)?
+            }
+            RevisionPathStep::ListItem { index } => node
+                .get("items")
+                .or_else(|| node.get("children"))?
+                .get(index)?,
+        };
+    }
+    let tail = node["runs"]
+        .as_array()?
+        .iter()
+        .rev()
+        .filter_map(|run| run["text"].as_str())
+        .flat_map(|s| s.chars().rev())
+        .take(48)
+        .collect::<Vec<_>>();
+    Some(format!(
+        "paragraph break after {}",
+        tail.into_iter().rev().collect::<String>()
+    ))
+}
+
+fn review_panel(session: EditorSession) -> impl Widget {
+    use syntra_doc_engine::writer::ReviewDecision::{Accept, Reject};
+    widget(move |scope| {
+        let session = session.clone();
+        let comments = session.content.map(|doc| {
+            doc.pointer("/professional/comments")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    Some((
+                        c["id"].as_u64()?,
+                        format!("{} · {}", c["author"].as_str()?, c["text"].as_str()?),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        });
+        let changes = session.content.map(|doc| {
+            let mut seen = std::collections::HashSet::new();
+            doc.pointer("/professional/revisions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|mark| {
+                    let id = uuid::Uuid::parse_str(mark["id"].as_str()?).ok()?;
+                    if !seen.insert(id) {
+                        return None;
+                    }
+                    let kind = mark["kind"].as_str()?;
+                    let author = mark["author"].as_str()?;
+                    let mut preview = match &mark["paragraph"] {
+                        Value::String(s) if s == "Separator" => separator_preview(doc, mark)
+                            .unwrap_or_else(|| "paragraph break".to_owned()),
+                        Value::Null => mark["text"]
+                            .as_str()?
+                            .chars()
+                            .take(80)
+                            .collect::<String>()
+                            .replace('\u{c}', "[page break]")
+                            .replace('\u{b}', "[column break]"),
+                        _ => "paragraph".to_owned(),
+                    };
+                    if preview.chars().count() == 80 {
+                        preview.push('…');
+                    }
+                    if let Some(note) = mark.pointer("/path/0/Note") {
+                        let label = if note["kind"] == "footnote" {
+                            crate::i18n::t("menu.insert.footnote")
+                        } else {
+                            crate::i18n::t("editor.writer.endnote")
+                        };
+                        preview = format!("{label} #{} · {preview}", note["id"]);
+                    }
+                    Some((id, format!("{author} · {kind} · {preview}")))
+                })
+                .collect::<Vec<_>>()
+        });
+        col()
+            .class("writer-review")
+            .fill((
+                text().content(
+                    scope.bond(move || format!("Pending tracked changes: {}", changes.get().len())),
+                ),
+                review_button(&session, None, Accept),
+                review_button(&session, None, Reject),
+                each(comments).key(|item| item.0).children(|row| {
+                    text()
+                        .class("writer-comment")
+                        .content(row.value.map(|(_, label)| label.clone()))
+                }),
+                each(changes).key(|item| item.0).children(move |row_item| {
+                    let item = row_item.value;
+                    let id = item.get().0;
+                    col().class("writer-revision").fill((
+                        text().content(item.map(|(_, label)| label.clone())),
+                        row().fill((
+                            review_button(&session, Some(id), Accept),
+                            review_button(&session, Some(id), Reject),
+                        )),
+                    ))
+                }),
+            ))
+            .show_in(scope)
+    })
+}
+
 fn writer_settings(session: EditorSession) -> impl Widget {
     widget(move |scope| {
         let content = session.content;
@@ -367,7 +511,7 @@ fn writer_settings(session: EditorSession) -> impl Widget {
         let landscape = session.clone();
         let revisions = scope.cage(String::new());
         let revision_session = session.clone();
-        let clear = session.clone();
+
         col()
             .class("writer-settings")
             .fill((
@@ -417,26 +561,8 @@ fn writer_settings(session: EditorSession) -> impl Widget {
                             value["page_settings"]["height_mm"] = json!(210);
                             landscape.edit(value);
                         }),
-                    sapid::button()
-                        .theme(crate::components::ui::theme())
-                        .label("Accept all tracked changes")
-                        .on_press(move || {
-                            clear.edit(update_professional_field(
-                                &clear.content.get(),
-                                "revisions",
-                                json!([]),
-                            ))
-                        }),
                 )),
-                text().content(content.map(|value| {
-                    format!(
-                        "Pending tracked changes: {}",
-                        value
-                            .pointer("/professional/revisions")
-                            .and_then(Value::as_array)
-                            .map_or(0, Vec::len)
-                    )
-                })),
+                review_panel(session.clone()),
                 sapid::textarea()
                     .theme(crate::components::ui::theme())
                     .name("Professional metadata JSON")
@@ -473,10 +599,14 @@ fn append_writer_block(session: &EditorSession, block: Value) {
         session.edit(content);
     }
 }
-fn insert_writer_kind(session: &EditorSession, command: &str) {
+fn insert_writer_kind(
+    session: &EditorSession,
+    controller: Cage<Option<WriterController>>,
+    command: &str,
+) {
     match command {
         "insert-table" => {
-            let paragraph = || json!({"type":"Paragraph","id":uuid::Uuid::new_v4(),"runs":[plain_writer_run("")],"alignment":"Left","indent_level":0,"spacing":{"before":0.,"after":8.,"line_height":1.15}});
+            let paragraph = || json!({"type":"Paragraph","id":uuid::Uuid::new_v4(),"runs":[plain_writer_run("")],"alignment":"Left","spacing":{"before":0.,"after":8.,"line_height":1.15}});
             append_writer_block(
                 session,
                 json!({"type":"Table","id":uuid::Uuid::new_v4(),"column_widths":[240.,240.],"rows":(0..2).map(|_|json!({"cells":(0..2).map(|_|json!({"blocks":[paragraph()],"col_span":1,"row_span":1,"background_color":null})).collect::<Vec<_>>()})).collect::<Vec<_>>()}),
@@ -502,32 +632,33 @@ fn insert_writer_kind(session: &EditorSession, command: &str) {
                 );
             }
         }
-        "insert-page-break" => append_writer_block(session, json!({"type":"PageBreak"})),
+        "insert-page-break" => {
+            if let Some(controller) = controller.get()
+                && let Err(error) = controller.insert_page_break()
+            {
+                session.status.revise(|value| *value = error);
+            }
+        }
         _ => {}
     }
 }
-fn writer_insert_controls(session: EditorSession) -> impl Widget {
-    let table = session.clone();
-    let list = session.clone();
-    let code = session.clone();
-    let image = session.clone();
-    let page = session.clone();
+fn writer_insert_controls(
+    session: EditorSession,
+    controller: Cage<Option<WriterController>>,
+) -> impl Widget {
+    let action = |label: &'static str, command: &'static str| {
+        let session = session.clone();
+        sapid::button()
+            .theme(crate::components::ui::theme())
+            .label(label)
+            .on_press(move || insert_writer_kind(&session, controller, command))
+    };
     row().class("editor-toolbar").fill((
-        sapid::button().theme(crate::components::ui::theme()).label("Insert table").on_press(move||{
-            let paragraph=||json!({"type":"Paragraph","id":uuid::Uuid::new_v4(),"runs":[plain_writer_run("")],"alignment":"Left","indent_level":0,"spacing":{"before":0.,"after":8.,"line_height":1.15}});
-            append_writer_block(&table,json!({"type":"Table","id":uuid::Uuid::new_v4(),"column_widths":[240.,240.],"rows":(0..2).map(|_|json!({"cells":(0..2).map(|_|json!({"blocks":[paragraph()],"col_span":1,"row_span":1,"background_color":null})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
-        }),
-        sapid::button().theme(crate::components::ui::theme()).label("Insert list").on_press(move||append_writer_block(&list,json!({"type":"List","id":uuid::Uuid::new_v4(),"ordered":false,"items":[{"runs":[plain_writer_run("List item")],"children":[]}]}))),
-        sapid::button().theme(crate::components::ui::theme()).label("Insert code block").on_press(move||append_writer_block(&code,json!({"type":"CodeBlock","id":uuid::Uuid::new_v4(),"language":null,"code":""}))),
-        sapid::button().theme(crate::components::ui::theme()).label("Insert image").on_press(move||{
-            #[cfg(target_arch="wasm32")]
-            if let Some(url)=web_sys::window().and_then(|window|window.prompt_with_message("Image URL").ok().flatten()).filter(|url|!url.trim().is_empty()){
-                append_writer_block(&image,json!({"type":"Image","id":uuid::Uuid::new_v4(),"url":url,"alt_text":"Document image","width":null,"height":null,"alignment":"Left"}));
-            }
-            #[cfg(not(target_arch="wasm32"))]
-            let _=&image;
-        }),
-        sapid::button().theme(crate::components::ui::theme()).label("Insert page break").on_press(move||append_writer_block(&page,json!({"type":"PageBreak"}))),
+        action("Insert table", "insert-table"),
+        action("Insert list", "insert-list"),
+        action("Insert code block", "insert-code"),
+        action("Insert image", "insert-image"),
+        action("Insert page break", "insert-page-break"),
     ))
 }
 

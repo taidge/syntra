@@ -16,8 +16,11 @@ pub(super) struct StructuralChange {
     inherited: Vec<(Option<usize>, String)>,
     ids: Vec<uuid::Uuid>,
     pub targets: Vec<Option<usize>>,
-    axis: Option<(usize, AxisEdit)>,
+    pub(super) axis: Option<(usize, AxisEdit)>,
     cells: Vec<(CellKey, String)>,
+    // Pivot refresh replaces both the editing text and the typed record.
+    // An absent preimage must be removed on undo, including newly added rows.
+    pub(super) replacements: Vec<(CellKey, Option<String>, Option<Value>)>,
     formulas: Vec<(CellKey, Value)>,
     records: Vec<(CellKey, Value)>,
     styles: Vec<(CellKey, CellStyle)>,
@@ -92,6 +95,7 @@ impl StructuralChange {
             axis,
             names,
             merges,
+            replacements: vec![],
             cells: cells.iter().map(|(k, v)| (k, v.clone())).collect(),
             styles: styles.iter().map(|(k, v)| (k, v.clone())).collect(),
         }
@@ -206,6 +210,7 @@ impl StructuralChange {
             }
             peers.insert(dest, formula);
         }
+        self.replacements.retain(|(k, _, _)| !peers.contains_key(k));
         self.cells.retain(|(k, _)| !peers.contains_key(k));
         self.styles.retain(|(k, _)| !peers.contains_key(k));
         self.formulas.retain(|(k, _)| !peers.contains_key(k));
@@ -308,6 +313,7 @@ impl StructuralChange {
             ids: snap.cells.ids().to_vec(),
             targets: vec![None; self.names.len()],
             axis: self.axis.map(|(i, a)| (i, a.inverse())),
+            replacements: vec![],
             cells: self.relocate(&mut snap.cells),
             styles: self.relocate(&mut snap.styles),
             layout: std::mem::replace(raw, self.layout),
@@ -371,6 +377,19 @@ impl StructuralChange {
                 Some(dest),
                 &mut inverse.inherited,
             );
+        }
+        for (key, input, record) in self.replacements {
+            let old_input = match input {
+                Some(text) => snap.cells.insert(key, text),
+                None => snap.cells.remove(&key),
+            };
+            let old_record = match record {
+                Some(value) => native.records.insert(key, Rc::new(value)),
+                None => native.records.remove(&key),
+            };
+            inverse
+                .replacements
+                .push((key, old_input, old_record.map(Rc::unwrap_or_clone)));
         }
         for (key, v) in self.records {
             native.records.insert(key, Rc::new(v));

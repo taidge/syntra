@@ -474,6 +474,7 @@ diesel::table! {
         lease_until -> Nullable<BigInt>,
         reclaims -> BigInt,
         failure_stage -> Nullable<Text>,
+        diagnostics_json -> Nullable<Text>,
     }
 }
 

@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use rand::RngExt;
 use salvo::prelude::*;
 use uuid::Uuid;
@@ -249,7 +248,7 @@ pub(crate) fn verify_totp_code(secret_b32: &str, code: &str) -> bool {
 /// Backup codes are stored as Argon2 hashes. The optimistic `backup_codes`
 /// predicate prevents two concurrent requests from consuming the same code.
 pub(crate) async fn verify_second_factor(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     totp: &TotpSecret,
     code: &str,
 ) -> Result<bool, AppError> {
@@ -353,13 +352,7 @@ pub async fn setup_totp(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let body: TotpSetupRequest = match req.parse_json().await {
         Ok(body) => body,
@@ -518,13 +511,7 @@ pub async fn verify_totp(req: &mut Request, depot: &mut Depot, res: &mut Respons
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Find the pending (not yet enabled) TOTP secret for this user.
     let totp_row: TotpSecret = match ts::totp_secrets
@@ -604,13 +591,7 @@ pub async fn disable_totp(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let body: TotpVerifyRequest = match req.parse_json().await {
         Ok(body) => body,
@@ -698,13 +679,7 @@ pub async fn totp_status(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match ts::totp_secrets
         .filter(ts::user_id.eq(&uid))

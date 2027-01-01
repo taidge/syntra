@@ -1,11 +1,11 @@
 // Each integration binary uses a different subset of the shared server fixture.
 #[allow(dead_code)]
 mod common;
-use common::TestServer;
+use common::conversion::{conversion_server, converted};
 
 #[tokio::test]
 async fn room_conversion_requires_current_source_membership_for_creation_status_and_download() {
-    let server = TestServer::new().await;
+    let server = conversion_server().await;
     let (admin, _) = server
         .register("room_admin", "room_admin@review.test", "password123")
         .await;
@@ -67,24 +67,7 @@ async fn room_conversion_requires_current_source_membership_for_creation_status_
         );
         let job: serde_json::Value = response.json().await.unwrap();
         let id = job["data"]["id"].as_str().unwrap().to_owned();
-        let mut completed = false;
-        for _ in 0..100 {
-            let response = server
-                .client
-                .get(server.url(&format!("/api/v1/convert/{id}")))
-                .headers(server.auth_header(token))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            let body: serde_json::Value = response.json().await.unwrap();
-            if body["data"]["status"] == "completed" {
-                completed = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(completed);
+        converted(&server, token, &id).await;
         jobs.push(id);
     }
     for (index, (token, body)) in [(&creator, &creator_body), (&editor, &editor_body)]

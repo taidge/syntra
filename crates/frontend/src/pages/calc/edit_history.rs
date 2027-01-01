@@ -5,10 +5,16 @@ use std::{collections::VecDeque, rc::Rc};
 
 pub(super) const HISTORY_LIMIT: usize = 100;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static AXIS_REPLAYS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
 #[derive(Clone, Default)]
 pub(super) struct History {
     pub(super) entries: VecDeque<Entry>,
     pub(super) bytes: usize,
+    pub(super) notice: Option<&'static str>,
     // An entry keeps its payloads alive while their Rc addresses are indexed.
     payloads: HashMap<*const Value, (usize, usize)>,
 }
@@ -147,6 +153,66 @@ impl MoveStamp {
     }
 }
 
+#[path = "axis_projection.rs"]
+mod axis_projection;
+use axis_projection::{project_endpoint, project_sort, transport_slots};
+
+#[test]
+fn replay_difference_keeps_native_layers_distinct() {
+    let mut original = Book::default();
+    original.hydrate(serde_json::json!(syntra_doc_engine::Workbook::new(
+        "Test".into()
+    )));
+    let id = original.snapshot.cells.ids()[0];
+    let mut copy = original.clone();
+    Rc::make_mut(&mut copy.content).layout["collaboration_structure"] = "new-version".into();
+    assert_eq!(replay_difference(&copy, &original), None);
+    Rc::make_mut(&mut copy.content)
+        .records
+        .insert((0, 0, 0), Rc::new(serde_json::json!({"note":"metadata"})));
+    assert_eq!(
+        replay_difference(&copy, &original),
+        Some("calc.history_records")
+    );
+    let mut copy = original.clone();
+    Rc::make_mut(&mut copy.content)
+        .drawings
+        .insert(id, Rc::new(grid::Drawings::default()));
+    assert_eq!(
+        replay_difference(&copy, &original),
+        Some("calc.history_drawings")
+    );
+    let mut copy = original.clone();
+    copy.snapshot.sheets[0].push('2');
+    assert_eq!(
+        replay_difference(&copy, &original),
+        Some("calc.history_layout")
+    );
+}
+
+fn replay_difference(replay: &Book, expected: &Book) -> Option<&'static str> {
+    if replay.snapshot.cells != expected.snapshot.cells
+        || replay.snapshot.styles != expected.snapshot.styles
+    {
+        return Some("calc.history_cells");
+    }
+    if replay.content.records != expected.content.records {
+        return Some("calc.history_records");
+    }
+    if replay.content.drawings != expected.content.drawings {
+        return Some("calc.history_drawings");
+    }
+    let layout = |b: &Book| {
+        let mut v = b.layout_fields();
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("collaboration_structure");
+        }
+        v
+    };
+    (replay.snapshot != expected.snapshot || layout(replay) != layout(expected))
+        .then_some("calc.history_layout")
+}
+
 impl History {
     pub fn move_sheet(
         &mut self,
@@ -237,18 +303,38 @@ impl History {
         raw: &mut Rc<Native>,
         change: StructuralChange,
     ) -> bool {
-        let inverse = change.apply(snap, Rc::make_mut(raw));
-        let media = inverse.detached.as_ref().map(|(id, drawings)| Media {
+        self.apply_structure(snap, raw, vec![change])
+    }
+
+    fn apply_structure(
+        &mut self,
+        snap: &mut CalcSnapshot,
+        raw: &mut Rc<Native>,
+        changes: Vec<StructuralChange>,
+    ) -> bool {
+        let native = Rc::make_mut(raw);
+        let mut inverses: Vec<_> = changes
+            .into_iter()
+            .map(|change| change.apply(snap, native))
+            .collect();
+        inverses.reverse();
+        // Only single sheet operations may detach media. A compound entry
+        // consists solely of axis fragments and has one history budget.
+        let media = inverses[0].detached.as_ref().map(|(id, drawings)| Media {
             id: *id,
             bytes: encoded_size(&drawings.geometry),
             drawings: drawings.clone(),
         });
         let entry = Entry {
             scope: Scope::Structure(media),
-            delta: encode(&inverse),
+            delta: encode(&inverses),
         };
-        if !self.try_append(entry) {
-            inverse.apply(snap, Rc::make_mut(raw));
+        if entry.fixed_bytes() > syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES
+            || !self.try_append(entry)
+        {
+            for inverse in inverses {
+                inverse.apply(snap, native);
+            }
             return false;
         }
         true
@@ -264,9 +350,9 @@ impl History {
         };
         self.release(&entry);
         if let Scope::Structure(media) = &entry.scope {
-            let mut change: StructuralChange = serde_json::from_slice(&entry.delta).unwrap();
-            change.detached = media.as_ref().map(|m| (m.id, m.drawings.clone()));
-            if !target.structure(snap, content, change) {
+            let mut changes: Vec<StructuralChange> = serde_json::from_slice(&entry.delta).unwrap();
+            changes[0].detached = media.as_ref().map(|m| (m.id, m.drawings.clone()));
+            if !target.apply_structure(snap, content, changes) {
                 self.append(entry);
                 return false;
             }
@@ -316,10 +402,118 @@ impl History {
         })
     }
     pub fn extend(&mut self, other: Self) {
+        self.notice = other.notice.or(self.notice);
         for e in other.entries {
             self.append(e);
         }
     }
+    // Reconstruct the older endpoint once per axis command. Replay its forward
+    // edit to capture a fresh inverse, including deleted payloads and formulas.
+    fn project_axis(
+        &self,
+        cursor: &mut Book,
+        remaining: &mut usize,
+        index: usize,
+        steps: &[snapshot_merge::Step],
+        slots: &mut HashMap<u32, u32>,
+        reason: &mut &'static str,
+    ) -> Option<(Vec<snapshot_merge::Step>, Option<Entry>)> {
+        #[cfg(test)]
+        AXIS_REPLAYS.with(|count| count.set(count.get() + 1));
+        while *remaining > index + 1 {
+            *remaining -= 1;
+            let mut one = Self::default();
+            one.append(self.entries[*remaining].clone());
+            one.transfer(
+                &mut Self::default(),
+                &mut cursor.snapshot,
+                &mut cursor.content,
+            )
+            .then_some(())?;
+        }
+        *remaining = index;
+        let changes: Vec<StructuralChange> =
+            serde_json::from_slice(&self.entries[index].delta).ok()?;
+        let (si, _) = changes.first()?.axis?;
+        let step = steps.first()?;
+        let target = step.map_sheet(&cursor.snapshot, si)?;
+        let mut expected = cursor.clone();
+        expected.undo.clear();
+        if !slots.is_empty() {
+            expected.permute_rows(step.index(&expected.snapshot)?, slots.clone());
+        }
+        let mut earlier = steps.to_vec();
+        let mut inverses = Vec::new();
+        for change in &changes {
+            let (sheet, edit) = change.axis?;
+            if sheet != si {
+                return None;
+            }
+            let edits = if !slots.is_empty() && step.index(&expected.snapshot)? == si {
+                let axes: Vec<_> = earlier
+                    .iter()
+                    .filter_map(|p| p.axis_for(&cursor.snapshot, si))
+                    .collect();
+                transport_slots(edit, slots, &axes)?
+            } else {
+                vec![edit]
+            };
+            for physical in edits {
+                let mut prior = Vec::new();
+                let mut fragments = vec![physical];
+                for peer in earlier {
+                    // A split peer consists only of deletions. These may
+                    // eliminate a fragment but cannot split it a second time.
+                    match fragments.as_slice() {
+                        [] => prior.push(peer),
+                        [current] => {
+                            let (parts, projected) =
+                                peer.across_inverse(&cursor.snapshot, si, *current)?;
+                            prior.extend(parts);
+                            fragments = projected;
+                        }
+                        _ => return None,
+                    }
+                }
+                earlier = prior;
+                inverses.extend(fragments);
+            }
+        }
+        project_endpoint(steps, &mut expected)?;
+        for change in changes {
+            change.apply(&mut cursor.snapshot, Rc::make_mut(&mut cursor.content));
+        }
+        let mut replay = cursor.clone();
+        replay.undo.clear();
+        if !slots.is_empty() {
+            replay.permute_rows(step.index(&replay.snapshot)?, slots.clone());
+        }
+        project_endpoint(&earlier, &mut replay)?;
+        replay.undo.clear();
+        // A transformed historical state is not an ancestor of the live trail.
+        Rc::make_mut(&mut replay.content).layout["collaboration_structure"] =
+            serde_json::json!(uuid::Uuid::new_v4());
+        let mut rebuilt = Vec::new();
+        for axis in inverses.into_iter().rev() {
+            let (_, change) = replay
+                .prepare_structure(target, SheetEdit::Axis(axis.inverse()))
+                .ok()?;
+            rebuilt.push(change.apply(&mut replay.snapshot, Rc::make_mut(&mut replay.content)));
+        }
+        rebuilt.reverse();
+        if let Some(difference) = replay_difference(&replay, &expected) {
+            *reason = difference;
+            return None;
+        }
+        Some((
+            earlier,
+            (!rebuilt.is_empty()).then(|| Entry {
+                scope: Scope::Structure(None),
+                delta: encode(&rebuilt),
+            }),
+        ))
+    }
+
     // Pending structural steps are rebuilt by cross(). At the common
     // baseline, earlier row permutations can also be transported by mapping
     // both ends of every edge, leaving the peer's inserted rows fixed.
@@ -329,14 +523,20 @@ impl History {
         book: &Book,
         include_structure: bool,
     ) -> Option<Self> {
+        let mut notice = self.notice;
         let mut kept = Vec::new();
         let mut snapshot = std::borrow::Cow::Borrowed(&book.snapshot);
-        let mut step = std::borrow::Cow::Borrowed(step);
+        // A split deletion stays in descending coordinate order throughout
+        // this traversal. Every older entry sees all its fragments together.
+        let mut steps = std::borrow::Cow::Borrowed(std::slice::from_ref(step));
         // A deleted row follows its record backwards through saved sorts.
         // Slots refer to the original coordinates before applying the peer edit.
-        let mut slots: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut slots: HashMap<u32, u32> = HashMap::new();
         let mut merge_state = HashMap::new();
-        for entry in self.entries.iter().rev() {
+        let mut cursor = None;
+        let mut remaining = self.entries.len();
+        for (index, entry) in self.entries.iter().enumerate().rev() {
+            let step = &steps[0];
             match entry.scope {
                 Scope::Cells => {}
                 Scope::Rows(si)
@@ -344,24 +544,54 @@ impl History {
                 {
                     continue;
                 }
+                Scope::Structure(None) if include_structure => {
+                    let original = cursor.get_or_insert_with(|| Book {
+                        snapshot: book.snapshot.clone(),
+                        content: book.content.clone(),
+                        ..Book::default()
+                    });
+                    let mut reason = "calc.history_structure";
+                    let Some((earlier, inverse)) = self.project_axis(
+                        original,
+                        &mut remaining,
+                        index,
+                        &steps,
+                        &mut slots,
+                        &mut reason,
+                    ) else {
+                        notice = Some(reason);
+                        break;
+                    };
+                    if let Some(inverse) = inverse {
+                        kept.push(inverse);
+                    }
+                    steps = std::borrow::Cow::Owned(earlier);
+                    snapshot = std::borrow::Cow::Owned(original.snapshot.clone());
+                    merge_state.clear();
+                    continue;
+                }
                 Scope::Merges(si) if include_structure => {
                     let Some(dest) = step.map_sheet(&snapshot, si) else {
                         continue;
                     };
                     let id = snapshot.cells.ids()[si];
-                    let axis = step.axis_for(&snapshot, si);
-                    let project = |ranges: Vec<MergedRange>| match axis {
-                        None => ranges,
-                        Some(edit) => ranges
-                            .into_iter()
-                            .filter_map(|r| edit.merged(&r.into()).as_ref().map(MergedRange::from))
-                            .collect(),
+                    let project = |mut ranges: Vec<MergedRange>| {
+                        for edit in steps.iter().filter_map(|p| p.axis_for(&snapshot, si)) {
+                            ranges = ranges
+                                .into_iter()
+                                .filter_map(|r| {
+                                    edit.merged(&r.into()).as_ref().map(MergedRange::from)
+                                })
+                                .collect();
+                        }
+                        ranges
                     };
                     let previous: Option<Vec<MergedRange>> =
                         serde_json::from_slice(&entry.delta).ok()?;
                     let previous = project(previous.unwrap_or_default());
                     let current = merge_state.entry(id).or_insert_with(|| {
-                        let original = book
+                        let source = cursor.as_ref().unwrap_or(book);
+                        let original = source
                             .snapshot
                             .cells
                             .ids()
@@ -369,7 +599,8 @@ impl History {
                             .position(|v| *v == id)
                             .unwrap();
                         project(
-                            book.snapshot
+                            source
+                                .snapshot
                                 .merged_cells
                                 .get(&original)
                                 .cloned()
@@ -387,7 +618,7 @@ impl History {
                 }
                 Scope::Rows(_) if include_structure => {}
                 Scope::Move(from, to) if include_structure => {
-                    let projected = step.to_mut().project_move(&snapshot, from, to);
+                    let projected = steps.to_mut()[0].project_move(&snapshot, from, to);
                     // Even when the move becomes redundant, earlier deltas
                     // are expressed in the original pre-move sheet order.
                     let s = snapshot.to_mut();
@@ -405,53 +636,33 @@ impl History {
                     }
                     continue;
                 }
-                _ => break,
+                _ => {
+                    if include_structure {
+                        notice = Some("calc.history_structure");
+                    }
+                    break;
+                }
             }
             if let Scope::Rows(si) = entry.scope {
                 let (rows, _): (HashMap<u32, u32>, serde::de::IgnoredAny) =
                     serde_json::from_slice(&entry.delta).ok()?;
                 let sheet = step.map_sheet(&snapshot, si)?;
-                let mut projected = HashMap::with_capacity(rows.len());
-                if let Some(axis) = step.axis_for(&snapshot, si) {
-                    // Restore surviving records in their pre-sort order using only
-                    // surviving slots. Never recover the content of a deleted row.
-                    let mut surviving = Vec::new();
-                    let mut available = Vec::new();
-                    for (&from, &to) in &rows {
-                        let slot = slots
-                            .get(&from)
-                            .copied()
-                            .unwrap_or_else(|| axis.row(from).map(|_| from));
-                        if let Some(slot) = slot {
-                            surviving.push((to, slot));
-                            available.push(slot);
-                        }
-                    }
-                    if surviving.len() != rows.len() || !slots.is_empty() {
-                        for &r in rows.keys() {
-                            slots.insert(r, None);
-                        }
-                        surviving.sort_unstable();
-                        available.sort_unstable();
-                        for ((to, src), dst) in surviving.into_iter().zip(available) {
-                            slots.insert(to, Some(dst));
-                            if src != dst {
-                                projected.insert(axis.row(src)?, axis.row(dst)?);
-                            }
-                        }
-                    } else {
-                        for (from, to) in rows {
-                            projected.insert(axis.row(from)?, axis.row(to)?);
-                        }
-                    }
+                let axes: Vec<_> = steps
+                    .iter()
+                    .filter_map(|p| p.axis_for(&snapshot, si))
+                    .collect();
+                let projected = if !axes.is_empty() {
+                    project_sort(rows, &axes, &mut slots)?
                 } else {
+                    let mut projected = HashMap::with_capacity(rows.len());
                     for (from, to) in rows {
                         projected.insert(
                             step.map(&snapshot, (si, from, 0), None)?.1,
                             step.map(&snapshot, (si, to, 0), None)?.1,
                         );
                     }
-                }
+                    projected
+                };
                 if projected.is_empty() {
                     continue;
                 }
@@ -466,13 +677,20 @@ impl History {
             {
                 let relocate = |key: &mut CellKey| {
                     if !slots.is_empty()
-                        && step.axis_for(&snapshot, key.0).is_some()
+                        && steps.iter().any(|p| p.axis_for(&snapshot, key.0).is_some())
                         && let Some(slot) = slots.get(&key.1)
                     {
-                        let Some(r) = slot else { return false };
-                        key.1 = *r;
+                        key.1 = *slot;
                     }
-                    !step.removes(&snapshot, *key)
+                    // Only split deletions need intermediate coordinates.
+                    if steps.len() == 1 {
+                        !step.removes(&snapshot, *key)
+                    } else {
+                        steps
+                            .iter()
+                            .try_fold(*key, |k, p| p.map(&snapshot, k, None))
+                            .is_some()
+                    }
                 };
                 delta.cells.retain_mut(|(key, _)| relocate(key));
                 delta.styles.retain_mut(|(key, _)| relocate(key));
@@ -483,7 +701,7 @@ impl History {
             for (key, value) in &mut delta.cells {
                 // A leading '=' can be literal native text. Only rewrite
                 // an actual formula or a changed editor input.
-                let formula = value.as_mut().filter(|text| {
+                let mut formula = value.as_mut().filter(|text| {
                     let id = snapshot.cells.ids()[key.0];
                     let si = book
                         .snapshot
@@ -500,17 +718,24 @@ impl History {
                             !cell["formula"].is_string() && cell_input_text(cell) == **text
                         })
                 });
-                *key = step.map(&snapshot, *key, formula)?;
+                for p in steps.iter() {
+                    *key = p.map(&snapshot, *key, formula.as_deref_mut())?;
+                }
             }
             for (key, _) in &mut delta.styles {
-                *key = step.map(&snapshot, *key, None)?;
+                for p in steps.iter() {
+                    *key = p.map(&snapshot, *key, None)?;
+                }
             }
             kept.push(Entry {
                 scope: Scope::Cells,
                 delta: encode(&delta),
             });
         }
-        let mut out = Self::default();
+        let mut out = Self {
+            notice,
+            ..Self::default()
+        };
         for entry in kept.into_iter().rev() {
             out.append(entry);
         }
@@ -579,6 +804,7 @@ impl History {
             })
             .collect();
         let mut names = sheets.to_vec();
+        let mut notice = self.notice;
         let mut kept = Vec::new();
         for mut entry in self.entries.into_iter().rev() {
             match entry.scope {
@@ -605,12 +831,16 @@ impl History {
                         .collect();
                 }
                 Scope::Structure(_) => {
-                    let mut change: StructuralChange =
+                    let mut changes: Vec<StructuralChange> =
                         serde_json::from_slice(&entry.delta).unwrap();
-                    if !change.rebase(&mut peers, &mut names) {
+                    if !changes
+                        .iter_mut()
+                        .all(|change| change.rebase(&mut peers, &mut names))
+                    {
+                        notice = Some("calc.history_peer");
                         break;
                     }
-                    entry.delta = encode(&change);
+                    entry.delta = encode(&changes);
                 }
                 Scope::Merges(_) => {}
                 Scope::Cells => {
@@ -625,7 +855,10 @@ impl History {
             }
             kept.push(entry);
         }
-        let mut result = Self::default();
+        let mut result = Self {
+            notice,
+            ..Self::default()
+        };
         for entry in kept.into_iter().rev() {
             result.append(entry);
         }

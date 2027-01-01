@@ -3,7 +3,7 @@ import io
 import json
 import sys
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZipFile, ZipInfo
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -31,6 +31,76 @@ def fixture():
             f'<w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p>{left}</w:p></w:tc>'
             f'<w:tc><w:p>{right}</w:p></w:tc></w:tr></w:tbl>'
             + numbered(0, run("Milestones")) + numbered(1, child) + '<w:p>' + run("End") + '</w:p>')
+    return package(body)
+
+
+def boundaries(comments=True, *, transitions=None):
+    def p(text, level=None, change=None):
+        nonlocal serial
+        numbering = "" if level is None else (
+            f'<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr>')
+        separator = ""
+        if change:
+            serial += 1
+            separator = (f'<w:rPr><w:{change} w:id="{serial}" w:author="Alex" '
+                         f'w:date="{DATE}"/></w:rPr>')
+        return f'<w:p><w:pPr>{numbering}{separator}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>'
+
+    serial = 0
+    if transitions == "lists":
+        body = (p("Intro", change="del") + p("First", 0) + p("Second", 0) + p("Child", 1, "ins")
+                + p("Tail") + p("Lead", change="ins") + p("Solo", 0) + p("Middle")
+                + p("Last", 0, "del") + p("After") + p("End"))
+        return annotated(body, [
+            (31, "Alex", "In|tro", "Fi|rst", "Opening"),
+            (32, "Blair", "Ch|ild", "Ta|il", "Child to tail"),
+            (33, "Chen", "Le|ad", "So|lo", "One item"),
+            (34, "Alex", "La|st", "Af|ter", "Closing"),
+        ])
+    if transitions == "edges":
+        body = (p("Before", change="del")
+                + '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/>'
+                + '</w:tblGrid><w:tr><w:tc>' + p("East", change="del")
+                + '</w:tc><w:tc>' + p("West", change="ins") + '</w:tc></w:tr></w:tbl>'
+                + p("After", change="ins") + p("End"))
+        return annotated(body, [
+            (41, "Chen", "Be|fore", "Ea|st", "Into table"),
+            (42, "Alex", "We|st", "En|d", "Out of table"),
+        ])
+    body = (
+        p("Alpha", change="del") + p("Beta", change="ins") + p("Gamma")
+        + '<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/>'
+        + '</w:tblGrid><w:tr><w:tc>' + p("North", change="del") + p("East")
+        + '</w:tc><w:tc>' + p("South", change="ins") + p("West") + '</w:tc></w:tr></w:tbl>'
+        + p("Parent", 0, "del") + p("Child", 1) + p("Sibling", 1, "ins")
+        + p("Next", 0) + p("Leaf", 1) + p("Last", 0) + p("End"))
+    if not comments:
+        return package(body)
+    return annotated(body, [
+        (10, "Alex", "Al|pha", "Be|ta", "Across paragraphs"),
+        (12, "Blair", "No|rth", "Sou|th", "Across cells"),
+        (19, "Chen", "Sib|ling", "Ne|xt", "Two levels"),
+        (25, "Alex", "Chi|ld", "l|d", "Child range"),
+    ])
+
+
+def annotated(body, notes):
+    comments = []
+    for id_, author, begin, finish, text in notes:
+        for point, tag in [(begin, "Start"), (finish, "End")]:
+            token, tail = point.split("|")
+            marker = f'<w:commentRange{tag} w:id="{id_}"/>'
+            if tag == "End":
+                marker += f'<w:r><w:commentReference w:id="{id_}"/></w:r>'
+            old = f'<w:t>{token}{tail}</w:t>'
+            assert old in body
+            body = body.replace(old, f'<w:t>{token}</w:t></w:r>{marker}<w:r><w:t>{tail}</w:t>', 1)
+        comments.append(f'<w:comment w:id="{id_}" w:author="{author}" w:date="{DATE}">'
+                        f'<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:comment>')
+    return package(body, "".join(comments))
+
+
+def package(body, comments=""):
     numbering = "".join(
         f'<w:lvl w:ilvl="{level}"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
         f'<w:lvlText w:val="%{level + 1}."/><w:pPr><w:ind w:left="{720 * (level + 1)}" '
@@ -50,10 +120,20 @@ def fixture():
             f'<w:multiLevelType w:val="multilevel"/>{numbering}</w:abstractNum>'
             '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>',
     }
+    if comments:
+        parts["word/feedback.xml"] = f'<w:comments xmlns:w="{W}">{comments}</w:comments>'
+        for part, end, addition in [
+            ("[Content_Types].xml", "</Types>", f'<Override PartName="/word/feedback.xml" ContentType="{doc_type}comments+xml"/>'),
+            ("word/_rels/document.xml.rels", "</Relationships>", f'<Relationship Id="rC" Type="{REL}/comments" Target="feedback.xml"/>'),
+        ]:
+            parts[part] = parts[part].replace(end, addition + end)
     data = io.BytesIO()
-    with ZipFile(data, "w", ZIP_DEFLATED) as archive:
+    with ZipFile(data, "w") as archive:
         for name, xml in parts.items():
-            archive.writestr(name, xml)
+            # Fix ZIP platform metadata as well as the timestamp across Windows and Linux.
+            entry = ZipInfo(name)
+            entry.create_system = 0
+            archive.writestr(entry, xml)
     return data.getvalue()
 
 

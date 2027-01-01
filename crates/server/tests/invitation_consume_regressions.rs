@@ -103,3 +103,49 @@ async fn concurrent_existing_user_acceptance_consumes_the_invitation_once() {
     assert_eq!(after["accepted"], 1);
     assert_eq!(after["users"], before["users"]);
 }
+
+#[tokio::test]
+async fn import_and_invitation_share_signup_identity_constraints() {
+    let (server, _, _) = setup().await;
+    let (admin, _) = server.login("issuer@test.invalid", "Password123!").await;
+    let user =
+        |name: &str, email: &str| json!({"username":name,"email":email,"password":"Password123!"});
+    let response = server
+        .client
+        .post(server.url("/api/v1/admin/users/import"))
+        .bearer_auth(&admin)
+        .json(&json!({"users":[user("existing","other@test.invalid"),
+            user("other","existing@test.invalid"), user("imported","other@test.invalid")]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let result = response.json::<Value>().await.unwrap();
+    assert_eq!(result["data"]["created"], 1, "{result}");
+    assert_eq!(result["data"]["failed"], 2, "{result}");
+    let email = "invited@test.invalid";
+    let response = server
+        .client
+        .post(server.url("/api/v1/invitations"))
+        .bearer_auth(&admin)
+        .json(&json!({"email":email,"role":"editor"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let invitation = response.json::<Value>().await.unwrap();
+    let id = invitation["data"]["id"].as_str().unwrap();
+    let token = invitation["data"]["token"].as_str().unwrap();
+    let accept = |name: &str| {
+        server
+            .client
+            .post(server.url(&format!("/api/v1/invitations/accept/{token}")))
+            .json(&user(name, email))
+            .send()
+    };
+    let before = invitation_state(&server, id).await;
+    assert_eq!(accept("imported").await.unwrap().status(), 409);
+    assert_eq!(invitation_state(&server, id).await, before);
+    assert_eq!(accept("available").await.unwrap().status(), 201);
+    assert_eq!(invitation_state(&server, id).await["accepted"], 1);
+}

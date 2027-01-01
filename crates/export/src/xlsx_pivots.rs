@@ -14,6 +14,7 @@ pub(super) struct PivotParts {
 fn value_xml(value: &CellValue) -> String {
     match value {
         CellValue::Empty => "<m/>".into(),
+        CellValue::Number(0.) => "<n v=\"0\"/>".into(),
         CellValue::Number(n) if n.is_finite() => format!("<n v=\"{n}\"/>"),
         CellValue::Boolean(b) => format!("<b v=\"{}\"/>", u8::from(*b)),
         CellValue::Date(d) => format!(
@@ -29,6 +30,53 @@ fn value_xml(value: &CellValue) -> String {
         _ => "<m/>".into(),
     }
 }
+#[derive(Default)]
+struct Dictionary {
+    values: Vec<String>,
+    indices: BTreeMap<String, usize>,
+    kinds: BTreeSet<u8>,
+}
+impl Dictionary {
+    fn intern(&mut self, value: &CellValue) -> usize {
+        let xml = value_xml(value);
+        self.kinds.insert(xml.as_bytes()[1]);
+        let key = self.values.len();
+        *self.indices.entry(xml).or_insert_with_key(|xml| {
+            self.values.push(xml.clone());
+            key
+        })
+    }
+    fn shared_items(&self) -> String {
+        // The cache stores actual typed entries, including blank and mixed fields.
+        let has = |kind| u8::from(self.kinds.contains(&kind));
+        let number = has(b'n');
+        let date = has(b'd');
+        let string = has(b's') | has(b'e') | has(b'b');
+        let blank = has(b'm');
+        let mixed = u8::from(number + date + string > 1);
+        let semi = string | blank;
+        let non_date = number | string;
+        format!(
+            r#"<sharedItems count="{}" containsNumber="{number}" containsDate="{date}" containsString="{string}" containsBlank="{blank}" containsMixedTypes="{mixed}" containsSemiMixedTypes="{semi}" containsNonDate="{non_date}">{}</sharedItems>"#,
+            self.values.len(),
+            self.values.join("")
+        )
+    }
+    fn items(&self, hidden: &BTreeSet<usize>) -> String {
+        let mut xml = format!(r#"<items count="{}">"#, self.values.len());
+        for index in 0..self.values.len() {
+            let h = if hidden.contains(&index) {
+                r#" h="1""#
+            } else {
+                ""
+            };
+            xml.push_str(&format!(r#"<item x="{index}"{h}/>"#));
+        }
+        xml.push_str("</items>");
+        xml
+    }
+}
+
 pub(super) fn build(
     workbook: &Workbook,
     stats: &mut XlsxExportStats,
@@ -54,16 +102,9 @@ pub(super) fn build(
         }
         let start = &pivot.source_start;
         let end = &pivot.source_end;
-        if start.row > end.row
-            || start.col > end.col
-            || end.row >= 1_048_576
-            || end.col >= 16_384
-            || pivot.row_field_col < start.col
-            || pivot.row_field_col > end.col
-            || pivot.value_field_col < start.col
-            || pivot.value_field_col > end.col
-        {
-            return Err("Invalid pivot source rectangle or fields".into());
+        pivot.validate_source()?;
+        if pivot.target.row < pivot.heading_rows() {
+            return Err("Insufficient space above pivot for report filters".into());
         }
         let width = end.col - start.col + 1;
         let height = end.row - start.row + 1;
@@ -72,13 +113,14 @@ pub(super) fn build(
         }
         let row_field = pivot.row_field_col - start.col;
         let value_field = pivot.value_field_col - start.col;
-        let mut shared: Vec<Vec<String>> = (0..width).map(|_| Vec::new()).collect();
-        let mut lookup: Vec<BTreeMap<String, usize>> =
-            (0..width).map(|_| BTreeMap::new()).collect();
+        let mut dictionaries: Vec<_> = (0..width).map(|_| Dictionary::default()).collect();
+        let count = pivot.filters.len();
+        let visible = pivot.item_visible();
         let mut records = format!("<pivotCacheRecords xmlns=\"{NS}\" count=\"{height}\">");
-        let mut row_items = Vec::new();
-        let mut seen_rows = BTreeSet::new();
+        let mut row_items = BTreeMap::new();
         for row in start.row..=end.row {
+            let mut selected = true;
+            let mut group = None;
             records.push_str("<r>");
             for col in start.col..=end.col {
                 stats.pivot_cell_lookups += 1;
@@ -86,28 +128,59 @@ pub(super) fn build(
                     .get_cell(row, col)
                     .map(|c| &c.value)
                     .unwrap_or(&CellValue::Empty);
-                let item = value_xml(cell);
                 let field = (col - start.col) as usize;
-                let key = if let Some(key) = lookup[field].get(&item) {
-                    *key
-                } else {
-                    let key = shared[field].len();
-                    lookup[field].insert(item.clone(), key);
-                    shared[field].push(item);
-                    key
-                };
+                let key = dictionaries[field].intern(cell);
                 records.push_str(&format!("<x v=\"{key}\"/>"));
-                if field == row_field as usize
-                    && !matches!(cell, CellValue::Empty)
-                    && !matches!(cell, CellValue::Text(s) | CellValue::Date(s) | CellValue::Error(s) if s.is_empty())
-                    && seen_rows.insert(key)
-                {
-                    row_items.push(key);
+                if count != 0 && selected {
+                    selected = visible(col, cell);
                 }
+                if col == pivot.row_field_col {
+                    group = Some((PivotTable::group_label(cell), key));
+                }
+            }
+            if selected
+                && let Some((label, key)) = group
+                && !label.is_empty()
+            {
+                row_items.entry(label).or_insert(key);
             }
             records.push_str("</r>");
         }
         records.push_str("</pivotCacheRecords>");
+        let mut pages = String::new();
+        let mut page_fields = BTreeMap::new();
+        let mut location = String::new();
+        if count > 0 {
+            location = format!(r#" rowPageCount="{count}" colPageCount="1""#);
+            pages.push_str(&format!(r#"<pageFields count="{count}">"#));
+            for filter in &pivot.filters {
+                let field = filter.col - start.col;
+                let dictionary = &mut dictionaries[field as usize];
+                // Retain selected and hidden items even while absent from source rows.
+                let (item, multi, hidden) = match &filter.selection {
+                    PivotSelection::Single(value) => (
+                        format!(r#" item="{}""#, dictionary.intern(value)),
+                        "",
+                        BTreeSet::new(),
+                    ),
+                    PivotSelection::Exclude(values) => (
+                        String::new(),
+                        r#" multipleItemSelectionAllowed="1""#,
+                        values.iter().map(|v| dictionary.intern(v)).collect(),
+                    ),
+                    PivotSelection::All => (String::new(), "", BTreeSet::new()),
+                };
+                pages.push_str(&format!(r#"<pageField fld="{field}"{item} hier="-1"/>"#));
+                let items = dictionary.items(&hidden);
+                page_fields.insert(
+                    field,
+                    format!(
+                        r#"<pivotField axis="axisPage" showAll="0"{multi}>{items}</pivotField>"#
+                    ),
+                );
+            }
+            pages.push_str("</pageFields>");
+        }
         let number = index + 1;
         let header = start.row.saturating_sub(1);
         let source_ref = format!(
@@ -136,7 +209,11 @@ pub(super) fn build(
             }
             let name = unique;
             names.push(name.clone());
-            cache.push_str(&format!("<cacheField name=\"{}\" numFmtId=\"0\"><sharedItems count=\"{}\">{}</sharedItems></cacheField>",escape(&name),shared[field].len(),shared[field].join("")));
+            cache.push_str(&format!(
+                r#"<cacheField name="{}" numFmtId="0">{}</cacheField>"#,
+                escape(&name),
+                dictionaries[field].shared_items()
+            ));
         }
         cache.push_str("</cacheFields></pivotCacheDefinition>");
         let header_row = pivot.target.row.saturating_sub(1);
@@ -161,16 +238,15 @@ pub(super) fn build(
             CellRef::new(end_row, end_col).to_a1()
         );
         let mut definition = format!(
-            "<pivotTableDefinition xmlns=\"{NS}\" name=\"{}\" cacheId=\"{index}\" dataCaption=\"Values\" rowGrandTotals=\"0\" colGrandTotals=\"0\" compact=\"0\" compactData=\"0\" gridDropZones=\"1\"><location ref=\"{target_ref}\" firstHeaderRow=\"0\" firstDataRow=\"{first_data}\" firstDataCol=\"1\"/><pivotFields count=\"{width}\">",
+            "<pivotTableDefinition xmlns=\"{NS}\" name=\"{}\" cacheId=\"{index}\" dataCaption=\"Values\" rowGrandTotals=\"0\" colGrandTotals=\"0\" compact=\"0\" compactData=\"0\"><location ref=\"{target_ref}\" firstHeaderRow=\"0\" firstDataRow=\"{first_data}\" firstDataCol=\"1\"{location}/><pivotFields count=\"{width}\">",
             escape(&pivot.name)
         );
         for field in 0..width {
             if field == row_field {
-                definition.push_str(&format!("<pivotField axis=\"axisRow\" showAll=\"0\" defaultSubtotal=\"0\"><items count=\"{}\">",row_items.len()));
-                for item in &row_items {
-                    definition.push_str(&format!("<item x=\"{item}\"/>"));
-                }
-                definition.push_str("</items></pivotField>");
+                let items = dictionaries[field as usize].items(&BTreeSet::new());
+                definition.push_str(&format!(r#"<pivotField axis="axisRow" showAll="0" sortType="ascending" defaultSubtotal="0">{items}</pivotField>"#));
+            } else if let Some(xml) = page_fields.get(&field) {
+                definition.push_str(xml);
             } else if field == value_field {
                 definition.push_str("<pivotField dataField=\"1\" showAll=\"0\"/>");
             } else {
@@ -183,10 +259,10 @@ pub(super) fn build(
             PivotAggregation::Average => "average",
         };
         definition.push_str(&format!("</pivotFields><rowFields count=\"1\"><field x=\"{row_field}\"/></rowFields><rowItems count=\"{}\">",row_items.len()));
-        for index in 0..row_items.len() {
+        for index in row_items.values() {
             definition.push_str(&format!("<i><x v=\"{index}\"/></i>"));
         }
-        definition.push_str(&format!("</rowItems><dataFields count=\"1\"><dataField name=\"{} of {}\" fld=\"{value_field}\" subtotal=\"{subtotal}\"/></dataFields><pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/></pivotTableDefinition>",subtotal,escape(&names[value_field as usize])));
+        definition.push_str(&format!("</rowItems>{pages}<dataFields count=\"1\"><dataField name=\"{} of {}\" fld=\"{value_field}\" subtotal=\"{subtotal}\"/></dataFields><pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/></pivotTableDefinition>",subtotal,escape(&names[value_field as usize])));
         let bytes = definition
             .len()
             .saturating_add(cache.len())
@@ -230,24 +306,6 @@ pub(super) fn workbook_caches(parts: &[PivotParts]) -> String {
 }
 pub(super) fn workbook_rels(parts: &[PivotParts]) -> String {
     parts.iter().map(|p|format!("<Relationship Id=\"rIdPivotCache{}\" Type=\"{REL}/pivotCacheDefinition\" Target=\"pivotCache/pivotCacheDefinition{}.xml\"/>",p.index,p.index)).collect::<Vec<_>>().join("")
-}
-pub(super) fn sheet_refs(parts: &[PivotParts], sheet: usize) -> String {
-    let selected = parts
-        .iter()
-        .filter(|p| p.target_sheet == sheet)
-        .collect::<Vec<_>>();
-    if selected.is_empty() {
-        return String::new();
-    }
-    format!(
-        "<pivotTableParts count=\"{}\">{}</pivotTableParts>",
-        selected.len(),
-        selected
-            .iter()
-            .map(|p| format!("<pivotTablePart r:id=\"rIdPivot{}\"/>", p.index))
-            .collect::<Vec<_>>()
-            .join("")
-    )
 }
 pub(super) fn sheet_rels(parts: &[PivotParts], sheet: usize) -> String {
     parts.iter().filter(|p|p.target_sheet==sheet).map(|p|format!("<Relationship Id=\"rIdPivot{}\" Type=\"{REL}/pivotTable\" Target=\"../pivotTables/pivotTable{}.xml\"/>",p.index,p.index)).collect::<Vec<_>>().join("")

@@ -367,9 +367,9 @@ fn iso_date(value: &str) -> Option<NaiveDateTime> {
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|v| v.naive_local())
-        .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S").ok())
+        .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok())
         .or_else(|| {
-            NaiveDate::parse_from_str(value.get(..10).unwrap_or(value), "%Y-%m-%d")
+            NaiveDate::parse_from_str(value, "%Y-%m-%d")
                 .ok()?
                 .and_hms_opt(0, 0, 0)
         })
@@ -394,12 +394,36 @@ fn serial_date(value: f64, date1904: bool) -> Option<NaiveDateTime> {
             (value * 86_400_000.).round() as i64,
         ))
 }
-fn format_date(value: NaiveDateTime, pattern: &str, serial: Option<i64>) -> String {
-    let day = match serial {
+fn excel_day(value: NaiveDateTime, serial: Option<i64>) -> u32 {
+    match serial {
         Some(60) => 29,
         Some(0) => 0,
         _ => value.day(),
+    }
+}
+
+/// Preserve the virtual leap day and use the same local clock as cell display.
+pub(super) fn date_components(cell: &CellValue, date1904: bool) -> Option<[u16; 6]> {
+    let (date, serial) = match cell {
+        CellValue::Date(text) => (iso_date(text)?, None),
+        CellValue::Number(n) => (
+            serial_date(*n, date1904)?,
+            (!date1904).then_some(n.floor() as i64),
+        ),
+        _ => return None,
     };
+    Some([
+        date.year().try_into().ok()?,
+        date.month() as u16,
+        excel_day(date, serial) as u16,
+        date.hour() as u16,
+        date.minute() as u16,
+        date.second() as u16,
+    ])
+}
+
+fn format_date(value: NaiveDateTime, pattern: &str, serial: Option<i64>) -> String {
+    let day = excel_day(value, serial);
     let weekday = match serial {
         Some(0..=59) => value - chrono::Duration::days(if serial == Some(0) { 2 } else { 1 }),
         _ => value,

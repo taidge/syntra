@@ -1,4 +1,5 @@
-use crate::database::DbConnection;
+use super::convert::export::Output;
+use crate::database::RunQueryDsl;
 use crate::services::StorageBackend;
 use crate::{
     database::models::{DocumentType, File},
@@ -6,7 +7,6 @@ use crate::{
     error::AppError,
 };
 use diesel::prelude::*;
-use horme::{OptionalExtension, RunQueryDsl};
 use syntra_export::ExportFormat;
 
 pub(super) struct StoredContent {
@@ -37,7 +37,7 @@ fn office_format(file: &File, kind: DocumentType) -> Option<ExportFormat> {
 /// Preserve the stored representation on copy. Old copies can contain native
 /// JSON under an Office extension, while unedited imports already are OOXML.
 pub(super) async fn stored(
-    conn: &mut impl horme::GetConnection<Connection = DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     storage: &StorageBackend,
     file: &File,
 ) -> Result<StoredContent, AppError> {
@@ -88,21 +88,19 @@ pub(super) async fn stored(
 }
 
 pub(super) async fn download(
-    conn: &mut impl horme::GetConnection<Connection = DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     storage: &StorageBackend,
     file: &File,
-) -> Result<(Vec<u8>, String), AppError> {
+) -> Result<(Output<Vec<u8>>, String), AppError> {
     let content = stored(conn, storage, file).await?;
     if let Some((kind, format)) = content.office {
         let model = String::from_utf8(content.bytes)
             .map_err(|_| AppError::Internal("Stored document is not UTF-8".into()))?;
-        let bytes = super::convert::export_content(model, kind, format, None)
-            .await
-            .map_err(AppError::Internal)?;
+        let bytes = super::convert::export::export_content(model, kind, format, None).await?;
         Ok((bytes, format.mime_type().to_owned()))
     } else {
         Ok((
-            content.bytes,
+            Output::clean(content.bytes),
             file.mime_type
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".into()),

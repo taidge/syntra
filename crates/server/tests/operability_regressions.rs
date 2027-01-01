@@ -80,7 +80,11 @@ fn external_pptx() -> Vec<u8> {
     for (path, xml) in [
         (
             "[Content_Types].xml",
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="doc" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
         ),
         (
             "ppt/presentation.xml",
@@ -127,12 +131,11 @@ async fn external_import_warns_and_retains_original_after_document_save() {
     let status = response.status();
     let upload: Value = response.json().await.unwrap();
     assert_eq!(status, 201, "{upload}");
-    assert!(
-        !upload["data"]["import_warnings"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        upload["data"]["diagnostics"][0]["category"],
+        "approximation"
     );
+    assert!(upload["data"].get("import_warnings").is_none());
     let doc = upload["data"]["document_id"]
         .as_str()
         .expect("external PPTX imported");

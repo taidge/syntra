@@ -18,11 +18,11 @@ macro_rules! require_app_state {
     }};
 }
 
-pub(crate) fn stored<'a, T: TryFrom<&'a str, Error = serde::de::value::Error>>(
-    value: &'a str,
+pub(crate) fn stored<T: std::str::FromStr<Err = serde::de::value::Error>>(
+    value: &str,
     row_id: &str,
 ) -> Result<T, crate::error::AppError> {
-    T::try_from(value).map_err(|_| {
+    value.parse().map_err(|_| {
         tracing::error!(
             row_id,
             kind = std::any::type_name::<T>(),

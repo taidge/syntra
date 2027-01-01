@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -66,13 +65,7 @@ pub async fn get_branding(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match bs::branding_settings
         .first::<BrandingSettings>(&mut conn)
@@ -127,13 +120,7 @@ pub async fn update_branding(req: &mut Request, depot: &mut Depot, res: &mut Res
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now();
 
@@ -252,13 +239,7 @@ pub async fn reset_branding(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Delete all branding settings to reset to defaults.
     let _ = diesel::delete(bs::branding_settings)

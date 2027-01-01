@@ -38,11 +38,11 @@ fn same(a: Option<&Value>, b: Option<&Value>) -> bool {
     let (Some(a), Some(b)) = (a, b) else {
         return a.is_none() && b.is_none();
     };
-    let (Some(left), Some(right)) = (a["formula"].as_str(), b["formula"].as_str()) else {
-        return a == b;
-    };
-    if left.trim_start_matches('=') != right.trim_start_matches('=') {
-        return false;
+    match (a["formula"].as_str(), b["formula"].as_str()) {
+        (Some(left), Some(right))
+            if left.trim_start_matches('=') == right.trim_start_matches('=') => {}
+        (None, None) if !a["array"]["member"].is_null() && a["array"] == b["array"] => {}
+        _ => return a == b,
     }
     let fields = |v: &Value| {
         v.as_object()
@@ -152,7 +152,7 @@ fn version(doc: &Native) -> Option<Uuid> {
     let v = doc.get(STAMP)?;
     v.as_array()
         .and_then(|a| a.last())
-        .map_or(v, |step| &step["id"])
+        .map_or_else(|| v.get("id").unwrap_or(v), |step| &step["id"])
         .as_str()?
         .parse()
         .ok()
@@ -165,15 +165,27 @@ fn append_stamp(doc: &Native, step: &Step) -> Value {
             _ => 0,
         };
     let mut start = chain.len();
+    let mut row_limit = false;
     for item in chain.iter().rev().take(WINDOW - 1) {
         let Some(next) = remaining.checked_sub(row_count(item)) else {
+            row_limit = true;
             break;
         };
         remaining = next;
         start -= 1;
     }
     let mut kept = chain[start..].to_vec();
-    kept.push(serde_json::json!(step));
+    // Attach the reason to the new step so older trail entries stay shared
+    // with their exact preimages in the move history.
+    let mut next = serde_json::json!(step);
+    if start > 0 || doc[STAMP].get("omitted_rows").is_some() {
+        next["cut"] = Value::from(if row_limit || start == 0 {
+            "rows"
+        } else {
+            "steps"
+        });
+    }
+    kept.push(next);
     Value::Array(kept)
 }
 
@@ -197,7 +209,7 @@ pub(super) fn stamp(book: &Book, si: usize, op: Op) -> Value {
 }
 pub(super) fn sort_stamp(book: &Book, si: usize, positions: &super::HashMap<u32, u32>) -> Value {
     if positions.len() > TRAIL_ROWS {
-        return serde_json::json!(Uuid::new_v4());
+        return serde_json::json!({"id":Uuid::new_v4(),"omitted_rows":positions.len()});
     }
     stamp(
         book,
@@ -277,52 +289,76 @@ impl Step {
             _ => Some((from, to)),
         }
     }
-    fn read(base: &Native, next: &Native) -> Option<Vec<Self>> {
+    fn read(base: &Native, next: &Native) -> Result<Vec<Self>, String> {
         if base[STAMP] == next[STAMP] {
-            return Some(vec![]);
+            return Ok(vec![]);
         }
-        let chain = next[STAMP].as_array()?;
-        if chain.is_empty()
-            || chain.len() > WINDOW
-            || chain.iter().map(row_count).sum::<usize>() > TRAIL_ROWS
-        {
-            return None;
+        let stamp = &next[STAMP];
+        if let Some(count) = stamp["omitted_rows"].as_u64() {
+            return Err(format!(
+                "sort history omitted ({count} rows, limit {TRAIL_ROWS})"
+            ));
+        }
+        let Some(chain) = stamp.as_array() else {
+            return Err(if stamp.is_null() || version(next).is_some() {
+                "missing structural history"
+            } else {
+                "invalid structural history"
+            }
+            .into());
+        };
+        if chain.is_empty() {
+            return Err("missing structural history".into());
+        }
+        if chain.len() > WINDOW {
+            return Err(format!("{} steps exceed limit {WINDOW}", chain.len()));
+        }
+        let count: usize = chain.iter().map(row_count).sum();
+        if count > TRAIL_ROWS {
+            return Err(format!("{count} sort rows exceed limit {TRAIL_ROWS}"));
         }
         let mut parent = version(base);
         if base.get(STAMP).is_some() && parent.is_none() {
-            return None;
+            return Err("invalid common version".into());
         }
         let mut seen = BTreeSet::new();
         let mut steps = Vec::new();
-        for v in chain {
-            let step: Self = serde_json::from_value(v.clone()).ok()?;
+        for (i, v) in chain.iter().enumerate() {
+            let invalid = || format!("invalid structural step {}", i + 1);
+            let step: Self = serde_json::from_value(v.clone()).map_err(|_| invalid())?;
             if !seen.insert(step.id) || Some(step.id) == step.parent {
-                return None;
+                return Err(invalid());
             }
             if steps.is_empty() && step.parent != parent {
                 continue;
             }
             if step.parent != parent {
-                return None;
+                return Err(format!("broken version link at step {}", i + 1));
             }
-            if let Op::Axis(edit) = step.op
-                && !edit.valid()
-            {
-                return None;
-            }
-            if let Op::Rows(rows) = &step.op
-                && (rows.is_empty()
-                    || rows
-                        .iter()
-                        .any(|(&a, &b)| a >= super::NUM_ROWS || a == b || !rows.contains_key(&b))
-                    || rows.values().collect::<BTreeSet<_>>().len() != rows.len())
-            {
-                return None;
+            match &step.op {
+                Op::Axis(edit) if !edit.valid() => return Err(invalid()),
+                Op::Rows(rows)
+                    if rows.is_empty()
+                        || rows.iter().any(|(&a, &b)| {
+                            a >= super::NUM_ROWS || a == b || !rows.contains_key(&b)
+                        })
+                        || rows.values().collect::<BTreeSet<_>>().len() != rows.len() =>
+                {
+                    return Err(invalid());
+                }
+                _ => {}
             }
             parent = Some(step.id);
             steps.push(step);
         }
-        (!steps.is_empty()).then_some(steps)
+        if steps.is_empty() {
+            return Err(match chain.iter().rev().find_map(|v| v["cut"].as_str()) {
+                Some("rows") => format!("sort history truncated at {TRAIL_ROWS} rows"),
+                Some("steps") => format!("history truncated at {WINDOW} steps"),
+                _ => "missing common version".into(),
+            });
+        }
+        Ok(steps)
     }
     fn after(&self, other: &Self) -> Option<Self> {
         let mut result = self.clone();
@@ -382,10 +418,101 @@ impl Step {
         result.parent = Some(other.id);
         Some(result)
     }
-    fn index(&self, s: &CalcSnapshot) -> Option<usize> {
+    pub fn index(&self, s: &CalcSnapshot) -> Option<usize> {
         s.cells.ids().iter().position(|id| *id == self.sheet)
     }
-    fn apply(&self, b: &mut Book) -> Option<()> {
+    // Move a peer step to the other side of a saved inverse. At a shared
+    // insertion gap the restored cells precede the peer's inserted cells.
+    pub fn across_inverse(
+        &self,
+        s: &CalcSnapshot,
+        si: usize,
+        edit: AxisEdit,
+    ) -> Option<(Vec<Self>, Vec<AxisEdit>)> {
+        use syntra_doc_engine::calc::AxisTransform::*;
+        let mut earlier = self.clone();
+        if s.cells.ids()[si] != self.sheet {
+            return Some((vec![earlier], vec![edit]));
+        }
+        let Op::Axis(peer) = self.op else {
+            return match self.op {
+                Op::Move(_) | Op::Identity => Some((vec![earlier], vec![edit])),
+                Op::Rows(_) => {
+                    let local = Step {
+                        id: Uuid::new_v4(),
+                        parent: None,
+                        sheet: self.sheet,
+                        op: Op::Axis(edit),
+                    };
+                    Some((vec![self.after(&local)?], vec![edit]))
+                }
+                _ => None,
+            };
+        };
+        // Only history can split a deletion. Concurrent unsaved edits still
+        // use the ordinary conflict policy. Delete right to left so that
+        // the left fragment and the peer gap need no further adjustment.
+        fn split(delete: AxisEdit, insert: AxisEdit) -> Option<([AxisEdit; 2], AxisEdit)> {
+            let (axis, start, end) = delete.interval();
+            let (other, gap, last) = insert.interval();
+            if axis != other
+                || !delete.is_delete()
+                || insert.is_delete()
+                || gap <= start
+                || gap > end
+            {
+                return None;
+            }
+            let right = AxisEdit::delete(axis, last + 1, end - gap + 1);
+            if !right.valid() || right.interval().2 - last != end - gap + 1 {
+                return None;
+            }
+            Some((
+                [right, AxisEdit::delete(axis, start, gap - start)],
+                AxisEdit::insert(axis, start, last - gap + 1),
+            ))
+        }
+        if let Some((pieces, shifted)) = split(edit, peer) {
+            earlier.op = Op::Axis(shifted);
+            return Some((vec![earlier], pieces.into()));
+        }
+        if let Some(([right, left], shifted)) = split(peer, edit) {
+            earlier.op = Op::Axis(right);
+            let next = Self {
+                id: Uuid::new_v4(),
+                parent: Some(earlier.id),
+                sheet: self.sheet,
+                op: Op::Axis(left),
+            };
+            return Some((vec![earlier, next], vec![shifted]));
+        }
+        earlier.op = match peer.after(edit, false) {
+            Apply(axis) => Op::Axis(axis),
+            AlreadyDeleted => Op::Identity,
+            Conflict => return None,
+        };
+        let inverse = match edit.after(peer, true) {
+            Apply(axis) => vec![axis],
+            AlreadyDeleted => vec![],
+            Conflict => return None,
+        };
+        Some((vec![earlier], inverse))
+    }
+    // Scratch endpoints only need the resulting coordinates and payloads.
+    // Their trail is discarded, so never copy or encode it into temporary undo entries.
+    pub fn apply_projection(&self, b: &mut Book) -> Option<()> {
+        if let Op::Axis(axis) = self.op {
+            let si = self.index(&b.snapshot)?;
+            Rc::make_mut(&mut b.content).layout[STAMP] = Value::Null;
+            let (_, change) = b.prepare_structure(si, SheetEdit::Axis(axis)).ok()?;
+            change.apply(&mut b.snapshot, Rc::make_mut(&mut b.content));
+            Some(())
+        } else {
+            self.apply(b)
+        }
+    }
+
+    pub fn apply(&self, b: &mut Book) -> Option<()> {
         if matches!(self.op, Op::Identity) {
             return Some(());
         }
@@ -462,6 +589,43 @@ impl Step {
     }
 }
 
+// Use the coordinates at the failing transform, before later steps can
+// rename, move or remove either endpoint.
+fn describe(step: &Step, snapshot: &CalcSnapshot) -> String {
+    let name = step
+        .index(snapshot)
+        .map(|si| snapshot.sheets[si].clone())
+        .unwrap_or_else(|| step.sheet.to_string());
+    match &step.op {
+        Op::Axis(edit) => {
+            let (axis, first, last) = edit.interval();
+            let action = if edit.is_delete() { "delete" } else { "insert" };
+            match axis {
+                super::SheetAxis::Row => {
+                    format!("{name} {action} rows {}:{}", first + 1, last + 1)
+                }
+                super::SheetAxis::Column => format!(
+                    "{name} {action} columns {}:{}",
+                    super::col_letter(first),
+                    super::col_letter(last)
+                ),
+            }
+        }
+        Op::Move(to) => format!("{name} move to tab {}", to.saturating_add(1)),
+        Op::Delete => format!("delete {name}"),
+        Op::Rows(rows) => format!(
+            "{name} sort rows {}:{}",
+            rows.first_key_value().unwrap().0 + 1,
+            rows.last_key_value().unwrap().0 + 1
+        ),
+        Op::Identity => name,
+    }
+}
+
+fn cell_location(s: &CalcSnapshot, (si, r, c): CellKey) -> String {
+    format!("{}!{}", s.sheets[si], super::cell_ref(r, c))
+}
+
 fn materialize(doc: &Native) -> Book {
     let (sheets, cells, styles, merged_cells) = super::hydrate_workbook(doc);
     Book {
@@ -480,7 +644,12 @@ fn materialize(doc: &Native) -> Book {
 // from the corresponding pre-edit state so undo never reverses a peer edit.
 // Walk the local inverses once, then use their redo commands as a forward
 // cursor. Only the current prefix is materialized, even on long trails.
-fn cross(book: &Book, local: &mut [Step], mut through: Step) -> Option<(Book, Step)> {
+fn cross(
+    book: &Book,
+    local: &mut [Step],
+    mut through: Step,
+    location: &mut Option<String>,
+) -> Option<(Book, Step)> {
     let mut cursor = book.clone();
     cursor.redo.clear();
     let mut runs = Vec::with_capacity(local.len());
@@ -504,8 +673,14 @@ fn cross(book: &Book, local: &mut [Step], mut through: Step) -> Option<(Book, St
     through.apply(&mut prior)?;
     prior.undo = cursor.undo.project_suffix(&through, &cursor, true)?;
     for (last, cells) in local.iter_mut().zip(runs.into_iter().rev()) {
-        let mut right = through.after(last)?;
-        let mut left = last.after(&through)?;
+        let (Some(mut right), Some(mut left)) = (through.after(last), last.after(&through)) else {
+            *location = Some(format!(
+                "Conflict: local {} / server {}",
+                describe(last, &cursor.snapshot),
+                describe(&through, &cursor.snapshot)
+            ));
+            return None;
+        };
         // Locate destinations among stationary tabs. Discount a removed or
         // concurrently moved peer exactly once when it precedes the gap.
         let gap = |moving: &Step, to: usize, peer: &Step| {
@@ -565,7 +740,13 @@ fn cross(book: &Book, local: &mut [Step], mut through: Step) -> Option<(Book, St
 
 // Compare in the coordinates of this prefix, before either the erased
 // cell or a changed reference to it disappears from the three-way diff.
-fn guard_deletion(step: &Step, expected: &Book, actual: &Book) -> Option<()> {
+fn guard_deletion(
+    step: &Step,
+    expected: &Book,
+    actual: &Book,
+    branch: &str,
+    location: &mut Option<String>,
+) -> Option<()> {
     if !step.destructive() {
         return Some(());
     }
@@ -581,6 +762,13 @@ fn guard_deletion(step: &Step, expected: &Book, actual: &Book) -> Option<()> {
                 _ => false,
             })
     };
+    let mut report = |key| {
+        *location = Some(format!(
+            "Conflict: {branch} {} affects {}",
+            describe(step, snap),
+            cell_location(snap, key)
+        ))
+    };
     let records = &expected.content.records;
     actual
         .visit_cells(|key, cell| {
@@ -590,6 +778,7 @@ fn guard_deletion(step: &Step, expected: &Book, actual: &Book) -> Option<()> {
                     || depends(key.0, &cell)
                     || before.is_some_and(|v| depends(key.0, v)))
             {
+                report(key);
                 return Err(());
             }
             Ok(())
@@ -600,6 +789,7 @@ fn guard_deletion(step: &Step, expected: &Book, actual: &Book) -> Option<()> {
             && !actual.snapshot.styles.contains_key(&key)
             && (step.removes(snap, key) || depends(key.0, cell))
         {
+            report(key);
             return None;
         }
     }
@@ -609,12 +799,46 @@ fn guard_deletion(step: &Step, expected: &Book, actual: &Book) -> Option<()> {
 fn same_layout(left: &Book, right: &Book) -> bool {
     left.content.drawings == right.content.drawings && left.layout_fields() == right.layout_fields()
 }
-pub(super) fn project(book: &Book, remote: &Native) -> Option<(Book, Merge)> {
+pub(super) fn project(
+    book: &Book,
+    remote: &Native,
+    location: &mut Option<String>,
+) -> Option<(Book, Merge)> {
     let base = &book.baseline;
-    let mut local = Step::read(base, &book.content)?;
-    let peer = Step::read(base, remote)?;
+    let mut read = |branch: &str, doc: &Native| {
+        Step::read(base, doc)
+            .map_err(|why| {
+                *location = Some(format!(
+                    "Workbook conflict: {branch} {why}. Exact location unknown."
+                ));
+            })
+            .ok()
+    };
+    let mut local = read("local", &book.content)?;
+    let peer = read("server", remote)?;
     // Limit pairwise transforms independently from the retained history.
-    if (local.is_empty() && peer.is_empty()) || local.len() * peer.len() > MAX_CROSSINGS {
+    if local.is_empty() && peer.is_empty() {
+        return None;
+    }
+    if local.len() * peer.len() > MAX_CROSSINGS {
+        let summary = |steps: &[Step]| {
+            let mut ranges = steps
+                .iter()
+                .take(2)
+                .map(|s| describe(s, &book.snapshot))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if steps.len() > 2 {
+                ranges.push_str(&format!(", +{} more", steps.len() - 2));
+            }
+            ranges
+        };
+        *location = Some(format!(
+            "Workbook conflict: {} operation pairs exceed limit {MAX_CROSSINGS}. Exact location unknown. Local: {}. Server: {}.",
+            local.len() * peer.len(),
+            summary(&local),
+            summary(&peer)
+        ));
         return None;
     }
     let mut common = materialize(base);
@@ -622,21 +846,33 @@ pub(super) fn project(book: &Book, remote: &Native) -> Option<(Book, Merge)> {
     let mut ours = book.clone();
     let mut check = common.clone();
     for step in &local {
-        step.apply(&mut check)?;
+        if step.apply(&mut check).is_none() {
+            *location = Some(format!(
+                "Invalid local operation: {}",
+                describe(step, &check.snapshot)
+            ));
+            return None;
+        }
     }
     if !same_layout(&check, book) {
         return None;
     }
     let last_delete = peer.iter().rposition(Step::destructive);
     for step in &peer {
-        step.apply(&mut common)?;
+        if step.apply(&mut common).is_none() {
+            *location = Some(format!(
+                "Invalid server operation: {}",
+                describe(step, &common.snapshot)
+            ));
+            return None;
+        }
     }
     if !same_layout(&common, &theirs) {
         return None;
     }
     for (index, step) in peer.into_iter().enumerate() {
-        let (candidate, adjusted) = cross(&ours, &mut local, step)?;
-        guard_deletion(&adjusted, &check, &ours)?;
+        let (candidate, adjusted) = cross(&ours, &mut local, step, location)?;
+        guard_deletion(&adjusted, &check, &ours, "server", location)?;
         if last_delete.is_some_and(|last| index < last) {
             adjusted.apply(&mut check)?;
         }
@@ -644,14 +880,19 @@ pub(super) fn project(book: &Book, remote: &Native) -> Option<(Book, Merge)> {
         local.retain(|s| !matches!(s.op, Op::Identity));
     }
     for step in &local {
-        guard_deletion(step, &common, &theirs)?;
+        guard_deletion(step, &common, &theirs, "local", location)?;
         step.apply(&mut common)?;
         step.apply(&mut theirs)?;
     }
     if !same_layout(&common, &ours) || !same_layout(&common, &theirs) {
         return None;
     }
-    let mut plan = merge(&common.content, &ours, &theirs.content).ok()?;
+    let mut plan = merge(&common.content, &ours, &theirs.content)
+        .map_err(|cell| {
+            *location =
+                cell.map(|key| format!("Conflict at {}", cell_location(&ours.snapshot, key)));
+        })
+        .ok()?;
     plan.pending |= !local.is_empty();
     Some((ours, plan))
 }

@@ -1,17 +1,25 @@
 //! Import real DrawingML objects from relationship-addressed presentation parts.
+use super::table_export::Merge;
 use crate::ooxml_import::{self as xml, Archive, Node, Relationship, warn};
+use crate::ooxml_units::{coordinate, coordinate32, percent_units, percentage};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{GenericImageView, ImageFormat, ImageReader, imageops::FilterType};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use syntra_doc_engine::slides::*;
 use uuid::Uuid;
 const EMU: f64 = 9525.0;
+#[path = "chart_workbook.rs"]
+mod chart_workbook;
 #[cfg(test)]
 #[path = "pptx_media_tests.rs"]
 mod media_tests;
+#[path = "pptx_svg.rs"]
+mod svg;
 #[derive(Clone, Default)]
 struct Theme {
+    mapping: ColorMap,
+    placeholder: Option<SlideColor>,
     colors: BTreeMap<String, String>,
     major: String,
     minor: String,
@@ -35,14 +43,8 @@ fn theme(root: Option<&Node>) -> Theme {
             .unwrap_or_default();
         if let Some(scheme) = root.desc("clrScheme") {
             for entry in &scheme.children {
-                if let Some(value) = entry
-                    .children
-                    .first()
-                    .and_then(|c| c.attr("lastClr").or_else(|| c.attr("val")))
-                {
-                    result
-                        .colors
-                        .insert(entry.name.clone(), format!("#{value}"));
+                if let Some(value) = entry.children.first().and_then(|c| color(c, &result)) {
+                    result.colors.insert(entry.name.clone(), value);
                 }
             }
         }
@@ -59,25 +61,27 @@ fn theme(root: Option<&Node>) -> Theme {
             .unwrap_or("Arial")
             .into();
     }
-    for (key, value) in [
-        ("bg1", "lt1"),
-        ("tx1", "dk1"),
-        ("bg2", "lt2"),
-        ("tx2", "dk2"),
-    ] {
-        if let Some(color) = result.colors.get(value).cloned() {
-            result.colors.insert(key.into(), color);
-        }
-    }
     result
 }
-fn apply_color_map(theme: &mut Theme, mapping: Option<&Node>) {
-    let Some(mapping) = mapping else { return };
-    let colors = theme.colors.clone();
-    for (alias, name) in &mapping.attrs {
-        if let Some(value) = colors.get(name) {
-            theme.colors.insert(alias.clone(), value.clone());
+
+fn master_map(master: &Node) -> Result<ColorMap, String> {
+    master
+        .child("clrMap")
+        .map(|n| ColorMap::try_from(n.attrs.clone()))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn read_override(root: &Node) -> Result<ColorOverride, String> {
+    let Some(n) = root.child("clrMapOvr") else {
+        return Ok(ColorOverride::Inherit);
+    };
+    match n.children.as_slice() {
+        [v] if v.name == "masterClrMapping" => Ok(ColorOverride::Master),
+        [v] if v.name == "overrideClrMapping" => {
+            Ok(ColorOverride::Override(v.attrs.clone().try_into()?))
         }
+        _ => Err("Invalid color map override".into()),
     }
 }
 
@@ -106,14 +110,15 @@ fn theme_background(background: &Node, theme: &Theme) -> Option<(Node, Theme)> {
     };
     let mut theme = theme.clone();
     if let Some(value) = reference.children.iter().find_map(|n| color(n, &theme)) {
+        theme.placeholder = reference.children.iter().find_map(|n| scheme(n, &theme));
         theme.colors.insert("phClr".into(), value);
     }
     let fill = fill.cloned().or_else(|| {
-        theme.colors.get("phClr").map(|value| Node {
+        theme.colors.get("phClr").map(|_| Node {
             name: "solidFill".into(),
             children: vec![Node {
-                name: "srgbClr".into(),
-                attrs: [("val".into(), value.trim_start_matches('#').into())].into(),
+                name: "schemeClr".into(),
+                attrs: [("val".into(), "phClr".into())].into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -128,101 +133,174 @@ fn theme_background(background: &Node, theme: &Theme) -> Option<(Node, Theme)> {
         theme,
     ))
 }
+fn picture_alpha(
+    blip: Option<&Node>,
+    id: &impl std::fmt::Display,
+    warnings: &mut Vec<String>,
+) -> Vec<u32> {
+    let mut steps = Vec::new();
+    for effect in blip.into_iter().flat_map(|n| &n.children) {
+        if effect.name == "alphaModFix" {
+            let Some(value) =
+                percent_units(effect.attr("amt").unwrap_or("100000")).filter(|v| *v >= 0)
+            else {
+                warn(
+                    warnings,
+                    format!("Image {id}: invalid alpha multiplier omitted."),
+                );
+                continue;
+            };
+            if steps.len() == MAX_IMAGE_ALPHA_STEPS {
+                warn(
+                    warnings,
+                    format!(
+                        "Image {id}: alpha modifier limit exceeded; further modifiers are preserved only in the original."
+                    ),
+                );
+                break;
+            }
+            steps.push(value as u32);
+        } else if effect.name.starts_with("alpha") {
+            warn(
+                warnings,
+                format!(
+                    "Image {id}: {} is preserved only in the original.",
+                    effect.name
+                ),
+            );
+        }
+    }
+    steps
+}
+
+fn transforms(node: &Node) -> impl Iterator<Item = ColorTransform> + '_ {
+    node.children
+        .iter()
+        .filter_map(|op| {
+            let value = percent_units(op.attr("val")?)?;
+            use ColorTransform::*;
+            Some(match op.name.as_str() {
+                "lumMod" => LumMod(value),
+                "lumOff" => LumOff(value),
+                "tint" => Tint(value),
+                "shade" => Shade(value),
+                "alpha" => Alpha(value),
+                "alphaMod" => AlphaMod(value),
+                "alphaOff" => AlphaOff(value),
+                _ => return None,
+            })
+        })
+        .filter(|t| t.valid())
+}
+
+fn scheme(node: &Node, theme: &Theme) -> Option<SlideColor> {
+    if node.name != "schemeClr" {
+        return None;
+    }
+    let name = node.attr("val")?;
+    let (scheme, mut steps) = if name == "phClr" {
+        match theme.placeholder.clone()? {
+            SlideColor::Plain(value) => (value, vec![]),
+            SlideColor::Adjusted { scheme, transforms } => (scheme, transforms),
+        }
+    } else if is_scheme_color(name) {
+        (name.to_owned(), vec![])
+    } else {
+        return None;
+    };
+    steps.extend(transforms(node).take(65));
+    match steps.len() {
+        0 => Some(scheme.into()),
+        1..=64 => Some(SlideColor::Adjusted {
+            scheme,
+            transforms: steps,
+        }),
+        _ => None,
+    }
+}
+
+fn paint(node: &Node, theme: &Theme) -> Option<SlideColor> {
+    if node.name == "solidFill" {
+        return node.children.iter().find_map(|c| paint(c, theme));
+    }
+    scheme(node, theme).or_else(|| color(node, theme).map(Into::into))
+}
+
+fn paint_fill(node: &Node, theme: &Theme) -> Option<SlideColor> {
+    paint(node.child("solidFill")?, theme)
+}
+
 fn color(node: &Node, theme: &Theme) -> Option<String> {
     let value = match node.name.as_str() {
         "srgbClr" => format!("#{}", node.attr("val")?),
         "sysClr" => format!("#{}", node.attr("lastClr")?),
-        "schemeClr" => theme.colors.get(node.attr("val")?)?.clone(),
-        "solidFill" => return node.children.iter().find_map(|c| color(c, theme)),
+        "schemeClr" => theme
+            .colors
+            .get(theme.mapping.target(node.attr("val")?))?
+            .clone(),
         _ => return None,
     };
-    let hex = value.trim_start_matches('#');
-    if hex.len() != 6 || !hex.is_ascii() || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut rgb = [
-        u8::from_str_radix(&hex[..2], 16).ok()? as f64,
-        u8::from_str_radix(&hex[2..4], 16).ok()? as f64,
-        u8::from_str_radix(&hex[4..], 16).ok()? as f64,
-    ];
-    for adjustment in &node.children {
-        let factor = adjustment.num("val").unwrap_or(100000.0) / 100000.0;
-        for channel in &mut rgb {
-            *channel = match adjustment.name.as_str() {
-                "tint" => *channel + (255.0 - *channel) * factor,
-                "shade" | "lumMod" => *channel * factor,
-                "lumOff" => *channel + 255.0 * factor,
-                _ => *channel,
-            };
-        }
-    }
-    Some(format!(
-        "#{:02X}{:02X}{:02X}",
-        rgb[0].clamp(0.0, 255.0) as u8,
-        rgb[1].clamp(0.0, 255.0) as u8,
-        rgb[2].clamp(0.0, 255.0) as u8
-    ))
+    let input = DrawingColor::from_css(&value)?;
+    Some(input.transform(&transforms(node).collect::<Vec<_>>()).css())
 }
-fn fill(node: &Node, theme: &Theme) -> Option<String> {
-    node.child("solidFill").and_then(|n| color(n, theme))
-}
+
 fn border(properties: &Node, theme: &Theme) -> Option<SlideBorder> {
     let line = properties.child("ln")?;
     if line.child("noFill").is_some() {
         return None;
     }
     Some(SlideBorder {
-        color: fill(line, theme).unwrap_or_else(|| "#000000".into()),
+        color: paint_fill(line, theme).unwrap_or_else(|| "#000000".into()),
         width: (line.num("w").unwrap_or(9525.0) / EMU) as f32,
     })
 }
-#[derive(Clone, Copy)]
-struct Matrix {
-    a: f64,
-    b: f64,
-    c: f64,
-    d: f64,
-    x: f64,
-    y: f64,
+impl Merge {
+    fn read(cell: &Node) -> Option<Self> {
+        let span = |name| {
+            cell.attr(name)
+                .unwrap_or("1")
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| (1..=MAX_TABLE_AXIS).contains(&n))
+        };
+        let flag = |name| match cell.attr(name) {
+            Some("true" | "1" | "on") => Some(true),
+            None | Some("false" | "0" | "off") => Some(false),
+            _ => None,
+        };
+        Some(Self {
+            rows: span("rowSpan")?,
+            columns: span("gridSpan")?,
+            horizontal: flag("hMerge")?,
+            vertical: flag("vMerge")?,
+        })
+    }
 }
-impl Default for Matrix {
-    fn default() -> Self {
-        Self {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            x: 0.0,
-            y: 0.0,
+
+fn verify_table_merges(table: &Node, model: &SlideTable) -> Result<(), String> {
+    let owners = model.grid_owners()?;
+    let columns = model.column_widths.len();
+    for (r, row) in table.children.iter().filter(|n| n.name == "tr").enumerate() {
+        let mut cells = row.children.iter().filter(|n| n.name == "tc");
+        for c in 0..columns {
+            let actual = cells.next().and_then(Merge::read);
+            let expected = owners[r * columns + c].map(|owner| Merge::at(owner, r, c));
+            if expected.is_none() || actual != expected {
+                return Err(format!(
+                    "DrawingML table {} has an inconsistent merge at row {}, column {}; the entire table is omitted from editing.",
+                    model.id,
+                    r + 1,
+                    c + 1
+                ));
+            }
         }
     }
+    Ok(())
 }
-impl Matrix {
-    fn point(self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.a * x + self.c * y + self.x,
-            self.b * x + self.d * y + self.y,
-        )
-    }
-    fn then(self, other: Self) -> Self {
-        Self {
-            a: self.a * other.a + self.c * other.b,
-            b: self.b * other.a + self.d * other.b,
-            c: self.a * other.c + self.c * other.d,
-            d: self.b * other.c + self.d * other.d,
-            x: self.a * other.x + self.c * other.y + self.x,
-            y: self.b * other.x + self.d * other.y + self.y,
-        }
-    }
-}
-#[derive(Clone, Copy)]
-struct Bounds {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    rotation: f32,
-}
+
+#[path = "pptx_master_import.rs"]
+mod templates;
+type Bounds = SlotGeometry;
 fn properties(node: &Node) -> Option<&Node> {
     node.child("spPr").or_else(|| node.child("grpSpPr"))
 }
@@ -231,13 +309,8 @@ fn transform(node: &Node) -> Option<&Node> {
         .and_then(|p| p.child("xfrm"))
         .or_else(|| node.child("xfrm"))
 }
-fn bounds(
-    node: &Node,
-    fallback: Option<&Node>,
-    matrix: Matrix,
-    warnings: &mut Vec<String>,
-) -> Bounds {
-    let transform = transform(node).or_else(|| fallback.and_then(transform));
+fn bounds(node: &Node, inheritance: Inheritance, warnings: &mut Vec<String>) -> Bounds {
+    let transform = inheritance.layers(node).find_map(transform);
     let off = transform.and_then(|n| n.child("off"));
     let ext = transform.and_then(|n| n.child("ext"));
     if transform.is_none() {
@@ -246,19 +319,17 @@ fn bounds(
             "An object has no transform or inherited placeholder bounds; default bounds were used. Download the original for exact layout.",
         );
     }
-    let x = off.and_then(|n| n.num("x")).unwrap_or(476250.0) / EMU;
-    let y = off.and_then(|n| n.num("y")).unwrap_or(476250.0) / EMU;
+    let x = off
+        .and_then(|n| coordinate(n.attr("x")?))
+        .unwrap_or(476250.0)
+        / EMU;
+    let y = off
+        .and_then(|n| coordinate(n.attr("y")?))
+        .unwrap_or(476250.0)
+        / EMU;
     let width = ext.and_then(|n| n.num("cx")).unwrap_or(5715000.0) / EMU;
     let height = ext.and_then(|n| n.num("cy")).unwrap_or(952500.0) / EMU;
-    let (x, y) = matrix.point(x, y);
-    let rotation = transform.and_then(|n| n.num("rot")).unwrap_or(0.0) / 60000.0
-        + matrix.b.atan2(matrix.a).to_degrees();
-    if transform.is_some_and(|n| n.flag("flipH") == Some(true) || n.flag("flipV") == Some(true)) {
-        warn(
-            warnings,
-            "Mirrored slide objects retain their bounds but mirroring is not represented; the original preserves it.",
-        );
-    }
+    let rotation = transform.and_then(|n| n.num("rot")).unwrap_or(0.0) / 60000.0;
     let bounded = |n: f64, min: f64, max: f64| {
         if n.is_finite() {
             n.clamp(min, max) as f32
@@ -266,8 +337,6 @@ fn bounds(
             0.0
         }
     };
-    let width = (width * matrix.a.hypot(matrix.b)).abs();
-    let height = (height * matrix.c.hypot(matrix.d)).abs();
     if [x, y, width, height, rotation]
         .iter()
         .any(|n| !n.is_finite() || n.abs() > 10_000_000.0)
@@ -278,6 +347,7 @@ fn bounds(
         );
     }
     Bounds {
+        flip: transform.map(flip).unwrap_or_default(),
         x: bounded(x, -10_000_000., 10_000_000.),
         y: bounded(y, -10_000_000., 10_000_000.),
         width: bounded(width, 0., 10_000_000.),
@@ -285,100 +355,216 @@ fn bounds(
         rotation: bounded(rotation % 360., -360., 360.),
     }
 }
-fn group_matrix(node: &Node, parent: Matrix) -> Matrix {
-    let Some(t) = transform(node) else {
-        return parent;
-    };
-    let get = |child: &str, key: &str, default: f64| {
-        t.child(child).and_then(|n| n.num(key)).unwrap_or(default)
-    };
-    let width = get("ext", "cx", EMU);
-    let height = get("ext", "cy", EMU);
-    let sx = width / get("chExt", "cx", width).max(1.0);
-    let sy = height / get("chExt", "cy", height).max(1.0);
-    let x = get("off", "x", 0.0) / EMU;
-    let y = get("off", "y", 0.0) / EMU;
-    let ox = get("chOff", "x", 0.0) / EMU;
-    let oy = get("chOff", "y", 0.0) / EMU;
-    let angle = t.num("rot").unwrap_or(0.0) / 60000.0;
-    let (sin, cos) = angle.to_radians().sin_cos();
-    let center_x = x + width / EMU / 2.0;
-    let center_y = y + height / EMU / 2.0;
-    parent.then(Matrix {
-        a: cos * sx,
-        b: sin * sx,
-        c: -sin * sy,
-        d: cos * sy,
-        x: center_x + cos * (x - center_x) - sin * (y - center_y) - cos * sx * ox + sin * sy * oy,
-        y: center_y + sin * (x - center_x) + cos * (y - center_y) - sin * sx * ox - cos * sy * oy,
-    })
+fn flip(t: &Node) -> Flip {
+    Flip {
+        horizontal: t.flag("flipH") == Some(true),
+        vertical: t.flag("flipV") == Some(true),
+    }
 }
-fn placeholder<'a>(
-    node: &Node,
+
+fn group_transform(t: &Node) -> GroupTransform {
+    let get = |child: &str, key: &str| {
+        let n = t.child(child)?;
+        let value = match child {
+            "off" | "chOff" => coordinate(n.attr(key)?)?,
+            _ => n.num(key)?,
+        };
+        Some(value / EMU)
+    };
+    let frame = SlideRect {
+        x: get("off", "x").unwrap_or(0.),
+        y: get("off", "y").unwrap_or(0.),
+        width: get("ext", "cx").unwrap_or(0.),
+        height: get("ext", "cy").unwrap_or(0.),
+    };
+    GroupTransform {
+        frame,
+        child: SlideRect {
+            x: get("chOff", "x").unwrap_or(0.),
+            y: get("chOff", "y").unwrap_or(0.),
+            width: get("chExt", "cx").unwrap_or(frame.width),
+            height: get("chExt", "cy").unwrap_or(frame.height),
+        },
+        rotation: (t.num("rot").unwrap_or(0.) / 60000.) % 360.,
+        flip: flip(t),
+    }
+}
+#[derive(Default)]
+struct Placeholders<'a> {
+    layout: BTreeMap<u32, &'a Node>,
+    master: BTreeMap<&'a str, &'a Node>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Inheritance<'a> {
     layout: Option<&'a Node>,
     master: Option<&'a Node>,
-) -> Option<&'a Node> {
-    let marker = node.desc("ph")?;
-    for root in [layout, master].into_iter().flatten() {
-        for shape in root.descendants("sp") {
-            if let Some(ph) = shape.desc("ph") {
-                let matches = if let Some(idx) = marker.attr("idx") {
-                    ph.attr("idx").unwrap_or("0") == idx
-                } else {
-                    ph.attr("type").unwrap_or("body") == marker.attr("type").unwrap_or("body")
-                };
-                if matches {
-                    return Some(shape);
+}
+
+impl<'a> Inheritance<'a> {
+    fn layers(self, node: &'a Node) -> impl DoubleEndedIterator<Item = &'a Node> {
+        [Some(node), self.layout, self.master].into_iter().flatten()
+    }
+}
+
+fn marker(node: &Node) -> Option<&Node> {
+    node.children
+        .iter()
+        .find_map(|nv| nv.child("nvPr")?.child("ph"))
+}
+
+impl<'a> Placeholders<'a> {
+    fn new(layout: Option<&'a Node>, master: Option<&'a Node>) -> Self {
+        let mut result = Self::default();
+        for (is_layout, root) in [(true, layout), (false, master)] {
+            if let Some(tree) = root
+                .and_then(|n| n.child("cSld"))
+                .and_then(|n| n.child("spTree"))
+            {
+                for shape in &tree.children {
+                    let Some(ph) = marker(shape) else { continue };
+                    if is_layout {
+                        if let Ok(idx) = ph.attr("idx").unwrap_or("0").parse() {
+                            result.layout.entry(idx).or_insert(shape);
+                        }
+                    } else {
+                        result
+                            .master
+                            .entry(ph.attr("type").unwrap_or("obj"))
+                            .or_insert(shape);
+                    }
                 }
             }
         }
+        result
     }
-    None
-}
-fn apply_run(
-    run: &mut SlideTextRun,
-    properties: &Node,
-    theme: &Theme,
-    rels: &BTreeMap<String, Relationship>,
-) {
-    if let Some(value) = properties.flag("b") {
-        run.bold = value;
-    }
-    if let Some(value) = properties.flag("i") {
-        run.italic = value;
-    }
-    if let Some(value) = properties.attr("u") {
-        run.underline = value != "none";
-    }
-    if let Some(value) = properties.attr("strike") {
-        run.strikethrough = value != "noStrike";
-    }
-    if let Some(size) = properties.num("sz") {
-        run.font_size = Some((size / 100.0).clamp(1.0, 10000.0) as f32);
-    }
-    if let Some(family) = properties.child("latin").and_then(|n| n.attr("typeface")) {
-        run.font_family = Some(match family {
-            "+mj-lt" => theme.major.clone(),
-            "+mn-lt" => theme.minor.clone(),
-            other => other.into(),
-        });
-    }
-    if let Some(value) = fill(properties, theme) {
-        run.color = Some(value);
-    }
-    if let Some(link) = properties
-        .child("hlinkClick")
-        .and_then(|n| n.attr("r:id"))
-        .and_then(|id| rels.get(id))
-        .filter(|r| r.external && xml::safe_url(&r.target))
-    {
-        run.link = Some(link.target.clone());
+
+    fn resolve(&self, node: &Node) -> Inheritance<'a> {
+        let Some(ph) = marker(node) else {
+            return Inheritance::default();
+        };
+        let layout = ph
+            .attr("idx")
+            .unwrap_or("0")
+            .parse::<u32>()
+            .ok()
+            .filter(|i| *i != u32::MAX)
+            .and_then(|i| self.layout.get(&i).copied());
+        let kind = layout
+            .and_then(marker)
+            .and_then(|n| n.attr("type"))
+            .or_else(|| ph.attr("type"))
+            .unwrap_or("obj");
+        let base = master_slot_kind(kind);
+        Inheritance {
+            layout,
+            master: self.master.get(base).copied(),
+        }
     }
 }
+
+impl Theme {
+    fn presentation(&self) -> PresentationTheme {
+        let mut style = PresentationTheme {
+            heading_font: self.major.clone(),
+            body_font: self.minor.clone(),
+            ..Default::default()
+        };
+        let [a, b, c, d, e, f] = &mut style.accent_colors;
+        let slots = [
+            &mut style.secondary_color,
+            &mut style.light1,
+            &mut style.primary_color,
+            &mut style.light2,
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            &mut style.hyperlink,
+            &mut style.followed_hyperlink,
+        ];
+        for (slot, name) in slots.into_iter().zip(THEME_SLOTS) {
+            if let Some(value) = self.colors.get(name) {
+                slot.clone_from(value);
+            }
+        }
+        style
+    }
+}
+
+fn run_properties(n: &Node, theme: &Theme) -> TextStyle {
+    TextStyle {
+        bold: n.flag("b"),
+        italic: n.flag("i"),
+        underline: n.attr("u").map(|u| u != "none"),
+        strikethrough: n.attr("strike").map(|v| v != "noStrike"),
+        font_size: n.num("sz").map(|s| (s / 100.).clamp(1., 10000.) as f32),
+        font_family: n
+            .child("latin")
+            .and_then(|v| v.attr("typeface"))
+            .map(str::to_owned),
+        color: paint_fill(n, theme),
+        ..Default::default()
+    }
+}
+
+fn paragraph_properties(n: &Node, theme: &Theme) -> TextStyle {
+    let points = |name: &str| {
+        n.child(name)?
+            .child("spcPts")?
+            .num("val")
+            .map(|v| (v / 100.) as f32)
+    };
+    TextStyle {
+        rtl: n.flag("rtl"),
+        alignment: n.attr("algn").map(|v| {
+            match v {
+                "ctr" => "center",
+                "r" => "right",
+                "just" | "dist" | "thaiDist" => "justify",
+                _ => "left",
+            }
+            .to_owned()
+        }),
+        line_height: n
+            .child("lnSpc")
+            .and_then(|n| percentage(n.child("spcPct")?.attr("val")?))
+            .map(|v| v as f32),
+        line_height_points: points("lnSpc"),
+        space_before_points: points("spcBef"),
+        space_after_points: points("spcAft"),
+        ..n.child("defRPr")
+            .map(|r| run_properties(r, theme))
+            .unwrap_or_default()
+    }
+}
+
+fn text_levels(list: Option<&Node>, theme: &Theme) -> TextLevels {
+    list.into_iter()
+        .flat_map(|n| &n.children)
+        .filter_map(|n| {
+            let key = match n.name.as_str() {
+                "defPPr" => 0,
+                name => name
+                    .strip_prefix("lvl")?
+                    .strip_suffix("pPr")?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|i| (1..=9).contains(i))?,
+            };
+            Some((key, paragraph_properties(n, theme)))
+        })
+        .collect()
+}
+
 fn runs(
     node: &Node,
-    fallback: Option<&Node>,
+    inherited: Option<(TextCascade<'_>, Option<&Placeholder>)>,
+    levels: &TextLevels,
     theme: &Theme,
+    palette: &PresentationTheme,
     rels: &BTreeMap<String, Relationship>,
     warnings: &mut Vec<String>,
 ) -> Vec<SlideTextRun> {
@@ -398,30 +584,45 @@ fn runs(
             "An unsafe or internal-action hyperlink was omitted; the original retains its action metadata.",
         );
     }
-    let inherited = fallback
-        .and_then(|n| n.child("txBody"))
-        .and_then(|n| n.desc("defRPr"));
-    for (pi, paragraph) in body.children.iter().filter(|n| n.name == "p").enumerate() {
+    let paragraphs = body.children.iter().filter(|n| n.name == "p");
+    let multiple = paragraphs.clone().nth(1).is_some();
+    for (pi, paragraph) in paragraphs.enumerate() {
+        let local = paragraph.child("pPr");
+        let level = local
+            .and_then(|p| p.attr("lvl"))
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(8);
+        let paragraph_style = local
+            .map(|p| paragraph_properties(p, theme))
+            .filter(|p| *p != TextStyle::default())
+            .map(Box::new);
+        let origin = RunSource {
+            level,
+            paragraph: paragraph_style,
+            direct: None,
+        };
         let mut default = SlideTextRun::plain("");
-        default.font_family = Some(theme.minor.clone());
-        default.paragraph = Some(paragraph_style(paragraph, pi));
-        if let Some(props) = inherited {
-            apply_run(&mut default, props, theme, rels);
+        let (cascade, slot) =
+            inherited.unwrap_or_else(|| (TextCascade::local(palette, theme.mapping), None));
+        let style = cascade.resolved(slot, levels, &origin);
+        if inherited.is_some() {
+            default.source = Some(Box::new(origin));
         }
-        if let Some(props) = paragraph.child("pPr") {
-            if let Some(run) = props.child("defRPr") {
-                apply_run(&mut default, run, theme, rels);
-            }
-            if let Some(bullet) = props.child("buChar").and_then(|n| n.attr("char")) {
-                let mut run = default.clone();
-                run.text = format!("{bullet} ");
-                result.push(run);
-            }
-        }
+        style.project(&mut default, palette, theme.mapping, pi as u32);
         if pi > 0 {
             let mut run = default.clone();
             run.text = "\n".into();
             run.paragraph_break = true;
+            result.push(run);
+        }
+        let start = result.len();
+        if let Some(bullet) = local
+            .and_then(|p| p.child("buChar"))
+            .and_then(|n| n.attr("char"))
+        {
+            let mut run = default.clone();
+            run.text = format!("{bullet} ");
             result.push(run);
         }
         for child in &paragraph.children {
@@ -429,7 +630,21 @@ fn runs(
                 "r" | "fld" => {
                     let mut run = default.clone();
                     if let Some(props) = child.child("rPr") {
-                        apply_run(&mut run, props, theme, rels);
+                        let direct = run_properties(props, theme);
+                        if direct != TextStyle::default() {
+                            let mut effective = style.clone();
+                            effective.overlay(&direct);
+                            effective.project(&mut run, palette, theme.mapping, pi as u32);
+                            if let Some(source) = run.source.as_mut() {
+                                source.direct = Some(Box::new(direct));
+                            }
+                        }
+                        run.link = props
+                            .child("hlinkClick")
+                            .and_then(|n| n.attr("r:id"))
+                            .and_then(|id| rels.get(id))
+                            .filter(|r| r.external && xml::safe_url(&r.target))
+                            .map(|r| r.target.clone());
                     }
                     run.text = child.child("t").map(Node::all_text).unwrap_or_default();
                     result.push(run);
@@ -442,52 +657,34 @@ fn runs(
                 _ => {}
             }
         }
+        // Keep styled empty paragraphs, including the first or last one.
+        // A plain empty paragraph on a rectangle does not turn it into text.
+        if inherited.is_some() && start == result.len() && (local.is_some() || multiple) {
+            result.push(default);
+        }
     }
     result
 }
 
-fn paragraph_style(paragraph: &Node, index: usize) -> SlideParagraphStyle {
-    let props = paragraph.child("pPr");
-    let spacing = |name: &str, child: &str, divisor: f64| {
-        props
-            .and_then(|n| n.child(name))
-            .and_then(|n| n.child(child))
-            .and_then(|n| n.num("val"))
-            .map(|n| (n / divisor) as f32)
-    };
-    SlideParagraphStyle {
-        index: index as u32,
-        alignment: match props.and_then(|n| n.attr("algn")) {
-            Some("ctr") => "center",
-            Some("r") => "right",
-            Some("just" | "dist" | "thaiDist") => "justify",
-            _ => "left",
-        }
-        .into(),
-        line_height: spacing("lnSpc", "spcPct", 100000.0),
-        line_height_points: spacing("lnSpc", "spcPts", 100.0),
-        space_before_points: spacing("spcBef", "spcPts", 100.0),
-        space_after_points: spacing("spcAft", "spcPts", 100.0),
-    }
-}
-
-fn text_layout(node: &Node, fallback: Option<&Node>) -> Option<SlideTextLayout> {
-    let body = node.child("txBody").and_then(|n| n.child("bodyPr"));
-    let inherited = fallback
-        .and_then(|n| n.child("txBody"))
-        .and_then(|n| n.child("bodyPr"));
+fn text_layout(node: &Node, inheritance: Inheritance) -> SlideTextLayout {
     let attr = |name| {
-        body.and_then(|n| n.attr(name))
-            .or_else(|| inherited.and_then(|n| n.attr(name)))
+        inheritance
+            .layers(node)
+            .find_map(|n| n.child("txBody")?.child("bodyPr")?.attr(name))
     };
     let inset = |name, default: f32| {
         attr(name)
-            .and_then(|n| n.parse::<f64>().ok())
-            .filter(|n| n.is_finite())
+            .and_then(coordinate32)
             .map(|n| (n / EMU) as f32)
             .unwrap_or(default)
     };
-    Some(SlideTextLayout {
+    SlideTextLayout {
+        clip_horizontal: attr("horzOverflow") == Some("clip"),
+        vertical_overflow: match attr("vertOverflow") {
+            Some("clip") => VerticalOverflow::Clip,
+            Some("ellipsis") => VerticalOverflow::Ellipsis,
+            _ => VerticalOverflow::Overflow,
+        },
         wrap: attr("wrap") != Some("none"),
         vertical_alignment: match attr("anchor") {
             Some("ctr") => "center",
@@ -499,7 +696,7 @@ fn text_layout(node: &Node, fallback: Option<&Node>) -> Option<SlideTextLayout> 
         inset_right: inset("rIns", 9.6),
         inset_top: inset("tIns", 4.8),
         inset_bottom: inset("bIns", 4.8),
-    })
+    }
 }
 fn shape_type(name: &str) -> Option<ShapeType> {
     Some(match name {
@@ -518,15 +715,103 @@ fn shape_type(name: &str) -> Option<ShapeType> {
     })
 }
 const MAX_SOURCE_MEDIA_BYTES: usize = 32 * 1024 * 1024;
-const MAX_INLINE_MEDIA_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_INLINE_MEDIA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
 const OPTIMIZE_IMAGE_BYTES: usize = 256 * 1024;
 
+#[derive(Clone)]
+struct ImportedMedia {
+    url: String,
+    bitmap: Option<BitmapSize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BitmapSize {
+    original: [u32; 2],
+    stored: [u32; 2],
+    dpi: [u32; 2],
+    // Some transcodes remove the original physical resolution metadata.
+    stored_dpi: u32,
+}
+
+impl BitmapSize {
+    fn check_dimensions(width: u32, height: u32) -> Result<u64, String> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0 || width.max(height) > MAX_IMAGE_DIMENSION || pixels > MAX_IMAGE_PIXELS {
+            return Err("Embedded image exceeds safe decoding dimensions".into());
+        }
+        Ok(pixels)
+    }
+    fn new(width: u32, height: u32, bytes: &[u8]) -> Self {
+        let original = [width, height];
+        let dpi = Self::density(bytes)
+            .filter(|d| !d.contains(&0))
+            .unwrap_or([96, 96]);
+        Self {
+            original,
+            stored: original,
+            stored_dpi: dpi[0],
+            dpi,
+        }
+    }
+
+    // PNG encoders drop ancillary chunks. Preserve only the fixed-size
+    // physical resolution chunk, with its CRC, when recompressing an image.
+    fn png_density(bytes: &[u8]) -> Option<&[u8]> {
+        let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+        while rest.len() >= 12 {
+            let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+            match &rest[4..8] {
+                b"IDAT" | b"IEND" => break,
+                b"pHYs" if length == 9 && rest.get(16) == Some(&1) => return rest.get(..21),
+                _ => rest = rest.get(length.checked_add(12)?..)?,
+            }
+        }
+        None
+    }
+
+    fn density(bytes: &[u8]) -> Option<[u32; 2]> {
+        let dpi = |ppm: u32| (f64::from(ppm) * 0.0254).round() as u32;
+        if bytes.starts_with(b"BM")
+            && bytes.len() >= 54
+            && u32::from_le_bytes(bytes[14..18].try_into().ok()?) >= 40
+        {
+            // BITMAPINFOHEADER stores signed pixels per metre.
+            let axis = |i: usize| {
+                u32::try_from(i32::from_le_bytes(bytes[i..i + 4].try_into().ok()?))
+                    .ok()
+                    .map(dpi)
+            };
+            return Some([axis(38)?, axis(42)?]);
+        }
+        if let Some(chunk) = Self::png_density(bytes) {
+            return Some([
+                dpi(u32::from_be_bytes(chunk[8..12].try_into().ok()?)),
+                dpi(u32::from_be_bytes(chunk[12..16].try_into().ok()?)),
+            ]);
+        } else if bytes.starts_with(b"\xff\xd8\xff\xe0")
+            && bytes.get(6..11) == Some(b"JFIF\0")
+            && bytes.len() >= 18
+        {
+            let unit = match bytes[13] {
+                1 => 1.,
+                2 => 2.54,
+                _ => return None,
+            };
+            let dpi = |i: usize| {
+                (f64::from(u16::from_be_bytes([bytes[i], bytes[i + 1]])) * unit).round() as u32
+            };
+            return Some([dpi(14), dpi(16)]);
+        }
+        None
+    }
+}
+
 /// Source bytes, decoded pixels and serialized data URLs have separate budgets.
 /// A reused picture is decoded once, but each inline occurrence consumes JSON space.
 struct MediaImporter {
-    cache: BTreeMap<String, Result<String, String>>,
+    cache: BTreeMap<String, Result<ImportedMedia, String>>,
     source_remaining: usize,
     pixels_remaining: u64,
     inline_remaining: usize,
@@ -548,25 +833,13 @@ impl MediaImporter {
         &mut self,
         archive: &mut Archive<'_>,
         relation: &Relationship,
-    ) -> Result<String, String> {
+    ) -> Result<ImportedMedia, String> {
         let extension = relation
             .target
             .rsplit('.')
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let mut mime = match extension.as_str() {
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "webp" => "image/webp",
-            "bmp" => "image/bmp",
-            "mp4" | "m4v" => "video/mp4",
-            "webm" => "video/webm",
-            "ogg" | "ogv" => "video/ogg",
-            _ => return Err(format!("Unsupported embedded media format .{extension}")),
-        };
         let source_size = archive
             .by_name(&relation.target)
             .map_err(|_| "Embedded media part is missing or unreadable".to_string())?
@@ -586,53 +859,79 @@ impl MediaImporter {
             "Embedded media could not be read within the bounded source size".to_string()
         })?;
         self.source_remaining -= bytes.len();
-        let bytes = if matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
-            let (optimized_mime, optimized_bytes) = self.raster(bytes)?;
-            mime = optimized_mime;
-            optimized_bytes
-        } else {
-            // Preserve animation and formats that are displayed directly by the browser.
-            bytes
+        let (mime, bytes, bitmap) = match extension.as_str() {
+            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "svg" => {
+                let (mime, data, size) = if extension == "svg" {
+                    self.svg(&bytes)?
+                } else {
+                    self.raster(bytes)?
+                };
+                (mime, data, Some(size))
+            }
+            "gif" => {
+                // Keep animated data intact. The logical screen sets the tile size.
+                let (w, h) = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Gif)
+                    .into_dimensions()
+                    .map_err(|_| "Invalid GIF dimensions")?;
+                BitmapSize::check_dimensions(w, h)?;
+                let size = BitmapSize::new(w, h, &bytes);
+                ("image/gif", bytes, Some(size))
+            }
+            "wav" if super::transition::wave(&bytes) => ("audio/wav", bytes, None),
+            "wav" => return Err("Invalid or oversized transition WAV".into()),
+            "mp4" | "m4v" => ("video/mp4", bytes, None),
+            "webm" => ("video/webm", bytes, None),
+            "ogg" | "ogv" => ("video/ogg", bytes, None),
+            _ => return Err(format!("Unsupported embedded media format .{extension}")),
         };
         if bytes.len() > MAX_INLINE_MEDIA_BYTES {
             return Err(
                 "Embedded media exceeds the per-object editing budget after optimization".into(),
             );
         }
-        Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+        Ok(ImportedMedia {
+            url: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+            bitmap,
+        })
     }
 
-    fn raster(&mut self, bytes: Vec<u8>) -> Result<(&'static str, Vec<u8>), String> {
+    fn reserve_pixels(&mut self, pixels: u64) -> Result<(), String> {
+        self.pixels_remaining = self
+            .pixels_remaining
+            .checked_sub(pixels)
+            .ok_or("Embedded images exceed the total decoding-pixel budget")?;
+        Ok(())
+    }
+
+    fn raster(&mut self, bytes: Vec<u8>) -> Result<(&'static str, Vec<u8>, BitmapSize), String> {
         let format = image::guess_format(&bytes)
             .map_err(|_| "Embedded image format could not be decoded".to_string())?;
-        let mime = match format {
-            ImageFormat::Png => "image/png",
-            ImageFormat::Jpeg => "image/jpeg",
-            _ => {
-                return Err(
-                    "Embedded image data does not match a supported PNG/JPEG format".into(),
-                );
+        let original = match format {
+            ImageFormat::Png => Some("image/png"),
+            ImageFormat::Jpeg => Some("image/jpeg"),
+            ImageFormat::Bmp => None,
+            ImageFormat::WebP => {
+                let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
+                    .map_err(|_| "Invalid WebP header")?;
+                if decoder.has_animation() {
+                    return Err("Animated WebP cannot be converted to a static picture".into());
+                }
+                None
             }
+            _ => return Err("Unsupported embedded bitmap format".into()),
         };
         let (width, height) = ImageReader::with_format(Cursor::new(&bytes), format)
             .into_dimensions()
             .map_err(|_| "Embedded image dimensions could not be decoded".to_string())?;
-        let pixels = u64::from(width) * u64::from(height);
-        if width == 0
-            || height == 0
-            || width > MAX_IMAGE_DIMENSION
-            || height > MAX_IMAGE_DIMENSION
-            || pixels > MAX_IMAGE_PIXELS
+        let pixels = BitmapSize::check_dimensions(width, height)?;
+        let bitmap = BitmapSize::new(width, height, &bytes);
+        if let Some(mime) = original
+            && bytes.len() <= OPTIMIZE_IMAGE_BYTES
+            && width.max(height) <= self.max_side
         {
-            return Err("Embedded image exceeds safe decoding dimensions".into());
+            return Ok((mime, bytes, bitmap));
         }
-        if bytes.len() <= OPTIMIZE_IMAGE_BYTES && width.max(height) <= self.max_side {
-            return Ok((mime, bytes));
-        }
-        if pixels > self.pixels_remaining {
-            return Err("Embedded images exceed the total decoding-pixel budget".into());
-        }
-        self.pixels_remaining -= pixels;
+        self.reserve_pixels(pixels)?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
         limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
@@ -642,6 +941,17 @@ impl MediaImporter {
         let decoded = reader.decode().map_err(|_| {
             "Embedded image could not be decoded within safe memory limits".to_string()
         })?;
+        self.encode(decoded, bitmap, original.map(|mime| (mime, bytes)))
+    }
+
+    fn encode(
+        &self,
+        decoded: image::DynamicImage,
+        bitmap: BitmapSize,
+        original: Option<(&'static str, Vec<u8>)>,
+    ) -> Result<(&'static str, Vec<u8>, BitmapSize), String> {
+        let (width, height) = decoded.dimensions();
+        let jpeg = matches!(original, Some(("image/jpeg", _)));
         let mut decoded = if width.max(height) > self.max_side {
             decoded.resize(self.max_side, self.max_side, FilterType::Lanczos3)
         } else {
@@ -652,28 +962,56 @@ impl MediaImporter {
         loop {
             let mut output = Cursor::new(Vec::new());
             let mut output_mime = "image/png";
-            if transparent || format == ImageFormat::Png {
+            if transparent || !jpeg {
                 decoded
                     .write_to(&mut output, ImageFormat::Png)
                     .map_err(|_| "Embedded image could not be optimized as PNG".to_string())?;
             }
             // Keep diagrams and screenshots lossless when the resized PNG is compact.
-            if !transparent
-                && (format != ImageFormat::Png || output.get_ref().len() > OPTIMIZE_IMAGE_BYTES)
-            {
+            if !transparent && (jpeg || output.get_ref().len() > OPTIMIZE_IMAGE_BYTES) {
                 output = Cursor::new(Vec::new());
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 90)
+                use image::codecs::jpeg::{JpegEncoder, PixelDensity, PixelDensityUnit};
+                let mut encoder = JpegEncoder::new_with_quality(&mut output, 90);
+                if let [Ok(x), Ok(y)] = bitmap.dpi.map(u16::try_from) {
+                    encoder.set_pixel_density(PixelDensity {
+                        density: (x, y),
+                        unit: PixelDensityUnit::Inches,
+                    });
+                }
+                encoder
                     .encode_image(&image::DynamicImage::ImageRgb8(decoded.to_rgb8()))
                     .map_err(|_| "Embedded image could not be optimized as JPEG".to_string())?;
                 output_mime = "image/jpeg";
             }
-            let output = output.into_inner();
+            let mut output = output.into_inner();
+            if output_mime == "image/png"
+                && let Some((_, bytes)) = &original
+                && let Some(chunk) = BitmapSize::png_density(bytes)
+            {
+                // A freshly encoded PNG always begins with an 8-byte signature
+                // and a 25-byte IHDR chunk. pHYs must precede IDAT.
+                output.splice(33..33, chunk.iter().copied());
+            }
             if output.len() <= MAX_INLINE_MEDIA_BYTES {
                 // Keep small lossless originals when recompression would only enlarge them.
-                if width.max(height) <= self.max_side && bytes.len() <= output.len() {
-                    return Ok((mime, bytes));
+                if let Some((mime, bytes)) = original
+                    && width.max(height) <= self.max_side
+                    && bytes.len() <= output.len()
+                {
+                    return Ok((mime, bytes, bitmap));
                 }
-                return Ok((output_mime, output));
+                let stored_dpi = BitmapSize::density(&output)
+                    .filter(|v| !v.contains(&0))
+                    .map_or(96, |v| v[0]);
+                return Ok((
+                    output_mime,
+                    output,
+                    BitmapSize {
+                        stored_dpi,
+                        stored: [decoded.width(), decoded.height()],
+                        ..bitmap
+                    },
+                ));
             }
             let next_side = decoded.width().max(decoded.height()) * 3 / 4;
             if next_side < 256 {
@@ -692,6 +1030,14 @@ fn media(
     warnings: &mut Vec<String>,
     media_remaining: &mut MediaImporter,
 ) -> Option<String> {
+    read_media(archive, relation, warnings, media_remaining).map(|m| m.url)
+}
+fn read_media(
+    archive: &mut Archive<'_>,
+    relation: &Relationship,
+    warnings: &mut Vec<String>,
+    media_remaining: &mut MediaImporter,
+) -> Option<ImportedMedia> {
     if relation.external {
         warn(
             warnings,
@@ -701,14 +1047,20 @@ fn media(
     }
     if !media_remaining.cache.contains_key(&relation.target) {
         let result = media_remaining.load(archive, relation);
+        if result.is_ok() && relation.target.to_ascii_lowercase().ends_with(".svg") {
+            warn(
+                warnings,
+                "Embedded SVG rendered as a bitmap for editing and printing. Download the original for vector artwork.",
+            );
+        }
         media_remaining
             .cache
             .insert(relation.target.clone(), result);
     }
     match &media_remaining.cache[&relation.target] {
-        Ok(url) if url.len() <= media_remaining.inline_remaining => {
-            media_remaining.inline_remaining -= url.len();
-            Some(url.clone())
+        Ok(item) if item.url.len() <= media_remaining.inline_remaining => {
+            media_remaining.inline_remaining -= item.url.len();
+            Some(item.clone())
         }
         Ok(_) => {
             warn(
@@ -735,7 +1087,17 @@ fn cached_points(node: &Node, remaining: &mut usize) -> Option<Vec<String>> {
             point.child("v").map(Node::all_text).unwrap_or_default(),
         );
     }
-    let length = points.last_key_value().map(|(i, _)| i + 1).unwrap_or(0);
+    let used = points.last_key_value().map(|(i, _)| i + 1).unwrap_or(0);
+    // Preserve gaps at the trailing end of a sparse cache too.
+    let length = node
+        .desc("ptCount")
+        .and_then(|n| n.attr("val"))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .max(used);
+    if length > 100_000 {
+        return None;
+    }
     *remaining = remaining.checked_sub(length)?;
     Some(
         (0..length)
@@ -756,6 +1118,16 @@ fn chart_data_with_theme(
     points_remaining: &mut usize,
     theme: &Theme,
 ) -> Option<(ChartType, ChartData)> {
+    let mut points = |node: &Node, warnings: &mut Vec<String>| {
+        let Some(cache) = cached_points(node, points_remaining) else {
+            warn(
+                warnings,
+                "Chart point expansion budget exceeded; the original retains the complete chart.",
+            );
+            return None;
+        };
+        Some(cache)
+    };
     let plot = root.desc("plotArea")?;
     let charts: Vec<_> = plot
         .children
@@ -777,6 +1149,15 @@ fn chart_data_with_theme(
         warn(
             warnings,
             "3D or stacked chart layout is approximated as a basic 2D chart; the original retains exact chart orientation/grouping.",
+        );
+    }
+    if chart
+        .child("scatterStyle")
+        .is_some_and(|n| matches!(n.attr("val"), Some("smooth" | "smoothMarker")))
+    {
+        warn(
+            warnings,
+            "Smooth scatter segments are shown as straight lines. The original curve setting is preserved on export.",
         );
     }
     if plot.desc("logBase").is_some() {
@@ -810,7 +1191,25 @@ fn chart_data_with_theme(
         .filter(|n| n.name == "ser")
         .enumerate()
     {
-        let category = series.child("cat").or_else(|| series.child("xVal"));
+        let category = series.child("cat");
+        let x_values = if kind == ChartType::Scatter
+            && let Some(x) = series.child("xVal")
+        {
+            let raw = points(x, warnings)?;
+            let coordinates = raw
+                .into_iter()
+                .map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()))
+                .collect::<Vec<_>>();
+            if coordinates.iter().any(Option::is_none) {
+                warn(
+                    warnings,
+                    "Missing or nonnumeric scatter X coordinates are gaps. The original retains invalid values.",
+                );
+            }
+            Some(coordinates)
+        } else {
+            None
+        };
         if let Some(category) = category {
             let source = category.all_text();
             if category_source
@@ -819,7 +1218,7 @@ fn chart_data_with_theme(
             {
                 warn(
                     warnings,
-                    "Series with different category/X axes share the first imported label axis; the original retains per-series axes.",
+                    "Series with different category axes share the first imported label axis; the original retains per-series axes.",
                 );
             }
             category_source.get_or_insert(source);
@@ -827,11 +1226,11 @@ fn chart_data_with_theme(
         if labels.is_empty()
             && let Some(category) = category
         {
-            labels=cached_points(category,points_remaining).or_else(||{warn(warnings,"Chart point expansion budget exceeded; the original retains the complete chart.");None})?;
+            labels = points(category, warnings)?;
         }
         let value = series.child("val").or_else(|| series.child("yVal"));
         let raw = if let Some(value) = value {
-            cached_points(value,points_remaining).or_else(||{warn(warnings,"Chart point expansion budget exceeded; the original retains the complete chart.");None})?
+            points(value, warnings)?
         } else {
             Vec::new()
         };
@@ -848,36 +1247,36 @@ fn chart_data_with_theme(
                 }
             }
         }
-        if values.is_empty() {
-            warn(
-                warnings,
-                "Chart has no cached numeric data; external/embedded data bindings are not fully available in the current model.",
-            );
+        let name = match series.child("tx") {
+            Some(tx) if tx.child("strRef").is_some() => points(tx, warnings)?.into_iter().next(),
+            Some(tx) => tx
+                .desc("v")
+                .map(Node::all_text)
+                .or_else(|| Some(xml::text(tx, "t"))),
+            None => None,
         }
-        let name = series
-            .child("tx")
-            .map(|n| {
-                n.desc("v")
-                    .map(Node::all_text)
-                    .unwrap_or_else(|| xml::text(n, "t"))
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("Series {}", index + 1));
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Series {}", index + 1));
         datasets.push(Dataset {
+            x_values,
             name,
             values,
             color: series
-                .child("spPr")
-                .and_then(|p| fill(p, theme))
+                .child("marker")
+                .filter(|_| kind == ChartType::Scatter)
+                .and_then(|marker| marker.child("spPr"))
+                .and_then(|p| paint_fill(p, theme))
+                .or_else(|| series.child("spPr").and_then(|p| paint_fill(p, theme)))
                 .or_else(|| {
+                    let role = format!("accent{}", index % 6 + 1);
                     theme
                         .colors
-                        .get(&format!("accent{}", index % 6 + 1))
-                        .cloned()
+                        .contains_key(theme.mapping.target(&role))
+                        .then(|| role.into())
                 }),
         });
     }
-    if labels.is_empty() {
+    if kind != ChartType::Scatter && labels.is_empty() {
         let length = datasets.iter().map(|s| s.values.len()).max().unwrap_or(0);
         labels = (1..=length).map(|i| i.to_string()).collect();
     }
@@ -907,25 +1306,71 @@ fn chart_title(node: &Node) -> Option<String> {
     };
     (!text.is_empty()).then_some(text)
 }
+fn chart_labels(parent: &Node) -> ChartLabels {
+    fn style(n: &Node) -> ChartLabelStyle {
+        let flag = |key| n.child(key).map(|child| child.flag("val").unwrap_or(true));
+        let format = n.child("numFmt");
+        ChartLabelStyle {
+            delete: flag("delete"),
+            show_value: flag("showVal"),
+            show_percent: flag("showPercent"),
+            show_category: flag("showCatName"),
+            show_series: flag("showSerName"),
+            position: n
+                .child("dLblPos")
+                .and_then(|p| p.attr("val"))
+                .map(str::to_owned),
+            number_format: format.and_then(|p| p.attr("formatCode")).map(str::to_owned),
+            source_linked: format.and_then(|p| p.flag("sourceLinked")).unwrap_or(false),
+            separator: n.child("separator").map(Node::all_text),
+        }
+    }
+    let Some(labels) = parent.child("dLbls") else {
+        return ChartLabels::default();
+    };
+    let points = labels
+        .children
+        .iter()
+        .filter(|p| p.name == "dLbl")
+        .filter_map(|p| {
+            let index = p.child("idx")?.attr("val")?.parse::<u32>().ok()?;
+            Some((index, style(p)))
+        })
+        .collect();
+    ChartLabels {
+        defaults: style(labels),
+        points,
+    }
+}
+
 fn chart_presentation(root: &Node, chart: &Node, theme: &Theme) -> ChartPresentation {
     let container = root.desc("chart").unwrap_or(root);
     let text = root.child("txPr").and_then(|n| n.desc("defRPr"));
-    let labels = chart
-        .child("dLbls")
-        .or_else(|| chart.child("ser").and_then(|n| n.child("dLbls")));
-    let flag = |name| {
-        labels
-            .and_then(|n| n.child(name))
-            .and_then(|n| n.flag("val"))
-            .unwrap_or(false)
-    };
     let axis = |name: &str| {
-        let n = container.desc(name);
+        let n = if chart.name == "scatterChart" {
+            let id = chart
+                .children
+                .iter()
+                .filter(|n| n.name == "axId")
+                .nth(usize::from(name == "valAx"))
+                .and_then(|n| n.attr("val"));
+            container
+                .descendants("valAx")
+                .into_iter()
+                .find(|n| id.is_some() && n.child("axId").and_then(|v| v.attr("val")) == id)
+        } else {
+            container.desc(name)
+        };
         let grid = n.and_then(|n| n.child("majorGridlines"));
         let line = grid
             .and_then(|n| n.child("spPr"))
             .and_then(|n| n.child("ln"));
         ChartAxis {
+            reversed: n
+                .and_then(|n| n.child("scaling"))
+                .and_then(|s| s.child("orientation"))
+                .and_then(|v| v.attr("val"))
+                == Some("maxMin"),
             title: n.and_then(chart_title),
             minimum: n
                 .and_then(|n| n.child("scaling"))
@@ -947,13 +1392,22 @@ fn chart_presentation(root: &Node, chart: &Node, theme: &Theme) -> ChartPresenta
                 .and_then(|n| n.attr("formatCode"))
                 .map(str::to_owned),
             major_gridlines: grid.is_some(),
-            grid_color: line.and_then(|n| fill(n, theme)),
+            grid_color: line.and_then(|n| paint_fill(n, theme)),
             grid_width: line.and_then(|n| n.num("w")).map(|n| (n / EMU) as f32),
         }
     };
     let legend = container.child("legend");
     let mut point_colors = Vec::new();
+    let mut series_labels = Vec::new();
+    let mut value_formats = Vec::new();
     for series in chart.children.iter().filter(|n| n.name == "ser") {
+        series_labels.push(chart_labels(series));
+        let code = series
+            .child("val")
+            .or_else(|| series.child("yVal"))
+            .and_then(|values| values.desc("formatCode"))
+            .map(Node::all_text);
+        value_formats.push(code.into_iter().collect());
         let mut colors = Vec::new();
         for point in series.children.iter().filter(|n| n.name == "dPt") {
             if let Some(index) = point
@@ -963,7 +1417,7 @@ fn chart_presentation(root: &Node, chart: &Node, theme: &Theme) -> ChartPresenta
                 .map(|n| n as usize)
             {
                 colors.resize(colors.len().max(index + 1), None);
-                colors[index] = point.child("spPr").and_then(|n| fill(n, theme));
+                colors[index] = point.child("spPr").and_then(|n| paint_fill(n, theme));
             }
         }
         point_colors.push(colors);
@@ -976,21 +1430,17 @@ fn chart_presentation(root: &Node, chart: &Node, theme: &Theme) -> ChartPresenta
             .and_then(|n| n.attr("val"))
             .unwrap_or("b")
             .into(),
-        labels: ChartLabels {
-            show_value: flag("showVal"),
-            show_percent: flag("showPercent"),
-            show_category: flag("showCatName"),
-            show_series: flag("showSerName"),
-            position: labels
-                .and_then(|n| n.child("dLblPos"))
-                .and_then(|n| n.attr("val"))
-                .unwrap_or("")
-                .into(),
-            number_format: labels
-                .and_then(|n| n.child("numFmt"))
-                .and_then(|n| n.attr("formatCode"))
-                .map(str::to_owned),
-        },
+        labels: chart_labels(chart),
+        series_labels,
+        value_formats,
+        date1904: root
+            .child("date1904")
+            .and_then(|n| n.flag("val"))
+            .unwrap_or(false),
+        scatter_style: chart
+            .child("scatterStyle")
+            .and_then(|n| n.attr("val"))
+            .map(str::to_owned),
         category_axis: axis("catAx"),
         value_axis: axis("valAx"),
         font_family: text
@@ -1030,28 +1480,33 @@ fn chart_presentation(root: &Node, chart: &Node, theme: &Theme) -> ChartPresenta
             .map(|n| n as f32),
     }
 }
+struct ImportBudget {
+    media: MediaImporter,
+    points: usize,
+    workbook: u64,
+}
 struct Context<'a, 'b> {
     archive: &'a mut Archive<'b>,
-    rels: BTreeMap<String, Relationship>,
+    rels: &'a BTreeMap<String, Relationship>,
     theme: Theme,
-    layout: Option<Node>,
-    master: Option<Node>,
+    placeholders: Placeholders<'a>,
+    cascade: Option<TextCascade<'a>>,
+    presentation_theme: PresentationTheme,
     warnings: &'a mut Vec<String>,
     ids: BTreeMap<String, Uuid>,
-    media_remaining: &'a mut MediaImporter,
-    points_remaining: &'a mut usize,
+    budget: &'a mut ImportBudget,
 }
 impl Context<'_, '_> {
-    fn objects(&mut self, tree: &Node, matrix: Matrix) -> Vec<SlideElement> {
+    fn objects(&mut self, tree: &Node) -> Vec<SlideElement> {
         let mut elements = Vec::new();
         for node in &tree.children {
-            if let Some(element) = self.object(node, matrix) {
+            if let Some(element) = self.object(node) {
                 elements.push(element);
             }
         }
         elements
     }
-    fn object(&mut self, node: &Node, matrix: Matrix) -> Option<SlideElement> {
+    fn object(&mut self, node: &Node) -> Option<SlideElement> {
         if !matches!(
             node.name.as_str(),
             "sp" | "cxnSp" | "pic" | "graphicFrame" | "grpSp" | "AlternateContent"
@@ -1069,7 +1524,8 @@ impl Context<'_, '_> {
                 .map(|n| {
                     SlideElement::Group(ElementGroup {
                         id: Uuid::new_v4(),
-                        elements: self.objects(n, matrix),
+                        transform: None,
+                        elements: self.objects(n),
                     })
                 });
         }
@@ -1078,43 +1534,102 @@ impl Context<'_, '_> {
             self.ids.insert(source.into(), id);
         }
         if node.name == "grpSp" {
-            let transform = group_matrix(node, matrix);
+            let transform = transform(node).map(group_transform);
+            if let Some(t) = transform
+                && let Err(reason) = t.validate()
+            {
+                warn(self.warnings, format!("Omitted slide group {id}: {reason}"));
+                return None;
+            }
             return Some(SlideElement::Group(ElementGroup {
                 id,
-                elements: self.objects(node, transform),
+                transform,
+                elements: self.objects(node),
             }));
         }
-        let fallback = placeholder(node, self.layout.as_ref(), self.master.as_ref()).cloned();
-        let mut b = bounds(node, fallback.as_ref(), matrix, self.warnings);
+        let inheritance = self.placeholders.resolve(node);
+        let mut b = bounds(node, inheritance, self.warnings);
         if node.name == "pic" {
-            if let Some(video) = node.desc("videoFile").or_else(|| node.desc("media")) {
-                let relation = video
-                    .attr("r:link")
-                    .or_else(|| video.attr("r:embed"))
+            let blip = node.child("blipFill").and_then(|n| n.child("blip"));
+            let relation = blip
+                .and_then(|n| n.attr("r:embed").or_else(|| n.attr("r:link")))
+                .and_then(|id| self.rels.get(id))
+                .cloned();
+            let alpha_modifiers = picture_alpha(blip, &id, self.warnings);
+            let crop = node.desc("srcRect").map(|n| Crop {
+                left: n.attr("l").and_then(percentage).unwrap_or_default() as f32,
+                top: n.attr("t").and_then(percentage).unwrap_or_default() as f32,
+                right: n.attr("r").and_then(percentage).unwrap_or_default() as f32,
+                bottom: n.attr("b").and_then(percentage).unwrap_or_default() as f32,
+            });
+            // An embedded stream takes precedence over an external fallback.
+            let video = node.desc("videoFile");
+            let stream = node
+                .desc("media")
+                .filter(|_| node.desc("audioFile").is_none());
+            let resolve = |n: &Node| {
+                n.attr("r:embed")
+                    .or_else(|| n.attr("r:link"))
                     .and_then(|id| self.rels.get(id))
-                    .cloned();
-                let url = relation.and_then(|relation| {
-                    if relation.external && relation.kind.ends_with("/video")
-                        && (relation.target.starts_with("https://") || relation.target.starts_with("http://")) {
-                        warn(self.warnings, "External video link preserved without loading the resource.");
-                        Some(relation.target)
-                    } else {
-                        let url = media(self.archive, &relation, self.warnings, self.media_remaining)?;
-                        warn(self.warnings, "Embedded video media and geometry are preserved for export; the current editing canvas shows a video placeholder.");
-                        Some(url)
+            };
+            let embedded = stream
+                .and_then(resolve)
+                .filter(|r| !r.external && r.kind.ends_with("/media"));
+            let legacy = video
+                .and_then(resolve)
+                .filter(|r| r.kind.ends_with("/video"));
+            if video.is_some() || stream.is_some() {
+                let url = embedded.or(legacy).and_then(|r| {
+                    if r.external
+                        && (r.target.starts_with("https://") || r.target.starts_with("http://"))
+                    {
+                        return Some(r.target.clone());
                     }
+                    media(self.archive, r, self.warnings, &mut self.budget.media)
+                        .filter(|v| v.starts_with("data:video/"))
                 });
                 if let Some(url) = url {
+                    let poster = relation
+                        .as_ref()
+                        .filter(|r| r.kind.ends_with("/image"))
+                        .and_then(|r| media(self.archive, r, self.warnings, &mut self.budget.media))
+                        .filter(|v| v.starts_with("data:image/"));
+                    if blip
+                        .is_some_and(|b| b.attr("r:embed").is_some() || b.attr("r:link").is_some())
+                        && poster.is_none()
+                    {
+                        warn(
+                            self.warnings,
+                            format!(
+                                "Video {id} has an unavailable poster. The original retains the picture fill."
+                            ),
+                        );
+                    }
+                    warn(
+                        self.warnings,
+                        format!(
+                            "Video {id} is preserved for export. The editor shows a static poster or placeholder without playback."
+                        ),
+                    );
                     return Some(SlideElement::Video(SlideVideo {
                         id,
                         x: b.x,
                         y: b.y,
                         width: b.width,
                         height: b.height,
+                        rotation: b.rotation,
+                        flip: b.flip,
                         url,
+                        poster,
+                        crop,
+                        alpha_modifiers,
                         autoplay: false,
                     }));
                 }
+                warn(
+                    self.warnings,
+                    format!("Video {id} cannot be loaded. Only its poster can be retained."),
+                );
             }
             if node.desc("audioFile").is_some() {
                 warn(
@@ -1122,11 +1637,6 @@ impl Context<'_, '_> {
                     "Audio playback settings are not represented; the uploaded original retains the audio.",
                 );
             }
-            let relation = node
-                .desc("blip")
-                .and_then(|n| n.attr("r:embed").or_else(|| n.attr("r:link")))
-                .and_then(|id| self.rels.get(id))
-                .cloned();
             let Some(relation) = relation else {
                 warn(
                     self.warnings,
@@ -1134,24 +1644,25 @@ impl Context<'_, '_> {
                 );
                 return None;
             };
-            let url = media(self.archive, &relation, self.warnings, self.media_remaining)?;
-            let crop = node.desc("srcRect").map(|n| Crop {
-                left: (n.num("l").unwrap_or(0.0) / 100000.0) as f32,
-                top: (n.num("t").unwrap_or(0.0) / 100000.0) as f32,
-                right: (n.num("r").unwrap_or(0.0) / 100000.0) as f32,
-                bottom: (n.num("b").unwrap_or(0.0) / 100000.0) as f32,
-            });
+            let url = media(
+                self.archive,
+                &relation,
+                self.warnings,
+                &mut self.budget.media,
+            )?;
             let alt_text = node
                 .desc("cNvPr")
                 .and_then(|n| n.attr("descr").or_else(|| n.attr("name")))
                 .unwrap_or_default()
                 .into();
             return Some(SlideElement::Image(SlideImage {
+                alpha_modifiers,
                 id,
                 x: b.x,
                 y: b.y,
                 width: b.width,
                 height: b.height,
+                flip: b.flip,
                 rotation: b.rotation,
                 url,
                 alt_text,
@@ -1166,10 +1677,35 @@ impl Context<'_, '_> {
                 .cloned()
                 .filter(|chart| !chart.external)
                 && let Ok(root) = xml::part(self.archive, &chart.target)
-                && let Some((chart_type, data)) =
-                    chart_data_with_theme(&root, self.warnings, self.points_remaining, &self.theme)
+                && let Some((chart_type, mut data)) = chart_data_with_theme(
+                    &root,
+                    self.warnings,
+                    &mut self.budget.points,
+                    &self.theme,
+                )
             {
+                let workbook = chart_workbook::load(
+                    self.archive,
+                    &chart.target,
+                    &root,
+                    chart_type,
+                    &mut data,
+                    chart_workbook::Budget {
+                        bytes: &mut self.budget.workbook,
+                        points: &mut self.budget.points,
+                    },
+                    self.warnings,
+                );
+                if data.datasets.iter().any(|series| series.values.is_empty()) {
+                    warn(
+                        self.warnings,
+                        "Chart has no usable numeric range or cache. The original retains its data source.",
+                    );
+                }
                 return Some(SlideElement::Chart(SlideChart {
+                    workbook,
+                    rotation: b.rotation,
+                    flip: b.flip,
                     id,
                     x: b.x,
                     y: b.y,
@@ -1180,6 +1716,12 @@ impl Context<'_, '_> {
                 }));
             }
             if let Some(table) = node.desc("tbl") {
+                if !b.flip.is_none() {
+                    warn(
+                        self.warnings,
+                        "A mirrored table is approximated without the reflection.",
+                    );
+                }
                 if table.descendants("gridCol").len() > MAX_TABLE_AXIS
                     || table.children.iter().filter(|n| n.name == "tr").count() > MAX_TABLE_AXIS
                 {
@@ -1192,13 +1734,17 @@ impl Context<'_, '_> {
                 let columns: Vec<f32> = table
                     .descendants("gridCol")
                     .iter()
-                    .map(|n| (n.num("w").unwrap_or(EMU) / EMU).clamp(0., 10_000_000.) as f32)
+                    .map(|n| {
+                        (n.attr("w").and_then(coordinate).unwrap_or(EMU) / EMU)
+                            .clamp(0., 10_000_000.) as f32
+                    })
                     .collect();
                 let mut row_heights = Vec::new();
                 let mut cells = Vec::new();
                 for (ri, row) in table.children.iter().filter(|n| n.name == "tr").enumerate() {
                     row_heights.push(
-                        (row.num("h").unwrap_or(EMU * 20.0) / EMU).clamp(0., 10_000_000.) as f32,
+                        (row.attr("h").and_then(coordinate).unwrap_or(EMU * 20.0) / EMU)
+                            .clamp(0., 10_000_000.) as f32,
                     );
                     for (ci, cell) in row.children.iter().filter(|n| n.name == "tc").enumerate() {
                         if ci >= columns.len() {
@@ -1208,7 +1754,29 @@ impl Context<'_, '_> {
                             );
                             return None;
                         }
-                        if cell.flag("hMerge") == Some(true) || cell.flag("vMerge") == Some(true) {
+                        let Some(merge) = Merge::read(cell) else {
+                            warn(
+                                self.warnings,
+                                format!(
+                                    "Invalid DrawingML table span or merge flag at row {}, column {}; the entire table is omitted from editing.",
+                                    ri + 1,
+                                    ci + 1
+                                ),
+                            );
+                            return None;
+                        };
+                        if merge.horizontal || merge.vertical {
+                            if cell.descendants("t").iter().any(|n| !n.text.is_empty()) {
+                                warn(
+                                    self.warnings,
+                                    format!(
+                                        "DrawingML merge continuation at row {}, column {} contains text; the entire table is omitted from editing and retained in the original.",
+                                        ri + 1,
+                                        ci + 1
+                                    ),
+                                );
+                                return None;
+                            }
                             continue;
                         }
                         if cells.len() >= MAX_TABLE_CELLS {
@@ -1219,10 +1787,10 @@ impl Context<'_, '_> {
                             return None;
                         }
                         let props = cell.child("tcPr");
-                        let mut layout = text_layout(cell, None).unwrap();
+                        let mut layout = text_layout(cell, Inheritance::default());
                         let margin = |name: &str, default: f32| {
                             props
-                                .and_then(|n| n.num(name))
+                                .and_then(|n| coordinate32(n.attr(name)?))
                                 .map(|n| (n / EMU) as f32)
                                 .unwrap_or(default)
                         };
@@ -1236,27 +1804,40 @@ impl Context<'_, '_> {
                             _ => "top",
                         }
                         .into();
+                        let levels = text_levels(
+                            cell.child("txBody").and_then(|b| b.child("lstStyle")),
+                            &self.theme,
+                        );
+                        let content = runs(
+                            cell,
+                            Some((
+                                TextCascade::local(&self.presentation_theme, self.theme.mapping),
+                                None,
+                            )),
+                            &levels,
+                            &self.theme,
+                            &self.presentation_theme,
+                            self.rels,
+                            self.warnings,
+                        );
                         let edge = |name: &str| {
                             props
                                 .and_then(|n| n.child(name))
                                 .filter(|n| n.child("noFill").is_none())
                                 .map(|n| SlideBorder {
-                                    color: fill(n, &self.theme).unwrap_or_else(|| "#000000".into()),
+                                    color: paint_fill(n, &self.theme)
+                                        .unwrap_or_else(|| "#000000".into()),
                                     width: (n.num("w").unwrap_or(9525.) / EMU) as f32,
                                 })
                         };
-                        let content = runs(cell, None, &self.theme, &self.rels, self.warnings);
                         cells.push(SlideTableCell {
+                            text_levels: levels,
                             row: ri,
                             column: ci,
-                            row_span: cell.num("rowSpan").unwrap_or(1.).clamp(1., 1000.) as usize,
-                            column_span: cell
-                                .num("gridSpan")
-                                .unwrap_or(1.)
-                                .clamp(1., columns.len().max(1) as f64)
-                                as usize,
+                            row_span: merge.rows,
+                            column_span: merge.columns,
                             content,
-                            background_color: props.and_then(|n| fill(n, &self.theme)),
+                            background_color: props.and_then(|n| paint_fill(n, &self.theme)),
                             text_layout: layout,
                             borders: TableCellBorders {
                                 top: edge("lnT"),
@@ -1278,7 +1859,7 @@ impl Context<'_, '_> {
                     row_heights,
                     cells,
                 };
-                if let Err(error) = model.validate_grid() {
+                if let Err(error) = verify_table_merges(table, &model) {
                     warn(self.warnings, error);
                     return None;
                 }
@@ -1290,12 +1871,46 @@ impl Context<'_, '_> {
             );
             return None;
         }
-        let props = properties(node).or_else(|| fallback.as_ref().and_then(properties));
+        let props = inheritance.layers(node).find_map(properties);
+        let fill_props = inheritance.layers(node).filter_map(properties).find(|p| {
+            p.children.iter().any(|n| {
+                matches!(
+                    n.name.as_str(),
+                    "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
+                )
+            })
+        });
+        let line_props = inheritance
+            .layers(node)
+            .filter_map(properties)
+            .find(|p| p.child("ln").is_some());
+        let placeholder_type = inheritance
+            .layers(node)
+            .find_map(|n| marker(n)?.attr("type"))
+            .or_else(|| marker(node).map(|_| "obj"));
+        let placeholder = marker(node).and_then(|ph| {
+            let index = ph.attr("idx").unwrap_or("0").parse().ok()?;
+            (index != u32::MAX).then(|| syntra_doc_engine::slides::Placeholder {
+                index,
+                kind: placeholder_type.unwrap_or("obj").to_owned(),
+            })
+        });
+        let levels = text_levels(
+            node.child("txBody").and_then(|b| b.child("lstStyle")),
+            &self.theme,
+        );
         let content = runs(
             node,
-            fallback.as_ref(),
+            Some((
+                self.cascade.unwrap_or_else(|| {
+                    TextCascade::local(&self.presentation_theme, self.theme.mapping)
+                }),
+                placeholder.as_ref(),
+            )),
+            &levels,
             &self.theme,
-            &self.rels,
+            &self.presentation_theme,
+            self.rels,
             self.warnings,
         );
         if props.is_some_and(|p| {
@@ -1322,33 +1937,31 @@ impl Context<'_, '_> {
             || (!content.is_empty() && preset == Some("rect"));
         if text_box {
             use syntra_doc_engine::slides::TextBoxRole;
-            let placeholder_type = node
-                .desc("ph")
-                .and_then(|ph| ph.attr("type"))
-                .or_else(|| fallback.as_ref()?.desc("ph")?.attr("type"));
             let role = match placeholder_type {
                 Some("title" | "ctrTitle") => TextBoxRole::Title,
                 Some("body" | "subTitle" | "obj") => TextBoxRole::Body,
                 _ => TextBoxRole::Other,
             };
+            let layout = text_layout(node, inheritance);
             return Some(SlideElement::TextBox(TextBox {
+                text_levels: levels,
+                inherits_geometry: placeholder.is_some()
+                    && transform(node).is_none()
+                    && inheritance.layers(node).any(|n| transform(n).is_some()),
+                placeholder,
                 id,
                 role: Some(role),
                 x: b.x,
                 y: b.y,
                 width: b.width,
                 height: b.height,
+                flip: b.flip,
                 rotation: b.rotation,
                 content,
-                background_color: props.and_then(|p| fill(p, &self.theme)),
-                border: props.and_then(|p| border(p, &self.theme)),
-                padding: node
-                    .child("txBody")
-                    .and_then(|n| n.child("bodyPr"))
-                    .and_then(|n| n.num("lIns"))
-                    .map(|n| (n / EMU) as f32)
-                    .unwrap_or(8.0),
-                text_layout: text_layout(node, fallback.as_ref()),
+                background_color: fill_props.and_then(|p| paint_fill(p, &self.theme)),
+                border: line_props.and_then(|p| border(p, &self.theme)),
+                padding: layout.inset_left,
+                text_layout: Some(layout),
             }));
         }
         let adjustment = match preset {
@@ -1361,6 +1974,7 @@ impl Context<'_, '_> {
             let cx = b.x + b.width / 2.;
             let cy = b.y + b.height / 2.;
             std::mem::swap(&mut b.width, &mut b.height);
+            std::mem::swap(&mut b.flip.horizontal, &mut b.flip.vertical);
             b.x = cx - b.width / 2.;
             b.y = cy - b.height / 2.;
         }
@@ -1390,19 +2004,21 @@ impl Context<'_, '_> {
             y: b.y,
             width: b.width,
             height: b.height,
+            flip: b.flip,
             rotation: b.rotation,
             shape_type,
-            fill_color: props.and_then(|p| fill(p, &self.theme)).or_else(|| {
+            fill_color: props.and_then(|p| paint_fill(p, &self.theme)).or_else(|| {
                 node.child("style")
                     .and_then(|n| n.child("fillRef"))
-                    .and_then(|n| n.children.iter().find_map(|c| color(c, &self.theme)))
+                    .and_then(|n| n.children.iter().find_map(|c| paint(c, &self.theme)))
             }),
             border: props.and_then(|p| border(p, &self.theme)).or_else(|| {
                 node.child("style")
                     .and_then(|n| n.child("lnRef"))
-                    .and_then(|n| n.children.iter().find_map(|c| color(c, &self.theme)))
+                    .and_then(|n| n.children.iter().find_map(|c| paint(c, &self.theme)))
                     .map(|color| SlideBorder { color, width: 1.0 })
             }),
+            text_layout: (!content.is_empty()).then(|| text_layout(node, inheritance)),
             text: (!content.is_empty()).then_some(content),
         }))
     }
@@ -1493,6 +2109,63 @@ impl Timeline<'_> {
             end: self.conditions(t, "endCondLst"),
         }
     }
+    fn motion(
+        &mut self,
+        node: &Node,
+        path: Option<String>,
+        vectors: AnimationVectors,
+        rotation_center: Option<AnimationPoint>,
+    ) -> AnimationEffect {
+        let origin = match node.attr("origin") {
+            Some("layout") => MotionOrigin::Layout,
+            None | Some("parent") => MotionOrigin::Parent,
+            _ => {
+                self.loss(node, "Unknown motion origin");
+                MotionOrigin::Parent
+            }
+        };
+        let edit_mode = match node.attr("pathEditMode") {
+            None => None,
+            Some("fixed") => Some(MotionEditMode::Fixed),
+            Some("relative") => Some(MotionEditMode::Relative),
+            _ => {
+                self.loss(node, "Invalid motion pathEditMode");
+                None
+            }
+        };
+        let relative_angle = node.attr("rAng").and_then(|value| {
+            value
+                .parse()
+                .map_err(|_| self.loss(node, "Invalid motion rAng"))
+                .ok()
+        });
+        let mut motion = MotionPath {
+            path,
+            origin,
+            vectors,
+            rotation_center,
+            relative_angle,
+            edit_mode,
+            point_types: node.attr("ptsTypes").map(str::to_owned),
+        };
+        if motion.path.is_none() {
+            if origin == MotionOrigin::Parent {
+                self.loss(node, "Parent motion without a path. Export projects parent coordinates through all enclosing groups to slide layout offsets");
+            }
+            if vectors.to.is_some() && vectors.by.is_some() {
+                self.loss(
+                    node,
+                    "Motion has both to and by; generated paths use to instead of by",
+                );
+            }
+        } else if origin == MotionOrigin::Layout
+            && motion.path == super::animation::vector_line(vectors)
+        {
+            // A redundant line must not override subsequent vector edits.
+            motion.path = None;
+        }
+        AnimationEffect::Motion(motion)
+    }
     fn visit(&mut self, node: &Node, parent: Option<usize>) {
         let tag = node.name.as_str();
         if matches!(tag, "par" | "seq")
@@ -1521,9 +2194,23 @@ impl Timeline<'_> {
             } else if !matches!(ty, Some("tmRoot" | "mainSeq")) {
                 self.next += 1;
                 let timing = self.time(t);
+                let kind = match (tag, ty) {
+                    ("seq", Some("interactiveSeq")) => {
+                        if depth != 0 || parent.is_some() || timing.start.is_empty() {
+                            self.loss(t, "Unusable interactive sequence or missing trigger");
+                            return;
+                        }
+                        TimingGroupKind::Interactive {
+                            restart: t.attr("restart").map(str::to_owned),
+                            event_filter: t.attr("evtFilter").map(str::to_owned),
+                        }
+                    }
+                    ("seq", _) => TimingGroupKind::Sequence,
+                    _ => TimingGroupKind::Parallel,
+                };
                 self.path.push(TimingGroup {
                     index: self.next,
-                    sequential: tag == "seq",
+                    kind,
                     timing,
                 });
             }
@@ -1554,7 +2241,7 @@ impl Timeline<'_> {
                     "animMotion" | "animScale" => {
                         let mut point = |key| {
                             let v = node.child(key)?;
-                            let coordinate = |name| v.attr(name)?.parse::<i32>().ok();
+                            let coordinate = |name| percent_units(v.attr(name)?);
                             match (coordinate("x"), coordinate("y")) {
                                 (Some(x), Some(y)) => Some(AnimationPoint { x, y }),
                                 _ => {
@@ -1595,20 +2282,7 @@ impl Timeline<'_> {
                                 zoom_contents,
                             }
                         } else {
-                            let origin = match node.attr("origin") {
-                                Some("layout") => MotionOrigin::Layout,
-                                None | Some("parent") => MotionOrigin::Parent,
-                                _ => {
-                                    self.loss(node, "Unknown motion origin");
-                                    MotionOrigin::Parent
-                                }
-                            };
-                            AnimationEffect::Motion {
-                                path,
-                                origin,
-                                vectors,
-                                rotation_center,
-                            }
+                            self.motion(node, path, vectors, rotation_center)
                         }
                     }
                     "set" => match node
@@ -1673,14 +2347,21 @@ impl Timeline<'_> {
         }
     }
 }
+#[path = "pptx_background_import.rs"]
+mod background_import;
+use background_import::read_background;
+
 pub(super) fn import(
     archive: &mut Archive<'_>,
-    paths: &[String],
+    presentation: &Node,
+    links: &xml::Links,
+    paths: &[(u32, String)],
     title: String,
+    sections: Vec<SlideSection>,
 ) -> Result<Presentation, String> {
-    let presentation = xml::part(archive, "ppt/presentation.xml")?;
     let mut result = Presentation::new(title);
     result.slides.clear();
+    result.sections = sections;
     if let Some(size) = presentation.child("sldSz") {
         result.metadata.slide_width = (size.num("cx").unwrap_or(18288000.0) / EMU) as f32;
         result.metadata.slide_height = (size.num("cy").unwrap_or(10287000.0) / EMU) as f32;
@@ -1691,217 +2372,67 @@ pub(super) fn import(
     {
         return Err("Unsupported presentation page dimensions".into());
     }
-    let mut used_themes = BTreeSet::new();
     result.metadata.pptx_import_revision = 3;
-    let mut media_remaining =
-        MediaImporter::new(result.metadata.slide_width, result.metadata.slide_height);
-    let mut points_remaining = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200;
-    for (page, path) in paths.iter().enumerate() {
+    let mut budget = ImportBudget {
+        media: MediaImporter::new(result.metadata.slide_width, result.metadata.slide_height),
+        workbook: crate::ooxml::MAX_TOTAL_BYTES,
+        points: syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200,
+    };
+    let mut templates =
+        templates::Templates::read(archive, presentation, links, &mut result, &mut budget)?;
+    for (page, (slide_id, path)) in paths.iter().enumerate() {
         let root = xml::part(archive, path)?;
+        if root.name != "sld" {
+            return Err(format!("Expected a slide at {path}"));
+        }
         let rels = xml::relationships(archive, path)?;
-        let layout_part = rels
-            .values()
-            .find(|r| r.kind.ends_with("/slideLayout") && !r.external)
-            .map(|r| r.target.clone());
-        let layout = layout_part
-            .as_deref()
-            .map(|p| xml::optional(archive, p))
-            .transpose()?
-            .flatten();
-        let layout_rels = layout_part
-            .as_deref()
-            .map(|p| xml::relationships(archive, p))
-            .transpose()?
-            .unwrap_or_default();
-        let master_part = layout_rels
-            .values()
-            .find(|r| r.kind.ends_with("/slideMaster") && !r.external)
-            .map(|r| r.target.clone());
-        let master = master_part
-            .as_deref()
-            .map(|p| xml::optional(archive, p))
-            .transpose()?
-            .flatten();
-        let master_rels = master_part
-            .as_deref()
-            .map(|p| xml::relationships(archive, p))
-            .transpose()?
-            .unwrap_or_default();
-        let theme_part = master_rels
-            .values()
-            .chain(rels.values())
-            .find(|r| r.kind.ends_with("/theme") && !r.external)
-            .map(|r| r.target.clone());
-        let theme_node = theme_part
-            .as_deref()
-            .map(|p| xml::optional(archive, p))
-            .transpose()?
-            .flatten();
-        let mut theme = theme(theme_node.as_ref());
-        apply_color_map(&mut theme, master.as_ref().and_then(|n| n.child("clrMap")));
-        apply_color_map(
-            &mut theme,
-            layout.as_ref().and_then(|n| n.desc("overrideClrMapping")),
-        );
-        apply_color_map(&mut theme, root.desc("overrideClrMapping"));
-        if let Some(path) = &theme_part {
-            used_themes.insert(path.clone());
-        }
-        result.theme.heading_font = theme.major.clone();
-        result.theme.body_font = theme.minor.clone();
-        result.theme.accent_colors = (1..=6)
-            .filter_map(|i| theme.colors.get(&format!("accent{i}")).cloned())
-            .collect();
-        let mut slide = Slide::new(
-            match layout
-                .as_ref()
-                .and_then(|n| n.attr("type"))
-                .unwrap_or("blank")
-            {
-                "title" => SlideLayout::TitleSlide,
-                "obj" | "tx" => SlideLayout::TitleAndContent,
-                "twoObj" | "twoColTx" => SlideLayout::TwoColumn,
-                "secHead" => SlideLayout::SectionHeader,
-                "titleOnly" => SlideLayout::TitleOnly,
-                _ => SlideLayout::Blank,
-            },
-        );
-        let (background, background_rels) =
-            if let Some(bg) = root.desc("cSld").and_then(|n| n.child("bg")) {
-                (Some(bg), &rels)
-            } else if let Some(bg) = layout.as_ref().and_then(|n| n.desc("bg")) {
-                (Some(bg), &layout_rels)
-            } else {
-                (master.as_ref().and_then(|n| n.desc("bg")), &master_rels)
-            };
-        let themed_background = background.and_then(|n| theme_background(n, &theme));
-        let background_theme = themed_background
-            .as_ref()
-            .map(|(_, theme)| theme)
-            .unwrap_or(&theme);
-        let background = themed_background
-            .as_ref()
-            .map(|(node, _)| node)
-            .or(background);
-        let theme_background_rels = if themed_background.is_some() {
-            theme_part
-                .as_deref()
-                .map(|part| xml::relationships(archive, part))
-                .transpose()?
-                .unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        };
-        let background_rels = if themed_background.is_some() {
-            &theme_background_rels
-        } else {
-            background_rels
-        };
-        if let Some(background) = background {
-            if let Some(blip) = background.desc("blip") {
-                if let Some(relation) = blip
-                    .attr("r:embed")
-                    .or_else(|| blip.attr("r:link"))
-                    .and_then(|id| background_rels.get(id))
-                {
-                    if let Some(url) = media(
-                        archive,
-                        relation,
-                        &mut result.metadata.import_warnings,
-                        &mut media_remaining,
-                    ) {
-                        slide.background = Background::Image(url);
-                    }
-                } else {
-                    warn(
-                        &mut result.metadata.import_warnings,
-                        "Background image relationship is missing; the original retains the image.",
-                    );
-                }
-                if background.desc("srcRect").is_some() {
-                    warn(
-                        &mut result.metadata.import_warnings,
-                        "Background image crop/tiling is approximated as a stretched image; original retains its exact fill.",
-                    );
-                }
-            }
-            if let Some(value) = background
-                .desc("solidFill")
-                .and_then(|n| color(n, background_theme))
-            {
-                slide.background = Background::Solid(value);
-            } else if let Some(gradient) = background.desc("gradFill") {
-                let stops: Vec<_> = gradient
-                    .descendants("gs")
-                    .iter()
-                    .filter_map(|n| n.children.iter().find_map(|c| color(c, background_theme)))
-                    .collect();
-                if let (Some(first), Some(last)) = (stops.first(), stops.last()) {
-                    slide.background = Background::Gradient(
-                        first.clone(),
-                        last.clone(),
-                        ((gradient
-                            .desc("lin")
-                            .and_then(|n| n.num("ang"))
-                            .unwrap_or(0.0)
-                            / 60000.0)
-                            .rem_euclid(360.0)) as f32,
-                    );
-                }
-            }
-        }
-        let mut inherited_elements = Vec::new();
-        if root.flag("showMasterSp") != Some(false) {
-            for (kind, (inherited, inherited_rels)) in [
-                (master.as_ref(), &master_rels),
-                (layout.as_ref(), &layout_rels),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if kind == 0
-                    && layout
-                        .as_ref()
-                        .is_some_and(|n| n.flag("showMasterSp") == Some(false))
-                {
-                    continue;
-                }
-                if let Some(tree) = inherited.and_then(|n| n.desc("spTree")) {
-                    let mut inherited_context = Context {
-                        archive,
-                        rels: inherited_rels.clone(),
-                        theme: theme.clone(),
-                        layout: None,
-                        master: None,
-                        warnings: &mut result.metadata.import_warnings,
-                        ids: BTreeMap::new(),
-                        media_remaining: &mut media_remaining,
-                        points_remaining: &mut points_remaining,
-                    };
-                    for node in tree.children.iter().filter(|n| n.desc("ph").is_none()) {
-                        if let Some(element) = inherited_context.object(node, Matrix::default()) {
-                            inherited_elements.push(element);
-                        }
-                    }
-                }
-            }
-        }
+        let templates::Layers {
+            layout_id,
+            layout,
+            master,
+            mut theme,
+            theme_part,
+        } = templates.layers(archive, &rels, &mut result, &mut budget)?;
+        let color_map = read_override(&root)?;
+        let linked = layout_id.and_then(|id| {
+            result
+                .masters
+                .iter()
+                .find_map(|m| Some((m, m.layouts.iter().find(|l| l.id == id)?)))
+        });
+        theme.mapping =
+            linked.map_or_else(|| color_map.standalone(), |(m, l)| m.colors(l, color_map));
+        let mut slide = Slide::new(SlideLayout::from_pptx(
+            layout.and_then(|n| n.attr("type")).unwrap_or("blank"),
+        ));
+        slide.color_map = color_map;
+        slide.layout_id = layout_id;
+        slide.pptx_id = Some(*slide_id);
+        slide.background = read_background(
+            archive,
+            &root,
+            &rels,
+            &theme,
+            theme_part.as_deref(),
+            &mut result.metadata.import_warnings,
+            &mut budget.media,
+        )?;
+        slide.hide_master_shapes = root.flag("showMasterSp") == Some(false);
         let tree = root
             .desc("spTree")
             .ok_or("Presentation slide has no shape tree")?;
         let mut context = Context {
             archive,
-            rels: rels.clone(),
+            rels: &rels,
+            presentation_theme: theme.presentation(),
             theme,
-            layout,
-            master,
+            cascade: linked.map(|(m, l)| TextCascade::new(m, l, &result.theme, color_map)),
+            placeholders: Placeholders::new(layout, master),
             warnings: &mut result.metadata.import_warnings,
             ids: BTreeMap::new(),
-            media_remaining: &mut media_remaining,
-            points_remaining: &mut points_remaining,
+            budget: &mut budget,
         };
-        inherited_elements.extend(context.objects(tree, Matrix::default()));
-        slide.elements = inherited_elements;
+        slide.elements = context.objects(tree);
         if let Some(timing) = root.desc("timing") {
             warn(
                 context.warnings,
@@ -1924,61 +2455,24 @@ pub(super) fn import(
                 );
             }
         }
-        if let Some(transition) = root.child("transition") {
-            let effect = transition
-                .children
-                .first()
-                .map(|n| n.name.as_str())
-                .unwrap_or("none");
-            let kind = match effect {
-                "fade" => TransitionType::Fade,
-                "push" | "cover" | "pull" => TransitionType::Push,
-                "zoom" => TransitionType::Zoom,
-                "dissolve" => TransitionType::Dissolve,
-                "flip" => TransitionType::Flip,
-                "wipe" => TransitionType::Slide,
-                _ => {
-                    warn(
-                        context.warnings,
-                        format!("Unsupported slide transition {effect}; the original retains it."),
-                    );
-                    TransitionType::None
-                }
-            };
-            let duration = transition
-                .num("dur")
-                .unwrap_or_else(|| match transition.attr("spd") {
-                    Some("slow") => 1000.0,
-                    Some("fast") => 200.0,
-                    _ => 500.0,
-                });
-            slide.transition = Some(Transition {
-                transition_type: kind,
-                duration_ms: duration.clamp(0.0, u32::MAX as f64) as u32,
-            });
-            if transition.attr("advTm").is_some() {
-                warn(
-                    context.warnings,
-                    "Automatic slide-advance timing is not represented by the current transition model; the original retains it.",
-                );
+        slide.transition = super::transition::read(&root, context.warnings, |rid, warnings| {
+            let rel = rels.get(rid)?;
+            if !matches!(
+                rel.kind.as_str(),
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio"
+                    | "http://purl.oclc.org/ooxml/officeDocument/relationships/audio"
+            ) || !rel.target.to_ascii_lowercase().ends_with(".wav")
+            {
+                return None;
             }
-        }
+            media(context.archive, rel, warnings, &mut context.budget.media)
+        });
         if let Some(notes) = rels
             .values()
             .find(|r| r.kind.ends_with("/notesSlide") && !r.external)
             && let Some(notes) = xml::optional(context.archive, &notes.target)?
         {
-            slide.notes = notes
-                .descendants("sp")
-                .into_iter()
-                .filter(|n| {
-                    !n.desc("ph").is_some_and(|p| {
-                        matches!(p.attr("type"), Some("sldNum" | "dt" | "hdr" | "ftr"))
-                    })
-                })
-                .map(|n| xml::text(n, "t"))
-                .collect::<Vec<_>>()
-                .join("\n");
+            slide.notes = super::notes::read(&notes);
         }
         if !root.descendants("oleObj").is_empty() || !root.descendants("custDataLst").is_empty() {
             warn(
@@ -1988,13 +2482,7 @@ pub(super) fn import(
         }
         result.slides.push(slide);
     }
-    if used_themes.len() > 1 {
-        warn(
-            &mut result.metadata.import_warnings,
-            "Multiple slide master themes are flattened to explicit imported colors/fonts; theme switching may differ from the original.",
-        );
-    }
-    xml::model_budget(&result)?;
+    result.pptx_slide_ids()?;
     Ok(result)
 }
 

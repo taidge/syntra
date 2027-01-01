@@ -86,7 +86,6 @@ test.describe('Documents API @api', () => {
         id: randomUUID(),
         runs: [{ text: 'Hello World' }],
         alignment: 'Left',
-        indent_level: 0,
         spacing: { before: 0, after: 8, line_height: 1.15 },
       }],
     };

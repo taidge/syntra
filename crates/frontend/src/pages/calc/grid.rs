@@ -3,6 +3,7 @@ use super::{CellKey, CellStyle, HashMap};
 use serde_json::Value;
 use std::collections::{HashSet, hash_map::Entry};
 use std::rc::Rc;
+use syntra_doc_engine::calc::ArrayFormula;
 use uuid::Uuid;
 
 type Point = (u32, u32);
@@ -15,14 +16,41 @@ pub(super) struct Grid<T> {
 struct Partition<T> {
     values: HashMap<Point, T>,
     references: HashMap<String, HashSet<Point>>,
+    arrays: HashMap<Point, ArrayFormula>,
 }
 pub(super) trait GridValue: Default + Clone {
+    fn array_anchor(&self) -> Option<ArrayFormula> {
+        None
+    }
     fn targets(&self) -> Vec<String> {
         Vec::new()
     }
 }
 impl GridValue for CellStyle {}
-impl GridValue for Rc<Value> {}
+impl GridValue for Rc<Value> {
+    fn array_anchor(&self) -> Option<ArrayFormula> {
+        use serde::Deserialize;
+        let array = self.get("array")?;
+        array.get("anchor")?;
+        ArrayFormula::deserialize(array).ok()
+    }
+}
+impl Grid<Rc<Value>> {
+    pub fn arrays(
+        &self,
+        i: usize,
+    ) -> impl Iterator<Item = (syntra_doc_engine::CellRef, ArrayFormula)> + '_ {
+        self.order
+            .get(i)
+            .and_then(|id| self.sheets.get(id))
+            .into_iter()
+            .flat_map(|s| {
+                s.arrays
+                    .iter()
+                    .map(|(&(r, c), &a)| (syntra_doc_engine::CellRef::new(r, c), a))
+            })
+    }
+}
 impl GridValue for String {
     fn targets(&self) -> Vec<String> {
         if self.starts_with('=') {
@@ -36,6 +64,7 @@ impl GridValue for String {
 impl<T: GridValue> Partition<T> {
     fn remove(&mut self, p: Point) -> Option<T> {
         let old = self.values.remove(&p)?;
+        self.arrays.remove(&p);
         for target in old.targets() {
             if let Some(points) = self.references.get_mut(&target) {
                 points.remove(&p);
@@ -71,6 +100,9 @@ impl<T: GridValue> Grid<T> {
     pub fn insert(&mut self, (i, r, c): CellKey, v: T) -> Option<T> {
         let sheet = self.sheet_mut(i);
         let old = sheet.remove((r, c));
+        if let Some(a) = v.array_anchor() {
+            sheet.arrays.insert((r, c), a);
+        }
         for target in v.targets() {
             sheet.references.entry(target).or_default().insert((r, c));
         }
@@ -122,6 +154,13 @@ impl<T: GridValue> Grid<T> {
             })
             .collect();
         sheet.values.extend(moved);
+        if !sheet.arrays.is_empty() {
+            sheet.arrays = sheet
+                .arrays
+                .drain()
+                .filter_map(|(p, a)| Some((f(p)?, a)))
+                .collect();
+        }
         sheet.references.retain(|_, points| {
             *points = points.drain().filter_map(&f).collect();
             !points.is_empty()
@@ -205,6 +244,8 @@ impl<T: GridValue> std::ops::Index<&CellKey> for Grid<T> {
 #[derive(Default, Clone, PartialEq, Debug)]
 pub(super) struct Drawings {
     pub geometry: Value,
+    pub chart_sheets: HashSet<Uuid>,
+    pub chart_scopes: HashSet<Uuid>,
     pub payloads: HashMap<(Uuid, &'static str), Rc<Value>>,
 }
 const MEDIA: [(&str, &str); 2] = [("images", "data_url"), ("charts", "cached_data")];
@@ -251,7 +292,31 @@ impl Drawings {
                 }
             }
         }
-        Self { geometry, payloads }
+        let mut chart_sheets = HashSet::new();
+        let mut chart_scopes = HashSet::new();
+        for binding in geometry["charts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|c| c["source"]["Series"].as_array().into_iter().flatten())
+            .flat_map(|s| ["name", "labels", "values"].map(|k| &s[k]))
+        {
+            if let Some(id) = binding["sheet_id"].as_str().and_then(|v| v.parse().ok()) {
+                chart_sheets.insert(id);
+            }
+            if let Some(id) = binding["scope_sheet_id"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+            {
+                chart_scopes.insert(id);
+            }
+        }
+        Self {
+            geometry,
+            payloads,
+            chart_sheets,
+            chart_scopes,
+        }
     }
     // Duplication generates new drawing IDs in the same order. Re-key the
     // small payload map without copying either image bytes or chart caches.
@@ -332,12 +397,114 @@ impl ValidationRules {
     }
 }
 
+// Axis edits preserve record order and sheet IDs. History needs only the
+// records referencing the edited sheet, even for interleaved references.
+#[derive(Clone, PartialEq, Debug)]
+struct AxisRecords {
+    rows: Rc<Vec<Rc<Value>>>,
+    positions: Rc<HashMap<Uuid, Vec<usize>>>,
+    names: Rc<HashMap<(Option<Uuid>, String), usize>>,
+}
+
+impl AxisRecords {
+    fn new(key: &str, values: Vec<Value>) -> Self {
+        let mut positions: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        let mut names = HashMap::new();
+        for (i, row) in values.iter().enumerate() {
+            let mut add = |id| {
+                let indexes = positions.entry(id).or_default();
+                if indexes.last() != Some(&i) {
+                    indexes.push(i);
+                }
+            };
+            let id = |field: &str| row[field].as_str().and_then(|s| s.parse::<Uuid>().ok());
+            if key == "named_ranges" {
+                if let Some(name) = row["name"].as_str() {
+                    names.insert((id("scope_sheet_id"), name.to_lowercase()), i);
+                }
+                if let Some(target) = id("sheet_id") {
+                    add(target);
+                } else if let Ok(range) =
+                    <syntra_doc_engine::calc::NamedRange as serde::Deserialize>::deserialize(row)
+                {
+                    range.target_sheets().for_each(add);
+                }
+            } else {
+                for target in ["source_sheet_id", "target_sheet_id"]
+                    .into_iter()
+                    .filter_map(id)
+                {
+                    add(target);
+                }
+            }
+        }
+        Self {
+            positions: Rc::new(positions),
+            names: Rc::new(names),
+            rows: Rc::new(values.into_iter().map(Rc::new).collect()),
+        }
+    }
+
+    fn patch(&mut self, id: Uuid, values: Vec<Value>) {
+        let indexes = &self.positions[&id];
+        assert_eq!(
+            indexes.len(),
+            values.len(),
+            "axis edit changed record count"
+        );
+        for (&i, value) in indexes.iter().zip(values) {
+            if *self.rows[i] != value {
+                Rc::make_mut(&mut self.rows)[i] = Rc::new(value);
+            }
+        }
+    }
+}
+
+#[test]
+fn axis_records_patch_only_matching_pivots_in_original_order() {
+    use serde_json::json;
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let book = json!({
+        "sheets":[{"id":a,"name":"A","cells":[]},{"id":b,"name":"B","cells":[]}],
+        "pivot_tables":[
+            {"source_sheet_id":a,"target_sheet_id":b,"name":"source"},
+            {"source_sheet_id":b,"target_sheet_id":b,"name":"unrelated"},
+            {"source_sheet_id":b,"target_sheet_id":a,"name":"target"},
+            {"source_sheet_id":a,"target_sheet_id":a,"name":"both"}
+        ]
+    });
+    let mut native = Native::from_doc(book.clone());
+    let saved = native.clone();
+    native.unpack(Some(0));
+    let rows = native.layout["pivot_tables"].as_array_mut().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["source", "target", "both"]
+    );
+    rows[1]["target"] = json!({"row": 5, "col": 1});
+    native.pack(Some(0));
+    for index in [0, 1, 3] {
+        assert!(std::ptr::eq(
+            native.reference("pivot_tables", index),
+            saved.reference("pivot_tables", index)
+        ));
+    }
+    let mut expected = book["pivot_tables"].clone();
+    expected[2]["target"] = json!({"row": 5, "col": 1});
+    assert_eq!(native.into_document()["pivot_tables"], expected);
+    assert_eq!(saved.into_document()["pivot_tables"], book["pivot_tables"]);
+}
+
 // Native payloads are immutable across snapshots. A row edit detaches only
 // the affected coordinate map. Rewriting a formula detaches one payload.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(super) struct Native {
     pub layout: Value,
     root: HashMap<String, Rc<Value>>,
+    references: HashMap<&'static str, AxisRecords>,
     fields: HashMap<Uuid, Rc<Value>>,
     rules: HashMap<Uuid, Rc<ValidationRules>>,
     pub drawings: HashMap<Uuid, Rc<Drawings>>,
@@ -356,40 +523,86 @@ impl Native {
             .map(Rc::as_ref)
             .or_else(|| self.layout.get(key))
     }
+    pub fn chart_name(
+        &self,
+        scope: Option<Uuid>,
+        name: &str,
+    ) -> Option<syntra_doc_engine::calc::NamedRange> {
+        let records = self.references.get("named_ranges")?;
+        let i = *records.names.get(&(scope, name.to_lowercase()))?;
+        serde::Deserialize::deserialize(records.rows[i].as_ref()).ok()
+    }
+
+    pub fn named_ranges(&self) -> Vec<syntra_doc_engine::calc::NamedRange> {
+        self.references
+            .get("named_ranges")
+            .into_iter()
+            .flat_map(|group| group.rows.iter())
+            .filter_map(|row| serde::Deserialize::deserialize(row.as_ref()).ok())
+            .collect()
+    }
+
     pub fn metadata(&self) -> Value {
         let mut fields: serde_json::Map<_, _> = self
             .root
             .iter()
             .map(|(k, v)| (k.clone(), (**v).clone()))
             .collect();
+        for (&key, group) in &self.references {
+            fields.insert(
+                key.into(),
+                Value::Array(group.rows.iter().map(|v| (**v).clone()).collect()),
+            );
+        }
         if let Some(stamp) = self.layout.get("collaboration_structure") {
             fields.insert("collaboration_structure".into(), stamp.clone());
         }
         Value::Object(fields)
     }
-    fn axis_keys(&self, si: usize) -> Vec<&'static str> {
-        let id = &self["sheets"][si]["id"];
-        let mut keys = Vec::new();
-        if self["named_ranges"]
-            .as_array()
-            .is_some_and(|ranges| ranges.iter().any(|r| r.get("sheet_id") == Some(id)))
-        {
-            keys.push("named_ranges");
-        }
-        if self["pivot_tables"].as_array().is_some_and(|pivots| {
-            pivots.iter().any(|p| {
-                p.get("source_sheet_id") == Some(id) || p.get("target_sheet_id") == Some(id)
-            })
-        }) {
-            keys.push("pivot_tables");
-        }
-        keys
+    #[cfg(test)]
+    pub fn reference(&self, key: &str, index: usize) -> &Value {
+        &self.references[key].rows[index]
     }
+
+    pub fn grid_only(&self, si: usize) -> bool {
+        self.drawing(si).is_none()
+            && !self
+                .references
+                .values()
+                .any(|group| group.positions.contains_key(&self.records.ids()[si]))
+            && self.rules.values().all(|rules| rules.values.is_empty())
+            && self.fields(si).as_object().is_some_and(|fields| {
+                fields.iter().all(|(key, value)| match key.as_str() {
+                    "frozen_rows" | "frozen_cols" => value.as_u64() == Some(0),
+                    "column_widths" | "row_heights" => {
+                        value.as_object().is_some_and(|v| v.is_empty())
+                    }
+                    "merged_cells" | "charts" | "images" | "conditional_formats" => {
+                        value.as_array().is_some_and(Vec::is_empty)
+                    }
+                    "default_column_width" | "default_row_height" => true,
+                    _ => false,
+                })
+            })
+    }
+
     pub fn axis_metadata(&self, si: usize) -> Value {
+        let id = self.records.ids()[si];
         Value::Object(
-            self.axis_keys(si)
-                .into_iter()
-                .map(|k| (k.into(), self[k].clone()))
+            self.references
+                .iter()
+                .filter_map(|(&key, group)| {
+                    let positions = group.positions.get(&id)?;
+                    Some((
+                        key.into(),
+                        Value::Array(
+                            positions
+                                .iter()
+                                .map(|&i| (*group.rows[i]).clone())
+                                .collect(),
+                        ),
+                    ))
+                })
                 .collect(),
         )
     }
@@ -400,24 +613,31 @@ impl Native {
             return false;
         };
         let mut seen = HashSet::new();
-        sheets.iter().all(|sheet| {
-            let Some(cells) = sheet["cells"].as_array() else {
-                return false;
-            };
-            seen.clear();
-            cells.iter().all(|pair| {
-                let Some([point, cell]) = pair.as_array().map(Vec::as_slice) else {
+        !sheets.is_empty()
+            && sheets.iter().all(|sheet| {
+                let Some(cells) = sheet["cells"].as_array() else {
                     return false;
                 };
-                let (Some(row), Some(col)) = (point["row"].as_u64(), point["col"].as_u64()) else {
-                    return false;
-                };
-                cell.is_object()
-                    && row < u64::from(super::NUM_ROWS)
-                    && col < u64::from(super::NUM_COLS)
-                    && seen.insert((row, col))
+                seen.clear();
+                cells.iter().all(|pair| {
+                    let Some([point, cell]) = pair.as_array().map(Vec::as_slice) else {
+                        return false;
+                    };
+                    let (Some(row), Some(col)) = (point["row"].as_u64(), point["col"].as_u64())
+                    else {
+                        return false;
+                    };
+                    cell.is_object()
+                        && (cell.get("text_runs").is_none()
+                            || <syntra_doc_engine::calc::Cell as serde::Deserialize>::deserialize(
+                                cell,
+                            )
+                            .is_ok_and(|c| c.valid_text_runs()))
+                        && row < u64::from(super::NUM_ROWS)
+                        && col < u64::from(super::NUM_COLS)
+                        && seen.insert((row, col))
+                })
             })
-        })
     }
     pub fn split(mut layout: Value, ids: Vec<Uuid>) -> Self {
         let mut records = Grid::with_ids(ids);
@@ -464,6 +684,21 @@ impl Native {
                     layout.insert(key.into(), value);
                 }
             }
+            for key in ["named_ranges", "pivot_tables"] {
+                if root.get(key).is_some_and(Value::is_array) {
+                    let Some(Value::Array(rows)) = root.remove(key) else {
+                        unreachable!()
+                    };
+                    if let Some(si) = only {
+                        self.references
+                            .get_mut(key)
+                            .expect("indexed axis records")
+                            .patch(self.records.ids()[si], rows);
+                    } else {
+                        self.references.insert(key, AxisRecords::new(key, rows));
+                    }
+                }
+            }
             self.root
                 .extend(root.into_iter().map(|(k, v)| (k, Rc::new(v))));
         }
@@ -493,6 +728,16 @@ impl Native {
                 }
             }
             self.fields.insert(id, Rc::new(Value::Object(fields)));
+        }
+    }
+
+    pub fn visibility(&self, si: usize) -> syntra_doc_engine::calc::SheetVisibility {
+        use syntra_doc_engine::calc::SheetVisibility;
+        match self.fields(si).get("visibility") {
+            None => SheetVisibility::Visible,
+            Some(value) => {
+                serde::Deserialize::deserialize(value).unwrap_or(SheetVisibility::VeryHidden)
+            }
         }
     }
 
@@ -546,12 +791,17 @@ impl Native {
     }
     pub fn unpack(&mut self, only: Option<usize>) {
         if let Some(si) = only {
-            for key in self.axis_keys(si) {
-                if let Some(value) = self.root.remove(key) {
-                    self.layout[key] = Rc::unwrap_or_clone(value);
-                }
+            if let Value::Object(records) = self.axis_metadata(si) {
+                self.layout.as_object_mut().unwrap().extend(records);
             }
         } else if let Some(layout) = self.layout.as_object_mut() {
+            for (key, group) in self.references.drain() {
+                let values = Rc::unwrap_or_clone(group.rows)
+                    .into_iter()
+                    .map(Rc::unwrap_or_clone)
+                    .collect();
+                layout.insert(key.into(), Value::Array(values));
+            }
             layout.extend(self.root.drain().map(|(k, v)| (k, Rc::unwrap_or_clone(v))));
         }
         for (i, sheet) in self.layout["sheets"]

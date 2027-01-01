@@ -143,7 +143,6 @@ test.describe('Open files from their cards @ui', () => {
           type: 'Paragraph',
           id: 'a90545b8-2dce-47ab-8ca2-a8c15d5dbdb4',
           alignment: 'Left',
-          indent_level: 0,
           spacing: { before: 0, after: 8, line_height: 1.15 },
           runs: [{
             text: 'Opened from the file card',

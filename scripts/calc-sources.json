@@ -1,0 +1,11 @@
+[
+  "playwright.config.ts",
+  "tests/calc.ui.spec.ts",
+  "tests/calc-timing.ts",
+  "tests/calc-navigation.ts",
+  "tests/firefox-startup.ts",
+  "tests/review.ui.spec.ts",
+  "tests/office-inputs.ts",
+  "tests/helpers.ts",
+  "tests/scatter-proof.ts"
+]

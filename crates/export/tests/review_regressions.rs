@@ -251,12 +251,13 @@ fn xlsx_cell_counts_include_chart_and_pivot_coordinate_lookups() {
         id: uuid::Uuid::new_v4(),
         title: "Reads an absent coordinate too".into(),
         chart_type: SheetChartType::Bar,
-        data_start: CellRef::new(1, 0),
-        data_end: CellRef::new(1, 2),
+        source: syntra_doc_engine::calc::ChartSource::Selection {
+            start: CellRef::new(1, 0),
+            end: CellRef::new(1, 2),
+        },
         anchor_start: CellRef::new(3, 0),
         anchor_end: CellRef::new(10, 4),
         cached_data: None,
-        series_sources: Vec::new(),
     });
     let sheet_id = sheet.id;
     book.pivot_tables.push(PivotTable {
@@ -270,6 +271,7 @@ fn xlsx_cell_counts_include_chart_and_pivot_coordinate_lookups() {
         row_field_col: 0,
         value_field_col: 1,
         aggregation: PivotAggregation::Sum,
+        filters: vec![],
         output_rows: 0,
     });
     let (bytes, stats) = workbook_to_xlsx_with_stats(&book).unwrap();
@@ -282,13 +284,13 @@ fn xlsx_cell_counts_include_chart_and_pivot_coordinate_lookups() {
     assert_eq!(stats.emitted_cells, 4);
     let chart = part(&bytes, "xl/charts/chart1.xml");
     assert_eq!(chart.matches("<c:ser>").count(), 1);
-    // This fixture has no series_sources, so its values and categories use
-    // OOXML literals. Explicit worksheet bindings use numRef/numCache instead.
+    // The selected row stays live. Only its generated ordinal labels are literals.
+    assert!(chart.contains("<c:val><c:numRef><c:f>&apos;Sheet1&apos;!A2:C2</c:f>"));
     let values = chart
-        .split_once("<c:val><c:numLit>")
+        .split_once("<c:numCache>")
         .unwrap()
         .1
-        .split_once("</c:numLit></c:val>")
+        .split_once("</c:numCache></c:numRef></c:val>")
         .unwrap()
         .0;
     assert!(values.contains("<c:formatCode>General</c:formatCode>"));
@@ -310,15 +312,18 @@ fn xlsx_cell_counts_include_chart_and_pivot_coordinate_lookups() {
         assert!(categories.contains(&format!("<c:pt idx=\"{index}\"><c:v>{label}</c:v></c:pt>")));
     }
     assert!(part(&bytes, "xl/pivotCache/pivotCacheRecords1.xml").contains("count=\"1\""));
+    let mut restored = syntra_export::xlsx::xlsx_to_workbook(&bytes).unwrap();
+    let sheet = &mut restored.sheets[0];
     assert!(matches!(
-        syntra_export::xlsx::xlsx_to_workbook(&bytes)
-            .unwrap()
-            .sheets[0]
-            .get_cell(1, 1)
-            .unwrap()
-            .value,
+        sheet.get_cell(1, 1).unwrap().value,
         CellValue::Number(10.0)
     ));
+    assert_eq!(sheet.charts[0].sources().len(), 1);
+    sheet.set_cell(1, 1, CellValue::Number(42.0));
+    let (changed, _) = workbook_to_xlsx_with_stats(&restored).unwrap();
+    let plot = part(&changed, "xl/charts/chart1.xml");
+    assert!(plot.contains("<c:val><c:numRef><c:f>&apos;Sheet1&apos;!A2:C2</c:f>"));
+    assert!(plot.contains("<c:pt idx=\"1\"><c:v>42</c:v></c:pt>"));
 }
 #[test]
 fn external_pptx_uses_relationship_order_excludes_orphans_and_reports_fidelity() {
@@ -356,7 +361,14 @@ fn reordered_external_pptx_keeps_rich_elements_and_explicit_degradation_warnings
     assert!(matches!(&rich.elements[0],
         SlideElement::TextBox(text) if text.content[0].text == "Rich "));
     assert!(matches!(&rich.elements[1],
-        SlideElement::Shape(shape) if shape.fill_color.as_deref() == Some("#CC5500")));
+        SlideElement::Shape(shape) if shape.fill_color == Some("accent2".into())));
+    let snapshot = serde_json::to_value(&presentation).unwrap();
+    let page = &snapshot["slides"][1];
+    let colors = syntra_doc_engine::slides::SlideColors::new(&snapshot, page);
+    assert_eq!(
+        colors.page().element(&page["elements"][1])["fill_color"],
+        "#CC5500"
+    );
     assert!(matches!(&rich.elements[2],
         SlideElement::Image(image) if image.url.starts_with("data:image/png;base64,")
             && image.alt_text == "Tiny red pixel"));

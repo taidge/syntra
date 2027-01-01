@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -23,7 +22,7 @@ use crate::middleware::auth::get_user_id;
 
 /// Whether `user_id` created `group_id` or is a member of it.
 async fn is_group_participant(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     group_id: &str,
     user_id: &str,
 ) -> bool {
@@ -104,13 +103,7 @@ pub async fn create_group(req: &mut Request, depot: &mut Depot, res: &mut Respon
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let group_id_val = Uuid::new_v4();
     let now = Utc::now();
@@ -165,13 +158,7 @@ pub async fn list_groups(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match g::groups
         .filter(g::created_by.eq(&uid))
@@ -219,13 +206,7 @@ pub async fn get_group(req: &mut Request, depot: &mut Depot, res: &mut Response)
 
     let group_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match g::groups
         .filter(g::id.eq(&group_id_param))
@@ -298,13 +279,7 @@ pub async fn update_group(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let result = match (&body.name, &body.description) {
         (Some(name), Some(desc)) => {
@@ -392,43 +367,42 @@ pub async fn delete_group(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let group_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
-    let deletion: Result<usize, AppError> = horme::transaction(&mut conn, async |conn| {
-        use crate::database::schema::shares::dsl as shares;
-        let owned_group = g::groups
-            .filter(g::id.eq(&group_id_param))
-            .filter(g::created_by.eq(&uid))
-            .select(g::id.nullable());
-        diesel::delete(shares::shares.filter(shares::shared_with_group.eq_any(owned_group)))
+    let deletion: Result<usize, AppError> = async {
+        use crate::database::ConnectionSource;
+        let mut lease = conn.lease().await?;
+        diesel_async::AsyncConnection::transaction(&mut *lease, async |conn| {
+            use crate::database::schema::shares::dsl as shares;
+            let owned_group = g::groups
+                .filter(g::id.eq(&group_id_param))
+                .filter(g::created_by.eq(&uid))
+                .select(g::id.nullable());
+            diesel::delete(shares::shares.filter(shares::shared_with_group.eq_any(owned_group)))
+                .execute(conn)
+                .await?;
+            diesel::delete(
+                gm::group_members.filter(
+                    gm::group_id.eq_any(
+                        g::groups
+                            .filter(g::id.eq(&group_id_param))
+                            .filter(g::created_by.eq(&uid))
+                            .select(g::id),
+                    ),
+                ),
+            )
             .execute(conn)
             .await?;
-        diesel::delete(
-            gm::group_members.filter(
-                gm::group_id.eq_any(
-                    g::groups
-                        .filter(g::id.eq(&group_id_param))
-                        .filter(g::created_by.eq(&uid))
-                        .select(g::id),
-                ),
-            ),
-        )
-        .execute(conn)
-        .await?;
-        Ok(diesel::delete(
-            g::groups
-                .filter(g::id.eq(&group_id_param))
-                .filter(g::created_by.eq(&uid)),
-        )
-        .execute(conn)
-        .await?)
-    })
+            Ok(diesel::delete(
+                g::groups
+                    .filter(g::id.eq(&group_id_param))
+                    .filter(g::created_by.eq(&uid)),
+            )
+            .execute(conn)
+            .await?)
+        })
+        .await
+    }
     .await;
     match deletion {
         Ok(0) => {
@@ -480,13 +454,7 @@ pub async fn add_member(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify group ownership.
     let group_count: i64 = match g::groups
@@ -586,13 +554,7 @@ pub async fn remove_member(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let group_id_param: String = req.param("id").unwrap_or_default();
     let user_id_param: String = req.param("user_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify group ownership.
     let group_count: i64 = match g::groups
@@ -663,13 +625,7 @@ pub async fn list_members(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let group_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !is_group_participant(&mut conn, &group_id_param, &uid).await {
         res.status_code(StatusCode::FORBIDDEN);

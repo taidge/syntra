@@ -1,10 +1,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::database::RunQueryDsl;
 use chrono::{DateTime, Duration, Utc};
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -209,7 +208,7 @@ fn script_json_string(value: &str) -> String {
 }
 
 async fn load_authorized_file(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     file_id: &str,
     user_id: &str,
     required_role: &str,
@@ -220,7 +219,7 @@ async fn load_authorized_file(
 }
 
 async fn load_active_lock(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     file_id: &str,
 ) -> Result<Option<FileLock>, AppError> {
     let lock = fl::file_locks
@@ -349,7 +348,7 @@ async fn change_wopi_lock(
 }
 
 async fn read_file_bytes(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     storage: &StorageBackend,
     file_id: &str,
     file_path: &str,
@@ -375,7 +374,7 @@ async fn read_file_bytes(
 }
 
 async fn save_file_bytes(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     state: &AppState,
     file_row: &File,
     data: &[u8],
@@ -481,7 +480,7 @@ async fn save_file_bytes(
 }
 
 async fn sibling_exists(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     scope: &File,
     name: &str,
     exclude_id: Option<&str>,
@@ -544,7 +543,7 @@ fn sibling_exists_sync(
 }
 
 async fn next_available_name(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     scope: &File,
     desired_name: &str,
     exclude_id: Option<&str>,
@@ -940,13 +939,7 @@ pub async fn check_file_info(req: &mut Request, depot: &mut Depot, res: &mut Res
     };
     let base_url = request_base_url(req);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_wopi_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let file_row = match load_authorized_file(&mut conn, &file_id_param, &uid, "viewer").await {
         Ok(Some(row)) => row,
@@ -1041,13 +1034,7 @@ pub async fn get_file_contents(req: &mut Request, depot: &mut Depot, res: &mut R
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_wopi_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let file_row = match load_authorized_file(&mut conn, &file_id_param, &uid, "viewer").await {
         Ok(Some(row)) => row,
@@ -1107,13 +1094,7 @@ pub async fn put_file_contents(req: &mut Request, depot: &mut Depot, res: &mut R
         .unwrap_or("")
         .to_string();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_wopi_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let file_row = match load_authorized_file(&mut conn, &file_id_param, &uid, "editor").await {
         Ok(Some(row)) => row,
@@ -1207,13 +1188,7 @@ pub async fn wopi_file_operation(req: &mut Request, depot: &mut Depot, res: &mut
         .unwrap_or("")
         .to_string();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_wopi_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let required_role = if override_header == "GET_LOCK" {
         "viewer"

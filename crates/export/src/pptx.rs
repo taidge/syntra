@@ -5,24 +5,35 @@
 
 use std::collections::HashMap;
 #[cfg(test)]
+use std::io::Cursor;
+#[cfg(test)]
 use std::io::Read;
-use std::io::{Cursor, Write};
+use std::io::Write;
 
+use crate::ooxml_import as opc;
 use crate::package::PackageWriter;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use syntra_doc_engine::slides::{
-    ChartType, ElementGroup, Presentation, Shape, ShapeType, Slide, SlideChart, SlideElement,
-    SlideImage, SlideTable, SlideTextLayout, SlideTextRun, SlideVideo, TableCellBorders, TextBox,
-    TextBoxRole,
+    ColorMap, ColorOverride, DrawingColor, ElementGroup, Flip, Presentation, PresentationTheme,
+    RunSource, Shape, ShapeType, Slide, SlideChart, SlideColor, SlideElement, SlideImage,
+    SlideRect, SlideTable, SlideTextLayout, SlideTextRun, SlideVideo, THEME_SLOTS,
+    TableCellBorders, TextBox, TextBoxRole, TextCascade, TextLevels, TextStyle, is_scheme_color,
 };
 use uuid::Uuid;
+#[cfg(test)]
 use zip::ZipArchive;
 
-#[path = "pptx_chart_style.rs"]
-mod chart_style;
+#[path = "chart.rs"]
+pub(crate) mod chart;
 #[path = "pptx_import.rs"]
 pub(crate) mod external_import;
+#[path = "pptx_layout.rs"]
+mod layout_export;
+#[path = "pptx_notes.rs"]
+mod notes;
+#[path = "pptx_sections.rs"]
+mod sections;
 #[path = "pptx_table.rs"]
 mod table_export;
 
@@ -31,18 +42,65 @@ const MAX_MEDIA_BYTES: usize = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES * 3
 #[derive(Clone)]
 struct MediaPart {
     relationship_id: String,
-    file_name: String,
-    bytes: Vec<u8>,
-    external_url: Option<String>,
+    target: String,
+    external: bool,
+}
+
+/// Media bytes belong to the package. Positions, crops and alpha belong to
+/// individual objects and never enter the key. Borrowing avoids another copy
+/// of each data URL (including shared slide backgrounds).
+#[derive(Default)]
+struct MediaPool<'a> {
+    targets: HashMap<&'a str, String>,
+    parts: Vec<(String, Vec<u8>)>,
+}
+
+impl<'a> MediaPool<'a> {
+    fn embedded(&mut self, url: &'a str, kind: &str) -> Option<String> {
+        if let Some(target) = self.targets.get(url) {
+            return Some(target.clone());
+        }
+        let (extension, bytes) = decode_data_url(url)?;
+        let name = format!("{kind}{}.{extension}", self.parts.len() + 1);
+        let target = format!("../media/{name}");
+        self.parts.push((name, bytes));
+        self.targets.insert(url, target.clone());
+        Some(target)
+    }
+
+    fn link(&mut self, url: &'a str, kind: &str, next: &mut usize) -> Option<MediaPart> {
+        let external = url.starts_with("https://") || url.starts_with("http://");
+        let target = if external {
+            url.to_owned()
+        } else {
+            self.embedded(url, kind)?
+        };
+        *next += 1;
+        Some(MediaPart {
+            relationship_id: format!("rId{next}"),
+            target,
+            external,
+        })
+    }
 }
 
 #[derive(Default)]
-struct SlideResources {
+struct SlideResources<'a> {
+    cascade: Option<TextCascade<'a>>,
     images: HashMap<Uuid, MediaPart>,
     videos: HashMap<Uuid, MediaPart>,
     charts: HashMap<Uuid, (String, usize)>,
     links: HashMap<String, String>,
-    background_id: Option<Uuid>,
+    background: Option<MediaPart>,
+    sound: Option<MediaPart>,
+    layout: usize,
+    inherited: std::collections::HashSet<Uuid>,
+    slots: HashMap<Uuid, syntra_doc_engine::slides::Placeholder>,
+}
+
+// Promote before multiplying so large, whole-pixel frames retain every EMU.
+fn emu(pixels: impl Into<f64>) -> i64 {
+    (pixels.into() * 9525.).round() as i64
 }
 
 /// Convert a [`Presentation`] to a `.pptx` byte vector (ZIP archive with Open XML).
@@ -54,21 +112,44 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
         if !pixels.is_finite() || pixels <= 0.0 || pixels > 100_000.0 {
             return Err("Unsupported presentation page dimensions".into());
         }
-        Ok((f64::from(pixels) * 9525.0).round() as i64)
+        Ok(emu(pixels))
     };
     let slide_width = to_emu(pres.metadata.slide_width)?;
     let slide_height = to_emu(pres.metadata.slide_height)?;
 
-    let mut media_index = 0usize;
+    let mut pool = MediaPool::default();
     let mut chart_index = 0usize;
-    let resources: Vec<SlideResources> = pres
+    let mut resources: Vec<SlideResources> = pres
         .slides
         .iter()
-        .map(|slide| collect_slide_resources(slide, &mut media_index, &mut chart_index))
-        .collect();
+        .map(|slide| {
+            let mut resources = collect_resources(
+                &slide.elements,
+                &slide.background,
+                &mut pool,
+                &mut chart_index,
+            );
+            if let Some(syntra_doc_engine::slides::TransitionSound::Start { url, .. }) =
+                slide.transition.as_ref().and_then(|t| t.sound.as_ref())
+            {
+                if !url.starts_with("data:audio/wav;base64,") {
+                    return Err("Transition sound must be embedded WAV audio".into());
+                }
+                resources.sound = Some(MediaPart {
+                    relationship_id: transition::SOUND_ID.into(),
+                    target: pool
+                        .embedded(url, "audio")
+                        .ok_or("Invalid transition WAV data")?,
+                    external: false,
+                });
+            }
+            Ok::<_, String>(resources)
+        })
+        .collect::<Result<_, _>>()?;
 
-    // [Content_Types].xml
-    zip.start_file("[Content_Types].xml")?;
+    let layouts = layout_export::collect(pres, &mut resources)?;
+    layout_export::write_layouts(&mut zip, pres, &layouts, &mut pool, &mut chart_index)?;
+
     let mut ct = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -78,18 +159,36 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
   <Default Extension="jpg" ContentType="image/jpeg"/>
   <Default Extension="jpeg" ContentType="image/jpeg"/>
   <Default Extension="gif" ContentType="image/gif"/>
+  <Default Extension="webm" ContentType="video/webm"/>
+  <Default Extension="ogv" ContentType="video/ogg"/>
+  <Default Extension="webp" ContentType="image/webp"/>
+  <Default Extension="bmp" ContentType="image/bmp"/>
+  <Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
   <Default Extension="mp4" ContentType="video/mp4"/>
-  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
-  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
-  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+
   <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>"#,
     );
-    for (i, _) in pres.slides.iter().enumerate() {
+    if resources.iter().any(|r| r.sound.is_some()) {
+        ct.push_str(r#"<Default Extension="wav" ContentType="audio/wav"/>"#);
+    }
+    for i in 1..=layouts.masters.len() {
+        ct.push_str(&format!(r#"  <Override PartName="/ppt/theme/theme{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+"#));
+    }
+    for i in 1..=layouts.parts.len() {
+        ct.push_str(&format!(r#"<Override PartName="/ppt/slideLayouts/slideLayout{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>"#));
+    }
+    let has_notes = pres.slides.iter().any(|s| !s.notes.is_empty());
+    if has_notes {
+        ct.push_str(r#"<Override PartName="/ppt/notesMasters/notesMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"/>"#);
+    }
+    for (i, slide) in pres.slides.iter().enumerate() {
         ct.push_str(&format!(
             "\n  <Override PartName=\"/ppt/slides/slide{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>",
             i + 1
         ));
-        if !pres.slides[i].notes.is_empty() {
+        if !slide.notes.is_empty() {
             ct.push_str(&format!(
                 "\n  <Override PartName=\"/ppt/notesSlides/notesSlide{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>",
                 i + 1
@@ -101,19 +200,11 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
             "\n  <Override PartName=\"/ppt/charts/chart{chart_number}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>"
         ));
     }
-    ct.push_str("\n</Types>");
-    write!(zip, "{}", ct).map_err(|e| e.to_string())?;
+    zip.manifest(&ct, crate::package::Document::Slides(pres))?;
 
-    // _rels/.rels
-    zip.start_file("_rels/.rels")?;
-    write!(
-        zip,
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
-</Relationships>"#
-    )
-    .map_err(|e| e.to_string())?;
+    if has_notes {
+        notes::write_master(&mut zip)?;
+    }
 
     // ppt/_rels/presentation.xml.rels
     zip.start_file("ppt/_rels/presentation.xml.rels")?;
@@ -128,51 +219,46 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
             i + 1
         ));
     }
-    rels.push_str("\n  <Relationship Id=\"rIdMaster\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/>");
+    let mut master_ids = String::new();
+    for (index, id) in layouts.masters.iter().enumerate() {
+        let i = index + 1;
+        master_ids.push_str(&format!(
+            r#"<p:sldMasterId id="{id}" r:id="rIdMaster{i}"/>"#
+        ));
+        rels.push_str(&format!(r#"<Relationship Id="rIdMaster{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster{i}.xml"/>"#));
+    }
+    if has_notes {
+        rels.push_str(r#"<Relationship Id="rIdNotesMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="notesMasters/notesMaster1.xml"/>"#);
+    }
     rels.push_str("\n</Relationships>");
     write!(zip, "{}", rels).map_err(|e| e.to_string())?;
 
     // ppt/presentation.xml
     zip.start_file("ppt/presentation.xml")?;
-    let mut p = String::from(
+    let mut p = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-  <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rIdMaster"/></p:sldMasterIdLst>
-  <p:sldIdLst>"#,
+  <p:sldMasterIdLst>{master_ids}</p:sldMasterIdLst>
+"#,
     );
-    for (i, _) in pres.slides.iter().enumerate() {
+    if has_notes {
+        p.push_str(
+            r#"<p:notesMasterIdLst><p:notesMasterId r:id="rIdNotesMaster"/></p:notesMasterIdLst>"#,
+        );
+    }
+    p.push_str("<p:sldIdLst>");
+    let page_ids = pres.pptx_slide_ids()?;
+    for (i, id) in page_ids.iter().enumerate() {
         p.push_str(&format!(
             "\n    <p:sldId id=\"{}\" r:id=\"rId{}\"/>",
-            256 + i as u32,
+            id,
             i + 1
         ));
     }
-    p.push_str(&format!("\n  </p:sldIdLst>\n  <p:sldSz cx=\"{slide_width}\" cy=\"{slide_height}\" type=\"custom\"/>\n  <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\n</p:presentation>"));
+    p.push_str(&format!("\n  </p:sldIdLst>\n  <p:sldSz cx=\"{slide_width}\" cy=\"{slide_height}\" type=\"custom\"/>\n  <p:notesSz cx=\"6858000\" cy=\"9144000\"/>\n"));
+    sections::write(&mut p, &pres.sections, &page_ids);
+    p.push_str("</p:presentation>");
     write!(zip, "{}", p).map_err(|e| e.to_string())?;
-
-    zip.start_file("ppt/theme/theme1.xml")?;
-    write!(zip, "{}", theme_xml(pres)).map_err(|e| e.to_string())?;
-
-    zip.start_file("ppt/slideMasters/slideMaster1.xml")?;
-    write!(zip, "{}", slide_master_xml(pres)).map_err(|e| e.to_string())?;
-    zip.start_file("ppt/slideMasters/_rels/slideMaster1.xml.rels")?;
-    zip.write_all(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/><Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#.as_bytes()).map_err(|e| e.to_string())?;
-    zip.start_file("ppt/slideLayouts/slideLayout1.xml")?;
-    write!(zip, "{}", slide_layout_xml()).map_err(|e| e.to_string())?;
-    zip.start_file("ppt/slideLayouts/_rels/slideLayout1.xml.rels")?;
-    zip.write_all(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#.as_bytes()).map_err(|e| e.to_string())?;
-
-    // docProps/core.xml — carries the title
-    zip.start_file("docProps/core.xml")?;
-    write!(
-        zip,
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
-  <dc:title>{}</dc:title>
-</cp:coreProperties>"#,
-        escape_xml(&pres.title)
-    )
-    .map_err(|e| e.to_string())?;
 
     // ppt/slides/slide{N}.xml
     for (i, (slide, slide_resources)) in pres.slides.iter().zip(resources.iter()).enumerate() {
@@ -185,29 +271,20 @@ pub fn presentation_to_pptx(pres: &Presentation) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())?;
 
         zip.start_file(format!("ppt/slides/slide{}.xml", i + 1))?;
-        let xml = slide_to_xml(slide, slide_resources)?;
+        let xml = slide_to_xml(slide, slide_resources, &pres.metadata)?;
         if xml.len() as u64 > crate::ooxml::MAX_PART_BYTES {
             return Err("Native slide XML exceeds the Office part expansion budget".into());
         }
         write!(zip, "{}", xml).map_err(|e| e.to_string())?;
 
         if !slide.notes.is_empty() {
-            zip.start_file(format!("ppt/notesSlides/notesSlide{}.xml", i + 1))?;
-            write!(zip, "{}", notes_slide_xml(&slide.notes)).map_err(|e| e.to_string())?;
+            notes::write_slide(&mut zip, i + 1, &slide.notes)?;
         }
     }
 
-    for slide_resources in &resources {
-        for media in slide_resources
-            .images
-            .values()
-            .chain(slide_resources.videos.values())
-        {
-            if !media.bytes.is_empty() {
-                zip.start_file(format!("ppt/media/{}", media.file_name))?;
-                zip.write_all(&media.bytes).map_err(|e| e.to_string())?;
-            }
-        }
+    for (name, bytes) in pool.parts {
+        zip.start_file(format!("ppt/media/{name}"))?;
+        zip.write_all(&bytes).map_err(|e| e.to_string())?;
     }
     for (slide, slide_resources) in pres.slides.iter().zip(resources.iter()) {
         write_chart_parts(&mut zip, &slide.elements, slide_resources)?;
@@ -229,23 +306,32 @@ fn decode_data_url(url: &str) -> Option<(&'static str, Vec<u8>)> {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
         "image/gif" => "gif",
+        "audio/wav" => "wav",
         "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/ogg" => "ogv",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
         _ => return None,
     };
     let bytes = BASE64.decode(encoded).ok()?;
+    if extension == "wav" && !transition::wave(&bytes) {
+        return None;
+    }
     (!bytes.is_empty() && bytes.len() <= MAX_MEDIA_BYTES).then_some((extension, bytes))
 }
 
-fn collect_slide_resources(
-    slide: &Slide,
-    media_index: &mut usize,
+fn collect_resources<'a>(
+    elements: &'a [SlideElement],
+    background: &'a syntra_doc_engine::slides::Background,
+    pool: &mut MediaPool<'a>,
     chart_index: &mut usize,
-) -> SlideResources {
-    fn visit(
-        elements: &[SlideElement],
+) -> SlideResources<'a> {
+    fn visit<'a>(
+        elements: &'a [SlideElement],
         resources: &mut SlideResources,
         relationship_index: &mut usize,
-        media_index: &mut usize,
+        pool: &mut MediaPool<'a>,
         chart_index: &mut usize,
     ) {
         for element in elements {
@@ -270,48 +356,19 @@ fn collect_slide_resources(
             }
             match element {
                 SlideElement::Image(image) => {
-                    *relationship_index += 1;
-                    *media_index += 1;
-                    let relationship_id = format!("rId{relationship_index}");
-                    let part = if let Some((extension, bytes)) = decode_data_url(&image.url) {
-                        MediaPart {
-                            relationship_id,
-                            file_name: format!("image{media_index}.{extension}"),
-                            bytes,
-                            external_url: None,
-                        }
-                    } else {
-                        MediaPart {
-                            relationship_id,
-                            file_name: String::new(),
-                            bytes: Vec::new(),
-                            external_url: image.url.starts_with("http").then(|| image.url.clone()),
-                        }
-                    };
-                    resources.images.insert(image.id, part);
+                    if let Some(part) = pool.link(&image.url, "image", relationship_index) {
+                        resources.images.insert(image.id, part);
+                    }
                 }
                 SlideElement::Video(video) => {
-                    *relationship_index += 1;
-                    *media_index += 1;
-                    let relationship_id = format!("rId{relationship_index}");
-                    let part = if let Some((extension, bytes)) = decode_data_url(&video.url) {
-                        MediaPart {
-                            relationship_id,
-                            file_name: format!("video{media_index}.{extension}"),
-                            bytes,
-                            external_url: None,
-                        }
-                    } else {
-                        MediaPart {
-                            relationship_id,
-                            file_name: String::new(),
-                            bytes: Vec::new(),
-                            external_url: (video.url.starts_with("https://")
-                                || video.url.starts_with("http://"))
-                            .then(|| video.url.clone()),
-                        }
-                    };
-                    resources.videos.insert(video.id, part);
+                    if let Some(poster) = &video.poster
+                        && let Some(part) = pool.link(poster, "image", relationship_index)
+                    {
+                        resources.images.insert(video.id, part);
+                    }
+                    if let Some(part) = pool.link(&video.url, "video", relationship_index) {
+                        resources.videos.insert(video.id, part);
+                    }
                 }
                 SlideElement::Chart(chart) => {
                     *relationship_index += 1;
@@ -324,7 +381,7 @@ fn collect_slide_resources(
                     &group.elements,
                     resources,
                     relationship_index,
-                    media_index,
+                    pool,
                     chart_index,
                 ),
                 SlideElement::TextBox(_) | SlideElement::Shape(_) | SlideElement::Table(_) => {}
@@ -335,35 +392,48 @@ fn collect_slide_resources(
     let mut resources = SlideResources::default();
     let mut relationship_index = 0usize;
     visit(
-        &slide.elements,
+        elements,
         &mut resources,
         &mut relationship_index,
-        media_index,
+        pool,
         chart_index,
     );
-    if let syntra_doc_engine::slides::Background::Image(url) = &slide.background {
-        let id = Uuid::new_v4();
-        resources.background_id = Some(id);
-        let image = SlideElement::Image(SlideImage {
-            id,
-            x: 0.,
-            y: 0.,
-            width: 1.,
-            height: 1.,
-            rotation: 0.,
-            url: url.clone(),
-            alt_text: String::new(),
-            crop: None,
-        });
-        visit(
-            &[image],
-            &mut resources,
-            &mut relationship_index,
-            media_index,
-            chart_index,
-        );
+    if let syntra_doc_engine::slides::Background::Image(fill) = background {
+        resources.background = pool.link(&fill.url, "image", &mut relationship_index);
     }
     resources
+}
+
+fn media_relationship(xml: &mut String, kind: &str, media: &MediaPart) {
+    let mode = if media.external {
+        r#" TargetMode="External""#
+    } else {
+        ""
+    };
+    if kind == "video" && !media.external {
+        xml.push_str(&format!(r#"<Relationship Id="{}Media" Type="http://schemas.microsoft.com/office/2007/relationships/media" Target="{}"/>"#, media.relationship_id,escape_xml(&media.target)));
+    }
+    xml.push_str(&format!(r#"<Relationship Id="{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{}"{mode}/>"#, media.relationship_id,escape_xml(&media.target)));
+}
+
+fn drawing_relationships(xml: &mut String, resources: &SlideResources) {
+    for (kind, media) in resources
+        .images
+        .values()
+        .chain(resources.background.iter())
+        .map(|m| ("image", m))
+        .chain(resources.videos.values().map(|m| ("video", m)))
+    {
+        media_relationship(xml, kind, media);
+    }
+    for (relationship_id, chart_number) in resources.charts.values() {
+        xml.push_str(&format!(
+            "<Relationship Id=\"{relationship_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{chart_number}.xml\"/>"
+        ));
+    }
+    for (url, id) in &resources.links {
+        xml.push_str(&format!("<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",escape_xml(id),escape_xml(url)));
+    }
 }
 
 fn slide_relationships_xml(
@@ -374,42 +444,10 @@ fn slide_relationships_xml(
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
     );
-    xml.push_str("<Relationship Id=\"rIdLayout\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>");
-    for media in resources.images.values() {
-        if let Some(url) = &media.external_url {
-            xml.push_str(&format!(
-                "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{}\" TargetMode=\"External\"/>",
-                media.relationship_id,
-                escape_xml(url)
-            ));
-        } else if !media.bytes.is_empty() {
-            xml.push_str(&format!(
-                "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/{}\"/>",
-                media.relationship_id, media.file_name
-            ));
-        }
-    }
-    for media in resources.videos.values() {
-        if let Some(url) = &media.external_url {
-            xml.push_str(&format!(
-                "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/video\" Target=\"{}\" TargetMode=\"External\"/>",
-                media.relationship_id,
-                escape_xml(url)
-            ));
-        } else if !media.bytes.is_empty() {
-            xml.push_str(&format!(
-                "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/video\" Target=\"../media/{}\"/>",
-                media.relationship_id, media.file_name
-            ));
-        }
-    }
-    for (relationship_id, chart_number) in resources.charts.values() {
-        xml.push_str(&format!(
-            "<Relationship Id=\"{relationship_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{chart_number}.xml\"/>"
-        ));
-    }
-    for (url, id) in &resources.links {
-        xml.push_str(&format!("<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{}\" TargetMode=\"External\"/>",escape_xml(id),escape_xml(url)));
+    xml.push_str(&format!(r#"<Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout{}.xml"/>"#,resources.layout));
+    drawing_relationships(&mut xml, resources);
+    if let Some(sound) = &resources.sound {
+        media_relationship(&mut xml, "audio", sound);
     }
     if has_notes {
         xml.push_str(&format!(
@@ -420,60 +458,93 @@ fn slide_relationships_xml(
     xml
 }
 
-fn theme_xml(pres: &Presentation) -> String {
-    let accents = (0..6)
-        .map(|index| {
-            pres.theme
-                .accent_colors
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| pres.theme.primary_color.clone())
-                .trim_start_matches('#')
-                .to_string()
-        })
-        .collect::<Vec<_>>();
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="{}"><a:themeElements><a:clrScheme name="{}"><a:dk1><a:srgbClr val="{}"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="{}"/></a:dk2><a:lt2><a:srgbClr val="F1F5F9"/></a:lt2><a:accent1><a:srgbClr val="{}"/></a:accent1><a:accent2><a:srgbClr val="{}"/></a:accent2><a:accent3><a:srgbClr val="{}"/></a:accent3><a:accent4><a:srgbClr val="{}"/></a:accent4><a:accent5><a:srgbClr val="{}"/></a:accent5><a:accent6><a:srgbClr val="{}"/></a:accent6><a:hlink><a:srgbClr val="0563C1"/></a:hlink><a:folHlink><a:srgbClr val="954F72"/></a:folHlink></a:clrScheme><a:fontScheme name="syntra"><a:majorFont><a:latin typeface="{}"/></a:majorFont><a:minorFont><a:latin typeface="{}"/></a:minorFont></a:fontScheme><a:fmtScheme name="syntra"><a:fillStyleLst/><a:lnStyleLst/><a:effectStyleLst/><a:bgFillStyleLst/></a:fmtScheme></a:themeElements></a:theme>"#,
-        escape_xml(&pres.theme.name),
-        escape_xml(&pres.theme.name),
-        pres.theme.secondary_color.trim_start_matches('#'),
-        pres.theme.primary_color.trim_start_matches('#'),
-        accents[0],
-        accents[1],
-        accents[2],
-        accents[3],
-        accents[4],
-        accents[5],
-        escape_xml(&pres.theme.heading_font),
-        escape_xml(&pres.theme.body_font),
-    )
+fn color_xml(value: &SlideColor) -> String {
+    match value {
+        SlideColor::Plain(value) => plain_color_xml(value),
+        SlideColor::Adjusted { scheme, transforms } if value.valid() => {
+            let mut xml = format!(r#"<a:schemeClr val="{scheme}">"#);
+            for op in transforms {
+                let (name, v) = op.parts();
+                xml.push_str(&format!(r#"<a:{name} val="{v}"/>"#));
+            }
+            xml.push_str("</a:schemeClr>");
+            xml
+        }
+        _ => plain_color_xml("#000000"),
+    }
 }
 
-fn slide_master_xml(pres: &Presentation) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="{}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:clrMap accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" bg1="lt1" bg2="lt2" folHlink="folHlink" hlink="hlink" tx1="dk1" tx2="dk2"/><p:sldLayoutIdLst><p:sldLayoutId id="1" r:id="rIdLayout"/></p:sldLayoutIdLst><p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles></p:sldMaster>"#,
-        pres.theme.primary_color.trim_start_matches('#')
-    )
+fn plain_color_xml(value: &str) -> String {
+    if is_scheme_color(value) {
+        return format!(r#"<a:schemeClr val="{value}"/>"#);
+    }
+
+    let Some(color) = DrawingColor::from_css(value) else {
+        return format!(
+            r#"<a:srgbClr val="{}"/>"#,
+            escape_xml(value.trim_start_matches('#'))
+        );
+    };
+    let rgb = color.hex();
+    if color.alpha == DrawingColor::OPAQUE {
+        format!(r#"<a:srgbClr val="{rgb}"/>"#)
+    } else {
+        format!(
+            r#"<a:srgbClr val="{rgb}"><a:alpha val="{}"/></a:srgbClr>"#,
+            color.alpha
+        )
+    }
 }
 
-fn slide_layout_xml() -> &'static str {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1"><p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"#
+fn solid_fill_xml(value: &SlideColor) -> String {
+    format!("<a:solidFill>{}</a:solidFill>", color_xml(value))
 }
 
-fn notes_slide_xml(notes: &str) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#,
-        escape_xml(notes)
-    )
+fn color_attrs(map: ColorMap) -> String {
+    map.entries()
+        .map(|(role, slot)| format!(r#" {role}="{slot}""#))
+        .collect()
 }
 
-fn slide_to_xml(slide: &Slide, resources: &SlideResources) -> Result<String, String> {
-    let mut xml = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
-<p:cSld>"#,
+fn color_override_xml(map: ColorOverride) -> String {
+    let child = match map {
+        ColorOverride::Inherit => return String::new(),
+        ColorOverride::Master => "<a:masterClrMapping/>".to_owned(),
+        ColorOverride::Override(map) => format!("<a:overrideClrMapping{}/>", color_attrs(map)),
+    };
+    format!("<p:clrMapOvr>{child}</p:clrMapOvr>")
+}
+
+fn theme_xml(theme: &PresentationTheme) -> String {
+    let palette: String = THEME_SLOTS
+        .into_iter()
+        .zip(theme.palette())
+        .map(|(name, value)| format!("<a:{name}>{}</a:{name}>", plain_color_xml(value)))
+        .collect();
+    let fonts = format!(
+        r#"<a:majorFont><a:latin typeface="{}"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="{}"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>"#,
+        escape_xml(&theme.heading_font),
+        escape_xml(&theme.body_font)
     );
-    background_to_xml(&slide.background, resources, &mut xml);
+    crate::drawing_theme::xml(&escape_xml(&theme.name), &palette, &fonts)
+}
+
+fn visibility(hidden: bool) -> &'static str {
+    if hidden { r#" showMasterSp="0""# } else { "" }
+}
+
+fn slide_to_xml(
+    slide: &Slide,
+    resources: &SlideResources,
+    page: &syntra_doc_engine::slides::PresentationMetadata,
+) -> Result<String, String> {
+    let mut xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld{} xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+<p:cSld>"#,
+        visibility(slide.hide_master_shapes),
+    );
+    background_to_xml(&slide.background, resources.background.as_ref(), &mut xml);
     xml.push_str(
         r#"<p:spTree>
 <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
@@ -483,12 +554,15 @@ fn slide_to_xml(slide: &Slide, resources: &SlideResources) -> Result<String, Str
     let mut next_id = 2u32;
     let mut shape_ids = HashMap::new();
     for element in &slide.elements {
-        element_to_xml(element, resources, &mut next_id, &mut shape_ids, &mut xml);
+        element_to_xml(element, resources, &mut next_id, &mut shape_ids, &mut xml)?;
     }
 
-    xml.push_str("</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>");
-    transition_to_xml(slide, &mut xml);
-    animation::write(slide, &shape_ids, &mut xml)?;
+    xml.push_str("</p:spTree></p:cSld>");
+    xml.push_str(&color_override_xml(slide.color_map));
+    if let Some(t) = &slide.transition {
+        transition::write(t, &mut xml);
+    }
+    animation::write(slide, page, &shape_ids, &mut xml)?;
     xml.push_str("</p:sld>");
     Ok(xml)
 }
@@ -499,19 +573,10 @@ fn element_to_xml(
     next_id: &mut u32,
     shape_ids: &mut HashMap<Uuid, u32>,
     xml: &mut String,
-) {
+) -> Result<(), String> {
     let sp_id = *next_id;
     *next_id = next_id.saturating_add(1);
-    let element_id = match element {
-        SlideElement::TextBox(value) => value.id,
-        SlideElement::Image(value) => value.id,
-        SlideElement::Shape(value) => value.id,
-        SlideElement::Chart(value) => value.id,
-        SlideElement::Table(value) => value.id,
-        SlideElement::Video(value) => value.id,
-        SlideElement::Group(value) => value.id,
-    };
-    shape_ids.insert(element_id, sp_id);
+    shape_ids.insert(element.id(), sp_id);
     match element {
         SlideElement::TextBox(value) => text_box_to_xml(value, sp_id, resources, xml),
         SlideElement::Shape(value) => shape_to_xml(value, sp_id, resources, xml),
@@ -521,14 +586,13 @@ fn element_to_xml(
         SlideElement::Chart(value) => {
             chart_to_xml(value, resources.charts.get(&value.id), sp_id, xml)
         }
-        SlideElement::Table(value) => table_export::table_to_xml(value, sp_id, resources, xml),
-        SlideElement::Video(value) => {
-            video_to_xml(value, resources.videos.get(&value.id), sp_id, xml)
-        }
+        SlideElement::Table(value) => table_export::table_to_xml(value, sp_id, resources, xml)?,
+        SlideElement::Video(value) => video_to_xml(value, resources, sp_id, xml),
         SlideElement::Group(value) => {
-            group_to_xml(value, resources, sp_id, next_id, shape_ids, xml)
+            group_to_xml(value, resources, sp_id, next_id, shape_ids, xml)?
         }
     }
+    Ok(())
 }
 
 /// Map an internal [`ShapeType`] to an OOXML preset geometry name.
@@ -551,47 +615,48 @@ fn shape_preset(shape_type: ShapeType) -> &'static str {
 fn slide_border_to_xml(border: Option<&syntra_doc_engine::slides::SlideBorder>, xml: &mut String) {
     if let Some(border) = border {
         xml.push_str(&format!(
-            "<a:ln w=\"{}\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></a:ln>",
-            (border.width * 9525.0) as i64,
-            escape_xml(border.color.trim_start_matches('#'))
+            "<a:ln w=\"{}\"><a:solidFill>{}</a:solidFill></a:ln>",
+            emu(border.width),
+            color_xml(&border.color)
         ));
     }
 }
 fn shape_to_xml(shape: &Shape, sp_id: u32, resources: &SlideResources, xml: &mut String) {
-    let rotation = (shape.rotation * 60000.0) as i64;
-    let x_emu = (shape.x * 9525.0) as i64;
-    let y_emu = (shape.y * 9525.0) as i64;
-    let w_emu = (shape.width * 9525.0) as i64;
-    let h_emu = (shape.height * 9525.0) as i64;
+    let flip = flip_attributes(shape.flip);
+    let rotation = (shape.rotation * 60000.0).round() as i64;
+    let x_emu = emu(shape.x);
+    let y_emu = emu(shape.y);
+    let w_emu = emu(shape.width);
+    let h_emu = emu(shape.height);
     let prst = shape_preset(shape.shape_type);
 
     xml.push_str(&format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{sp_id}\" name=\"Shape {sp_id}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
     ));
     xml.push_str(&format!(
-        "<p:spPr><a:xfrm rot=\"{rotation}\"><a:off x=\"{x_emu}\" y=\"{y_emu}\"/><a:ext cx=\"{w_emu}\" cy=\"{h_emu}\"/></a:xfrm><a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"
+        "<p:spPr><a:xfrm rot=\"{rotation}\"{flip}><a:off x=\"{x_emu}\" y=\"{y_emu}\"/><a:ext cx=\"{w_emu}\" cy=\"{h_emu}\"/></a:xfrm><a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>"
     ));
     if let Some(ref fill) = shape.fill_color {
-        let c = fill.trim_start_matches('#');
-        xml.push_str(&format!(
-            "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
-            escape_xml(c)
-        ));
+        xml.push_str(&solid_fill_xml(fill));
     }
     slide_border_to_xml(shape.border.as_ref(), xml);
     xml.push_str("</p:spPr>");
-    xml.push_str("<p:txBody><a:bodyPr/><a:lstStyle/><a:p>");
-    if let Some(ref runs) = shape.text {
-        for run in runs {
-            run_to_xml(run, resources, xml);
-        }
+    if let Some(runs) = &shape.text {
+        table_export::text_body_to_xml(
+            runs,
+            shape.text_layout.as_ref(),
+            0.,
+            "p:txBody",
+            None,
+            resources,
+            xml,
+        );
     }
-    xml.push_str("</a:p></p:txBody></p:sp>");
+    xml.push_str("</p:sp>");
 }
 
 fn image_to_xml(img: &SlideImage, media: Option<&MediaPart>, sp_id: u32, xml: &mut String) {
-    let Some(media) = media.filter(|media| !media.bytes.is_empty() || media.external_url.is_some())
-    else {
+    let Some(media) = media else {
         placeholder_box_to_xml(
             img.x,
             img.y,
@@ -603,20 +668,58 @@ fn image_to_xml(img: &SlideImage, media: Option<&MediaPart>, sp_id: u32, xml: &m
         );
         return;
     };
-    let x = (img.x * 9525.0) as i64;
-    let y = (img.y * 9525.0) as i64;
-    let width = (img.width.max(1.0) * 9525.0) as i64;
-    let height = (img.height.max(1.0) * 9525.0) as i64;
-    let relationship = if media.external_url.is_some() {
-        format!("r:link=\"{}\"", media.relationship_id)
-    } else {
-        format!("r:embed=\"{}\"", media.relationship_id)
-    };
+    let x = emu(img.x);
+    let y = emu(img.y);
+    let width = emu(img.width.max(1.0));
+    let height = emu(img.height.max(1.0));
     xml.push_str(&format!(
-        "<p:pic><p:nvPicPr><p:cNvPr id=\"{sp_id}\" name=\"Image {sp_id}\" descr=\"{}\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip {relationship}/>",
+        r#"<p:pic><p:nvPicPr><p:cNvPr id="{sp_id}" name="Image {sp_id}" descr="{}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>"#,
         escape_xml(&img.alt_text)
     ));
-    if let Some(crop) = &img.crop {
+    picture_fill(xml, Some(media), &img.alpha_modifiers, img.crop.as_ref());
+    let transform = frame_transform("a", x, y, width, height, img.rotation, img.flip);
+    xml.push_str(&format!(
+        r#"<p:spPr>{transform}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
+    ));
+}
+
+fn frame_transform(
+    prefix: &str,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    rotation: f32,
+    flip: Flip,
+) -> String {
+    format!(
+        r#"<{prefix}:xfrm rot="{}"{}><a:off x="{x}" y="{y}"/><a:ext cx="{width}" cy="{height}"/></{prefix}:xfrm>"#,
+        (rotation * 60_000.).round() as i64,
+        flip_attributes(flip)
+    )
+}
+
+fn write_blip(xml: &mut String, part: Option<&MediaPart>, alpha: &[u32]) {
+    xml.push_str("<a:blip");
+    if let Some(part) = part {
+        let attr = if part.external { "link" } else { "embed" };
+        xml.push_str(&format!(r#" r:{attr}="{}""#, part.relationship_id));
+    }
+    xml.push('>');
+    for amount in alpha {
+        xml.push_str(&format!(r#"<a:alphaModFix amt="{amount}"/>"#));
+    }
+    xml.push_str("</a:blip>");
+}
+fn picture_fill(
+    xml: &mut String,
+    part: Option<&MediaPart>,
+    alpha: &[u32],
+    crop: Option<&syntra_doc_engine::slides::Crop>,
+) {
+    xml.push_str("<p:blipFill>");
+    write_blip(xml, part, alpha);
+    if let Some(crop) = crop {
         xml.push_str(&format!(
             "<a:srcRect t=\"{}\" r=\"{}\" b=\"{}\" l=\"{}\"/>",
             (crop.top.clamp(0.0, 1.0) * 100_000.0) as u32,
@@ -625,10 +728,7 @@ fn image_to_xml(img: &SlideImage, media: Option<&MediaPart>, sp_id: u32, xml: &m
             (crop.left.clamp(0.0, 1.0) * 100_000.0) as u32,
         ));
     }
-    xml.push_str(&format!(
-        "<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm rot=\"{}\"><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{width}\" cy=\"{height}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>",
-        (img.rotation * 60_000.0) as i64
-    ));
+    xml.push_str("<a:stretch><a:fillRect/></a:stretch></p:blipFill>");
 }
 
 fn chart_to_xml(
@@ -649,18 +749,18 @@ fn chart_to_xml(
         );
         return;
     };
-    let x = (chart.x * 9525.0) as i64;
-    let y = (chart.y * 9525.0) as i64;
-    let width = (chart.width.max(1.0) * 9525.0) as i64;
-    let height = (chart.height.max(1.0) * 9525.0) as i64;
+    let x = emu(chart.x);
+    let y = emu(chart.y);
+    let width = emu(chart.width.max(1.0));
+    let height = emu(chart.height.max(1.0));
+    let transform = frame_transform("p", x, y, width, height, chart.rotation, chart.flip);
     xml.push_str(&format!(
-        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{sp_id}\" name=\"Chart {sp_id}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{width}\" cy=\"{height}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"{relationship_id}\"/></a:graphicData></a:graphic></p:graphicFrame>"
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{sp_id}\" name=\"Chart {sp_id}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>{transform}<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"{relationship_id}\"/></a:graphicData></a:graphic></p:graphicFrame>"
     ));
 }
 
-fn video_to_xml(video: &SlideVideo, media: Option<&MediaPart>, sp_id: u32, xml: &mut String) {
-    let Some(media) = media.filter(|media| !media.bytes.is_empty() || media.external_url.is_some())
-    else {
+fn video_to_xml(video: &SlideVideo, resources: &SlideResources, sp_id: u32, xml: &mut String) {
+    let Some(media) = resources.videos.get(&video.id) else {
         placeholder_box_to_xml(
             video.x,
             video.y,
@@ -672,14 +772,35 @@ fn video_to_xml(video: &SlideVideo, media: Option<&MediaPart>, sp_id: u32, xml: 
         );
         return;
     };
-    let x = (video.x * 9525.0) as i64;
-    let y = (video.y * 9525.0) as i64;
-    let width = (video.width.max(1.0) * 9525.0) as i64;
-    let height = (video.height.max(1.0) * 9525.0) as i64;
+    let x = emu(video.x);
+    let y = emu(video.y);
+    let width = emu(video.width.max(1.0));
+    let height = emu(video.height.max(1.0));
+    let rid = &media.relationship_id;
+    xml.push_str(&format!(r#"<p:pic><p:nvPicPr><p:cNvPr id="{sp_id}" name="Video {sp_id}"><a:hlinkClick r:id="" action="ppaction://media"/></p:cNvPr><p:cNvPicPr/><p:nvPr><a:videoFile r:link="{rid}"/>"#));
+    if !media.external {
+        xml.push_str(&format!(r#"<p:extLst><p:ext uri="{{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}}"><p14:media xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" r:embed="{rid}Media"/></p:ext></p:extLst>"#));
+    }
+    xml.push_str("</p:nvPr></p:nvPicPr>");
+    picture_fill(
+        xml,
+        resources.images.get(&video.id),
+        &video.alpha_modifiers,
+        video.crop.as_ref(),
+    );
+    let transform = frame_transform("a", x, y, width, height, video.rotation, video.flip);
     xml.push_str(&format!(
-        "<p:pic><p:nvPicPr><p:cNvPr id=\"{sp_id}\" name=\"Video {sp_id}\"/><p:cNvPicPr/><p:nvPr><a:videoFile r:link=\"{}\"/></p:nvPr></p:nvPicPr><p:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{width}\" cy=\"{height}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val=\"111827\"/></a:solidFill></p:spPr></p:pic>",
-        media.relationship_id
+        r#"<p:spPr>{transform}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
     ));
+}
+
+fn flip_attributes(flip: Flip) -> &'static str {
+    match (flip.horizontal, flip.vertical) {
+        (true, true) => r#" flipH="1" flipV="1""#,
+        (true, false) => r#" flipH="1""#,
+        (false, true) => r#" flipV="1""#,
+        (false, false) => "",
+    }
 }
 
 fn group_to_xml(
@@ -689,95 +810,154 @@ fn group_to_xml(
     next_id: &mut u32,
     shape_ids: &mut HashMap<Uuid, u32>,
     xml: &mut String,
-) {
-    let (x, y, width, height) = group_bounds(&group.elements);
-    let x = (x * 9525.0) as i64;
-    let y = (y * 9525.0) as i64;
-    let width = (width.max(1.0) * 9525.0) as i64;
-    let height = (height.max(1.0) * 9525.0) as i64;
+) -> Result<(), String> {
+    let t = group.resolved_transform();
+    let units = |r: SlideRect| [r.x, r.y, r.width, r.height].map(emu);
+    let [x, y, w, h] = units(t.frame);
+    let [ox, oy, cw, ch] = units(t.child);
+    let rot = (t.rotation * 60000.).round() as i64;
+    let flip = flip_attributes(t.flip);
     xml.push_str(&format!(
-        "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"{sp_id}\" name=\"Group {sp_id}\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{width}\" cy=\"{height}\"/><a:chOff x=\"{x}\" y=\"{y}\"/><a:chExt cx=\"{width}\" cy=\"{height}\"/></a:xfrm></p:grpSpPr>"
+        r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{sp_id}" name="Group {sp_id}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="{rot}"{flip}><a:off x="{x}" y="{y}"/><a:ext cx="{w}" cy="{h}"/><a:chOff x="{ox}" y="{oy}"/><a:chExt cx="{cw}" cy="{ch}"/></a:xfrm></p:grpSpPr>"#
     ));
     for element in &group.elements {
-        element_to_xml(element, resources, next_id, shape_ids, xml);
+        element_to_xml(element, resources, next_id, shape_ids, xml)?;
     }
     xml.push_str("</p:grpSp>");
+    Ok(())
 }
 
-fn element_bounds(element: &SlideElement) -> (f32, f32, f32, f32) {
-    match element {
-        SlideElement::TextBox(value) => (value.x, value.y, value.width, value.height),
-        SlideElement::Image(value) => (value.x, value.y, value.width, value.height),
-        SlideElement::Shape(value) => (value.x, value.y, value.width, value.height),
-        SlideElement::Chart(value) => (value.x, value.y, value.width, value.height),
-        SlideElement::Table(value) => (value.x, value.y, value.width, value.height),
-        SlideElement::Video(value) => (value.x, value.y, value.width, value.height),
-        SlideElement::Group(value) => group_bounds(&value.elements),
+const TILE_ANCHORS: [(&str, [syntra_doc_engine::slides::TileAxis; 2]); 9] = {
+    use syntra_doc_engine::slides::TileAxis::*;
+    [
+        ("tl", [Start, Start]),
+        ("t", [Center, Start]),
+        ("tr", [End, Start]),
+        ("l", [Start, Center]),
+        ("ctr", [Center, Center]),
+        ("r", [End, Center]),
+        ("bl", [Start, End]),
+        ("b", [Center, End]),
+        ("br", [End, End]),
+    ]
+};
+fn tile_flip(flip: syntra_doc_engine::slides::TileFlip) -> &'static str {
+    use syntra_doc_engine::slides::TileFlip;
+    match flip {
+        TileFlip::None => "none",
+        TileFlip::X => "x",
+        TileFlip::Y => "y",
+        TileFlip::XY => "xy",
     }
 }
-
-fn group_bounds(elements: &[SlideElement]) -> (f32, f32, f32, f32) {
-    if elements.is_empty() {
-        return (0.0, 0.0, 1.0, 1.0);
-    }
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for element in elements {
-        let (x, y, width, height) = element_bounds(element);
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x + width);
-        max_y = max_y.max(y + height);
-    }
-    (min_x, min_y, max_x - min_x, max_y - min_y)
+fn offsets(name: &str, rect: syntra_doc_engine::slides::RelativeRect) -> String {
+    format!(
+        r#"<a:{name} l="{}" t="{}" r="{}" b="{}"/>"#,
+        rect.l, rect.t, rect.r, rect.b
+    )
 }
-
 fn background_to_xml(
     background: &syntra_doc_engine::slides::Background,
-    resources: &SlideResources,
+    media: Option<&MediaPart>,
     xml: &mut String,
 ) {
     use syntra_doc_engine::slides::Background;
     match background {
+        Background::Inherit => {}
+        Background::None => xml.push_str("<p:bg><p:bgPr><a:noFill/></p:bgPr></p:bg>"),
         Background::Solid(color) => xml.push_str(&format!(
-            "<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>",
-            escape_xml(color.trim_start_matches('#'))
+            "<p:bg><p:bgPr><a:solidFill>{}</a:solidFill><a:effectLst/></p:bgPr></p:bg>",
+            color_xml(color)
         )),
-        Background::Gradient(start, end, angle) => xml.push_str(&format!(
-            "<p:bg><p:bgPr><a:gradFill><a:gsLst><a:gs pos=\"0\"><a:srgbClr val=\"{}\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\"{}\"/></a:gs></a:gsLst><a:lin ang=\"{}\" scaled=\"1\"/></a:gradFill><a:effectLst/></p:bgPr></p:bg>",
-            escape_xml(start.trim_start_matches('#')),
-            escape_xml(end.trim_start_matches('#')),
-            (*angle * 60_000.0) as i64
-        )),
-        Background::Image(_) => {
-            if let Some(media)=resources.background_id.and_then(|id|resources.images.get(&id)).filter(|m|!m.bytes.is_empty()||m.external_url.is_some()) {
-                let attr=if media.external_url.is_some(){"link"}else{"embed"};
-                xml.push_str(&format!("<p:bg><p:bgPr><a:blipFill><a:blip r:{attr}=\"{}\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>",escape_xml(&media.relationship_id)));
+        Background::Pattern(fill) => {
+            xml.push_str("<p:bg><p:bgPr><a:pattFill");
+            if let Some(name) = &fill.preset {
+                xml.push_str(&format!(r#" prst="{}""#, escape_xml(name)));
             }
+            xml.push('>');
+            for (tag, color) in [("fgClr", &fill.foreground), ("bgClr", &fill.background)] {
+                if let Some(value) = color {
+                    xml.push_str(&format!("<a:{tag}>{}</a:{tag}>", color_xml(value)));
+                }
+            }
+            xml.push_str("</a:pattFill><a:effectLst/></p:bgPr></p:bg>");
+        }
+        Background::Gradient(fill) => {
+            use syntra_doc_engine::slides::{GradientGeometry, GradientPath};
+            let flip = tile_flip(fill.flip);
+            xml.push_str(&format!(
+                r#"<p:bg><p:bgPr><a:gradFill flip="{flip}"><a:gsLst>"#
+            ));
+            for stop in &fill.stops {
+                xml.push_str(&format!(
+                    r#"<a:gs pos="{}">{}</a:gs>"#,
+                    stop.position,
+                    color_xml(&stop.color)
+                ));
+            }
+            xml.push_str("</a:gsLst>");
+            match fill.geometry {
+                GradientGeometry::Linear { angle, scaled } => xml.push_str(&format!(
+                    r#"<a:lin ang="{angle}" scaled="{}"/>"#,
+                    u8::from(scaled)
+                )),
+                GradientGeometry::Path { path, focus } => {
+                    let kind = match path {
+                        GradientPath::Circle => "circle",
+                        GradientPath::Shape => "shape",
+                        GradientPath::Rect => "rect",
+                    };
+                    xml.push_str(&format!(r#"<a:path path="{kind}">"#));
+                    if let Some(rect) = focus {
+                        xml.push_str(&offsets("fillToRect", rect));
+                    }
+                    xml.push_str("</a:path>");
+                }
+            }
+            if let Some(rect) = fill.tile {
+                xml.push_str(&offsets("tileRect", rect));
+            }
+            xml.push_str("</a:gradFill><a:effectLst/></p:bgPr></p:bg>");
+        }
+        Background::Image(fill) => {
+            use syntra_doc_engine::slides::ImagePlacement;
+            if media.is_none() {
+                return;
+            }
+            xml.push_str("<p:bg><p:bgPr><a:blipFill");
+            if fill.dpi != 0 {
+                xml.push_str(&format!(r#" dpi="{}""#, fill.dpi));
+            }
+            xml.push('>');
+            write_blip(xml, media, &fill.alpha_modifiers);
+            if fill.source != Default::default() {
+                xml.push_str(&offsets("srcRect", fill.source));
+            }
+            match fill.placement {
+                ImagePlacement::Stretch(dest) => {
+                    xml.push_str("<a:stretch>");
+                    xml.push_str(&offsets("fillRect", dest));
+                    xml.push_str("</a:stretch>");
+                }
+                ImagePlacement::Tile(tile) => {
+                    let anchor = TILE_ANCHORS
+                        .iter()
+                        .find(|(_, axes)| *axes == tile.anchor)
+                        .unwrap()
+                        .0;
+                    let [tx, ty] = tile.offset;
+                    let [sx, sy] = tile.scale;
+                    let flip = tile_flip(tile.flip);
+                    xml.push_str(&format!(r#"<a:tile tx="{tx}" ty="{ty}" sx="{sx}" sy="{sy}" flip="{flip}" algn="{anchor}"/>"#));
+                }
+            }
+            xml.push_str("</a:blipFill><a:effectLst/></p:bgPr></p:bg>");
         }
     }
 }
 
-fn transition_to_xml(slide: &Slide, xml: &mut String) {
-    use syntra_doc_engine::slides::TransitionType;
-    let Some(transition) = &slide.transition else {
-        return;
-    };
-    let effect = match transition.transition_type {
-        TransitionType::None => return,
-        TransitionType::Fade => "<p:fade/>",
-        TransitionType::Slide | TransitionType::Push => "<p:push dir=\"l\"/>",
-        TransitionType::Zoom => "<p:zoom dir=\"in\"/>",
-        TransitionType::Flip => "<p:flip dir=\"l\"/>",
-        TransitionType::Dissolve => "<p:dissolve/>",
-    };
-    xml.push_str(&format!(
-        "<p:transition xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" p14:dur=\"{}\">{effect}</p:transition>",
-        transition.duration_ms
-    ));
-}
+#[path = "pptx_transition.rs"]
+mod transition;
 
 #[path = "pptx_animation.rs"]
 mod animation;
@@ -793,10 +973,10 @@ fn placeholder_box_to_xml(
     sp_id: u32,
     xml: &mut String,
 ) {
-    let x_emu = (x * 9525.0) as i64;
-    let y_emu = (y * 9525.0) as i64;
-    let w_emu = (width.max(1.0) * 9525.0) as i64;
-    let h_emu = (height.max(1.0) * 9525.0) as i64;
+    let x_emu = emu(x);
+    let y_emu = emu(y);
+    let w_emu = emu(width.max(1.0));
+    let h_emu = emu(height.max(1.0));
 
     xml.push_str(&format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{sp_id}\" name=\"Placeholder {sp_id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>"
@@ -818,8 +998,7 @@ fn write_chart_parts(
         match element {
             SlideElement::Chart(chart) => {
                 if let Some((_, chart_number)) = resources.charts.get(&chart.id) {
-                    zip.start_file(format!("ppt/charts/chart{chart_number}.xml"))?;
-                    write!(zip, "{}", chart_part_xml(chart)?).map_err(|error| error.to_string())?;
+                    chart::write_embedded(zip, *chart_number, chart)?;
                 }
             }
             SlideElement::Group(group) => {
@@ -831,245 +1010,22 @@ fn write_chart_parts(
     Ok(())
 }
 
-pub(crate) fn chart_part_xml(chart: &SlideChart) -> Result<String, String> {
-    let points = chart.data.datasets.iter().try_fold(
-        chart
-            .data
-            .labels
-            .len()
-            .checked_add(chart.data.datasets.len())
-            .ok_or("Native chart point budget exceeded")?,
-        |count, series| {
-            count
-                .checked_add(series.values.len())
-                .ok_or("Native chart point budget exceeded")
-        },
-    )?;
-    if points > 100_000 {
-        return Err("Native chart point budget exceeded".into());
-    }
-    let (tag, prefix, suffix, axes) = match chart.chart_type {
-        ChartType::Bar => (
-            "barChart",
-            "<c:barDir val=\"col\"/><c:grouping val=\"clustered\"/>",
-            "",
-            true,
-        ),
-        ChartType::Line => (
-            "lineChart",
-            "<c:grouping val=\"standard\"/>",
-            "<c:marker val=\"1\"/>",
-            true,
-        ),
-        ChartType::Pie => ("pieChart", "<c:varyColors val=\"1\"/>", "", false),
-        ChartType::Doughnut => (
-            "doughnutChart",
-            "<c:varyColors val=\"1\"/>",
-            "<c:holeSize val=\"50\"/>",
-            false,
-        ),
-        ChartType::Scatter => (
-            "scatterChart",
-            "<c:scatterStyle val=\"lineMarker\"/>",
-            "",
-            true,
-        ),
-        ChartType::Area => ("areaChart", "<c:grouping val=\"standard\"/>", "", true),
-    };
-    let style = chart.data.presentation.as_ref();
-    let prefix = if matches!(chart.chart_type, ChartType::Bar) {
-        format!(
-            "<c:barDir val=\"{}\"/><c:grouping val=\"{}\"/>",
-            if style.is_some_and(|s| s.horizontal) {
-                "bar"
-            } else {
-                "col"
-            },
-            escape_xml(
-                style
-                    .and_then(|s| s.grouping.as_deref())
-                    .unwrap_or("clustered")
-            )
-        )
-    } else if matches!(chart.chart_type, ChartType::Pie | ChartType::Doughnut) {
-        format!(
-            "<c:varyColors val=\"{}\"/>",
-            u8::from(style.map(|s| s.vary_colors).unwrap_or(true))
-        )
-    } else {
-        prefix.into()
-    };
-    let mut xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart>{}<c:plotArea><c:layout/><c:{tag}>{prefix}"#,
-        chart_style::title_xml(style.and_then(|s| s.title.as_deref()), style)
-    );
-    for (series_index, dataset) in chart.data.datasets.iter().enumerate() {
-        xml.push_str(&format!(
-            "<c:ser><c:idx val=\"{series_index}\"/><c:order val=\"{series_index}\"/><c:tx><c:v>{}</c:v></c:tx>",
-            escape_xml(&dataset.name)
-        ));
-        // Standalone chart parts must not depend on an application's implicit
-        // theme palette. LibreOffice also needs explicit per-point pie fills.
-        let series_color = chart_style::series_color(dataset.color.as_deref(), series_index);
-        xml.push_str(&format!(
-            "<c:spPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></c:spPr>",
-            series_color.trim_start_matches('#')
-        ));
-        let colors = style.and_then(|s| s.point_colors.get(series_index));
-        for i in 0..dataset.values.len() {
-            let explicit = colors.and_then(|c| c.get(i)).and_then(Option::as_deref);
-            if matches!(chart.chart_type, ChartType::Pie | ChartType::Doughnut)
-                || explicit.is_some()
-            {
-                let fallback = if style.map(|s| s.vary_colors).unwrap_or(true) {
-                    chart_style::series_color(None, i)
-                } else {
-                    series_color.clone()
-                };
-                let color = chart_style::series_color(explicit.or(Some(&fallback)), i);
-                xml.push_str(&format!("<c:dPt><c:idx val=\"{i}\"/><c:spPr><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill></c:spPr></c:dPt>",color.trim_start_matches('#')));
-            }
-        }
-        if matches!(chart.chart_type, ChartType::Scatter) {
-            xml.push_str("<c:xVal><c:numLit>");
-            xml.push_str(&format!("<c:ptCount val=\"{}\"/>", dataset.values.len()));
-            for index in 0..dataset.values.len() {
-                xml.push_str(&format!(
-                    "<c:pt idx=\"{index}\"><c:v>{}</c:v></c:pt>",
-                    index + 1
-                ));
-            }
-            xml.push_str("</c:numLit></c:xVal><c:yVal>");
-        } else {
-            xml.push_str("<c:cat><c:strLit>");
-            xml.push_str(&format!("<c:ptCount val=\"{}\"/>", chart.data.labels.len()));
-            for (index, label) in chart.data.labels.iter().enumerate() {
-                xml.push_str(&format!(
-                    "<c:pt idx=\"{index}\"><c:v>{}</c:v></c:pt>",
-                    escape_xml(label)
-                ));
-            }
-            xml.push_str("</c:strLit></c:cat><c:val>");
-        }
-        xml.push_str("<c:numLit><c:formatCode>General</c:formatCode>");
-        xml.push_str(&format!("<c:ptCount val=\"{}\"/>", dataset.values.len()));
-        for (index, value) in dataset.values.iter().enumerate() {
-            xml.push_str(&format!("<c:pt idx=\"{index}\"><c:v>{value}</c:v></c:pt>"));
-        }
-        xml.push_str("</c:numLit>");
-        xml.push_str(if matches!(chart.chart_type, ChartType::Scatter) {
-            "</c:yVal>"
-        } else {
-            "</c:val>"
-        });
-        xml.push_str("</c:ser>");
-    }
-    if let Some(style) = style {
-        xml.push_str(&chart_style::labels_xml(&style.labels));
-    }
-    if matches!(chart.chart_type, ChartType::Bar) {
-        xml.push_str(&format!(
-            "<c:gapWidth val=\"{}\"/>",
-            style
-                .and_then(|s| s.gap_width)
-                .unwrap_or(150.)
-                .clamp(0., 500.)
-                .round() as u32
-        ));
-    }
-    if axes {
-        xml.push_str("<c:axId val=\"123456\"/><c:axId val=\"654321\"/>");
-    }
-    if matches!(chart.chart_type, ChartType::Doughnut) {
-        xml.push_str(&format!(
-            "<c:holeSize val=\"{}\"/>",
-            style
-                .and_then(|s| s.hole_size)
-                .unwrap_or(50.)
-                .clamp(10., 90.) as u32
-        ));
-    } else {
-        xml.push_str(suffix);
-    }
-    if matches!(chart.chart_type, ChartType::Pie | ChartType::Doughnut)
-        && let Some(angle) = style.and_then(|s| s.first_slice_angle)
-    {
-        xml.push_str(&format!("<c:firstSliceAng val=\"{}\"/>", angle as u32));
-    }
-    xml.push_str(&format!("</c:{tag}>"));
-    if axes {
-        xml.push_str(&chart_style::axis_xml(
-            "catAx",
-            123456,
-            654321,
-            style.map(|s| &s.category_axis),
-            style,
-        ));
-        xml.push_str(&chart_style::axis_xml(
-            "valAx",
-            654321,
-            123456,
-            style.map(|s| &s.value_axis),
-            style,
-        ));
-    }
-    xml.push_str("</c:plotArea>");
-    if let Some(style) = style.filter(|s| s.show_legend) {
-        xml.push_str(&format!(
-            "<c:legend><c:legendPos val=\"{}\"/><c:layout/><c:overlay val=\"0\"/></c:legend>",
-            escape_xml(match style.legend_position.as_str() {
-                "right" => "r",
-                "left" => "l",
-                "top" => "t",
-                "bottom" => "b",
-                s => s,
-            })
-        ));
-    }
-    xml.push_str("<c:plotVisOnly val=\"1\"/></c:chart>");
-    if let Some(style) = style {
-        xml.push_str(&chart_style::text_properties_xml(style));
-    }
-    xml.push_str("</c:chartSpace>");
-    if xml.len() as u64 > crate::ooxml::MAX_PART_BYTES {
-        return Err("Native chart XML exceeds the Office part expansion budget".into());
-    }
-    Ok(xml)
-}
-
 fn text_box_to_xml(tb: &TextBox, sp_id: u32, resources: &SlideResources, xml: &mut String) {
-    let rotation = (tb.rotation * 60000.0) as i64;
-    let x_emu = (tb.x * 9525.0) as i64;
-    let y_emu = (tb.y * 9525.0) as i64;
-    let w_emu = (tb.width * 9525.0) as i64;
-    let h_emu = (tb.height * 9525.0) as i64;
-
     xml.push_str(&format!(
         r#"<p:sp><p:nvSpPr><p:cNvPr id="{sp_id}" name="TextBox {sp_id}"/><p:cNvSpPr txBox="1"/>"#
     ));
-    let placeholder = match tb.role {
-        Some(TextBoxRole::Title) => Some("title"),
-        Some(TextBoxRole::Body) => Some("body"),
-        Some(TextBoxRole::Other) | None => None,
-    };
-    if let Some(kind) = placeholder {
-        // The generated blank layout has no inherited indices. Keep each placeholder distinct.
-        xml.push_str(&format!(
-            r#"<p:nvPr><p:ph type="{kind}" idx="{sp_id}"/></p:nvPr>"#
-        ));
+    if let Some(slot) = resources.slots.get(&tb.id) {
+        xml.push_str(&layout_export::marker(slot));
     } else {
         xml.push_str("<p:nvPr/>");
     }
-    xml.push_str("</p:nvSpPr>");
-    xml.push_str(&format!(
-        "<p:spPr><a:xfrm rot=\"{rotation}\"><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>",
-        x_emu, y_emu, w_emu, h_emu
-    ));
+    xml.push_str("</p:nvSpPr><p:spPr>");
+    if !resources.inherited.contains(&tb.id) {
+        xml.push_str(&layout_export::transform(tb.geometry()));
+    }
+    xml.push_str(r#"<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>"#);
     if let Some(color) = &tb.background_color {
-        xml.push_str(&format!(
-            "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
-            escape_xml(color.trim_start_matches('#'))
-        ));
+        xml.push_str(&solid_fill_xml(color));
     }
     slide_border_to_xml(tb.border.as_ref(), xml);
     xml.push_str("</p:spPr>");
@@ -1078,64 +1034,16 @@ fn text_box_to_xml(tb: &TextBox, sp_id: u32, resources: &SlideResources, xml: &m
         tb.text_layout.as_ref(),
         tb.padding,
         "p:txBody",
+        Some((tb.placeholder.as_ref(), &tb.text_levels)),
         resources,
         xml,
     );
     xml.push_str("</p:sp>");
 }
 
-fn run_to_xml(run: &SlideTextRun, resources: &SlideResources, xml: &mut String) {
-    xml.push_str("<a:r>");
-    let has_props = run.bold
-        || run.italic
-        || run.underline
-        || run.strikethrough
-        || run.font_size.is_some()
-        || run.color.is_some()
-        || run.font_family.is_some()
-        || run.link.is_some();
-    if has_props {
-        xml.push_str("<a:rPr lang=\"en-US\"");
-        if run.bold {
-            xml.push_str(" b=\"1\"");
-        }
-        if run.italic {
-            xml.push_str(" i=\"1\"");
-        }
-        if run.underline {
-            xml.push_str(" u=\"sng\"");
-        }
-        if run.strikethrough {
-            xml.push_str(" strike=\"sngStrike\"");
-        }
-        if let Some(size) = run.font_size {
-            xml.push_str(&format!(" sz=\"{}\"", (size * 100.0) as u32));
-        }
-        xml.push('>');
-        if let Some(ref color) = run.color {
-            let c = color.trim_start_matches('#');
-            xml.push_str(&format!(
-                "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
-                escape_xml(c)
-            ));
-        }
-        if let Some(ref font) = run.font_family {
-            xml.push_str(&format!(
-                "<a:latin typeface=\"{0}\"/><a:ea typeface=\"{0}\"/><a:cs typeface=\"{0}\"/>",
-                escape_xml(font)
-            ));
-        }
-        if let Some(id) = run.link.as_ref().and_then(|url| resources.links.get(url)) {
-            xml.push_str(&format!("<a:hlinkClick r:id=\"{}\"/>", escape_xml(id)));
-        }
-        xml.push_str("</a:rPr>");
-    } else {
-        xml.push_str("<a:rPr lang=\"en-US\"/>");
-    }
-    xml.push_str(&format!("<a:t>{}</a:t>", escape_xml(&run.text)));
-    xml.push_str("</a:r>");
-}
-
+#[path = "pptx_text_styles.rs"]
+mod text_styles;
+use text_styles::*;
 fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1145,38 +1053,101 @@ fn escape_xml(s: &str) -> String {
 }
 
 /// Parse a `.pptx` byte slice into a [`Presentation`].
-pub fn pptx_to_presentation(bytes: &[u8]) -> Result<Presentation, String> {
-    crate::ooxml::validate(bytes)?;
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    let title = read_title(&mut archive).unwrap_or_else(|| "Imported Presentation".to_string());
-
-    let slide_names = ordered_slide_parts(&mut archive)?;
-
-    external_import::import(&mut archive, &slide_names, title)
+pub fn pptx_to_presentation(
+    bytes: &[u8],
+) -> Result<Presentation, syntra_doc_engine::diagnostic::Diagnostic> {
+    use syntra_doc_engine::diagnostic::{Category, Diagnostic};
+    let mut package = crate::ooxml::validate(bytes, crate::ExportFormat::Pptx)?;
+    let (presentation, links) = package.read_main()?;
+    let crate::ooxml::Package {
+        mut archive,
+        root,
+        main,
+        strict,
+        extended_properties,
+    } = package;
+    let title = opc::target(&root, "core-properties")
+        .map_err(|msg| {
+            Diagnostic::new(
+                Category::InvalidRelationship,
+                "_rels/.rels",
+                "core-properties",
+                msg,
+            )
+        })?
+        .map(|path| {
+            opc::part(&mut archive, path)
+                .map_err(|msg| Diagnostic::new(Category::InvalidXml, path, "coreProperties", msg))
+        })
+        .transpose()?
+        .and_then(|props| props.child("title").map(opc::Node::all_text))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "Imported Presentation".into());
+    let slide_names = ordered_slide_parts(&links, &presentation)
+        .map_err(|msg| Diagnostic::new(Category::InvalidRelationship, &main, "sldIdLst", msg))?;
+    let sections = sections::read(&presentation, &slide_names)
+        .map_err(|msg| Diagnostic::new(Category::InvalidModel, &main, "sectionLst", msg))?;
+    let mut deck = external_import::import(
+        &mut archive,
+        &presentation,
+        &links,
+        &slide_names,
+        title,
+        sections,
+    )
+    .map_err(|msg| Diagnostic::new(Category::InvalidModel, &main, "slides", msg))?;
+    deck.metadata.extended_properties = extended_properties;
+    if strict {
+        deck.metadata
+            .import_warnings
+            .insert(0, crate::ooxml::STRICT_CONVERSION.into());
+    }
+    opc::model_budget(&deck)
+        .map_err(|msg| Diagnostic::new(Category::ResourceLimit, &main, "/", msg))?;
+    Ok(deck)
 }
 
 /// The presentation relationship list defines slide order, independently of ZIP names.
-fn ordered_slide_parts(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<Vec<String>, String> {
-    let links = crate::ooxml_import::relationships(archive, "ppt/presentation.xml")?;
-    let presentation = crate::ooxml_import::part(archive, "ppt/presentation.xml")?;
+fn ordered_slide_parts(
+    links: &opc::Links,
+    presentation: &opc::Node,
+) -> Result<Vec<(u32, String)>, String> {
     let mut slides = Vec::new();
-    for slide in presentation.descendants("sldId") {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    // Sections and custom shows can also contain sldId nodes. Only the
+    // direct children of the main list participate in the presentation.
+    use crate::ooxml_import::Namespace;
+    let mut lists = presentation
+        .children
+        .iter()
+        .filter(|n| n.name == "sldIdLst" && n.namespace == Namespace::Presentation);
+    let list = lists.next();
+    if presentation.name != "presentation" || lists.next().is_some() {
+        return Err("Invalid presentation or ambiguous slide list".into());
+    }
+    for slide in list
+        .into_iter()
+        .flat_map(|list| &list.children)
+        .filter(|n| n.name == "sldId" && n.namespace == Namespace::Presentation)
+    {
+        let id = slide
+            .attrs
+            .get("id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|id| (256..=2147483647).contains(id) && ids.insert(*id))
+            .ok_or("Invalid or duplicate slide ID")?;
         let relation = slide
             .attr("r:id")
             .and_then(|id| links.get(id))
             .filter(|r| !r.external && r.kind.ends_with("/slide"))
-            .ok_or("Unresolved slide relationship")?;
-        if !relation.target.starts_with("ppt/slides/") || !relation.target.ends_with(".xml") {
-            return Err("Invalid slide relationship target".into());
+            .ok_or_else(|| format!("Unresolved slide relationship for {id}"))?;
+        if !seen.insert(&relation.target) {
+            return Err(format!("Duplicate slide part {}", relation.target));
         }
-        slides.push(relation.target.clone());
+        slides.push((id, relation.target.clone()));
     }
     Ok(slides)
-}
-fn read_title(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Option<String> {
-    let root = crate::ooxml_import::optional(archive, "docProps/core.xml").ok()??;
-    let title = root.desc("title")?.all_text();
-    (!title.is_empty()).then_some(title)
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,16 +1247,20 @@ mod tests {
             "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZpK0AAAAASUVORK5CYII=",
         );
         slide.elements.push(SlideElement::Chart(SlideChart {
+            workbook: None,
+            rotation: 0.,
+            flip: Default::default(),
             id: Uuid::new_v4(),
             x: 150.0,
             y: 20.0,
             width: 300.0,
             height: 180.0,
-            chart_type: ChartType::Bar,
+            chart_type: syntra_doc_engine::slides::ChartType::Bar,
             data: ChartData {
                 presentation: None,
                 labels: vec!["Q1".into(), "Q2".into()],
                 datasets: vec![Dataset {
+                    x_values: None,
                     name: "Revenue".into(),
                     values: vec![10.0, 12.0],
                     color: Some("#2563EB".into()),
@@ -1293,8 +1268,11 @@ mod tests {
             },
         }));
         slide.elements.push(SlideElement::Group(ElementGroup {
+            transform: None,
             id: Uuid::new_v4(),
             elements: vec![SlideElement::Shape(Shape {
+                text_layout: None,
+                flip: Default::default(),
                 id: Uuid::new_v4(),
                 x: 20.0,
                 y: 220.0,
@@ -1308,6 +1286,11 @@ mod tests {
             })],
         }));
         slide.elements.push(SlideElement::Video(SlideVideo {
+            rotation: 0.,
+            flip: Default::default(),
+            poster: None,
+            crop: None,
+            alpha_modifiers: vec![],
             id: Uuid::new_v4(),
             x: 150.0,
             y: 220.0,

@@ -1,13 +1,16 @@
-#[cfg(test)]
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use crate::config::StorageConfig;
 use crate::error::AppError;
 use uuid::Uuid;
 
-use crate::middleware::request_observability::with_database_stage;
+use crate::middleware::request_observability::{
+    current_write_trace, observe_statement, with_database_stage,
+};
 use crate::services::s3_storage::S3Storage;
 
 /// Scanner state retains at most 64 open directory iterators, never an entire
@@ -92,6 +95,11 @@ fn symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
 pub enum StorageBackend {
     Local(StorageService),
     S3(S3Storage),
+}
+
+pub(super) enum BlobData<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<Vec<u8>>),
 }
 
 impl StorageBackend {
@@ -296,9 +304,20 @@ impl StorageBackend {
         data: &[u8],
         content_type: &str,
     ) -> Result<(), AppError> {
+        self.write_blob(path, BlobData::Borrowed(data), content_type)
+            .await
+    }
+
+    pub(super) async fn write_blob(
+        &self,
+        path: &str,
+        data: BlobData<'_>,
+        content_type: &str,
+    ) -> Result<(), AppError> {
         let path = StorageService::checked_relative_path(path)?
             .to_string_lossy()
             .replace('\\', "/");
+        let start = Instant::now();
         let lease = match self.registry() {
             Some(db) => Some(
                 with_database_stage(
@@ -309,32 +328,83 @@ impl StorageBackend {
             ),
             None => None,
         };
-        let result = match self {
+        let (lease, local) = match self {
             Self::Local(storage) => {
-                let full_path = storage.verified_path(&path).await?;
-                if let Some(parent) = full_path.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|error| AppError::Storage(error.to_string()))?;
-                }
-                tokio::fs::write(full_path, data)
-                    .await
-                    .map_err(|error| AppError::Storage(error.to_string()))
+                let reserved = Instant::now();
+                let data = match data {
+                    BlobData::Borrowed(bytes) => Arc::new(bytes.to_vec()),
+                    BlobData::Shared(bytes) => bytes,
+                };
+                // Keep the heartbeat alive until the blocking job actually
+                // returns, even if the request stops awaiting its result.
+                let trace = current_write_trace();
+                let (lease, times) = storage
+                    .on_path(&path, move |file, queued, started| {
+                        if let Some(parent) = file.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let ready = Instant::now();
+                        let file = fs::File::create(file);
+                        let opened = Instant::now();
+                        if let Some(trace) = trace {
+                            trace.file_create(ready, opened, file.is_ok());
+                        }
+                        let mut file = file?;
+                        file.write_all(&data)?;
+                        let written = Instant::now();
+                        drop(file);
+                        Ok((
+                            lease,
+                            [
+                                reserved,
+                                queued,
+                                started,
+                                ready,
+                                opened,
+                                written,
+                                Instant::now(),
+                            ],
+                        ))
+                    })
+                    .await?;
+                (lease, Some((times, Instant::now())))
             }
-            Self::S3(storage) => storage.put_object(&path, data, content_type).await,
+            Self::S3(storage) => {
+                let data = match &data {
+                    BlobData::Borrowed(bytes) => *bytes,
+                    BlobData::Shared(bytes) => bytes.as_slice(),
+                };
+                storage.put_object(&path, data, content_type).await?;
+                (lease, None)
+            }
         };
-        result?;
-        if let Some(lease) = lease {
-            with_database_stage("blob_write_finish", lease.finish()).await?;
+        let finish = match lease {
+            Some(lease) => with_database_stage("blob_write_finish", lease.finish()).await,
+            None => Ok(()),
+        };
+        if let Some(([reserved, queued, started, ready, opened, written, closed], resumed)) = local
+        {
+            observe_statement(|db, _| {
+                db.record_local_write([
+                    start,
+                    reserved,
+                    queued,
+                    started,
+                    ready,
+                    opened,
+                    written,
+                    closed,
+                    resumed,
+                    Instant::now(),
+                ])
+            });
         }
-        Ok(())
+        finish
     }
 
     pub async fn read_file(&self, path: &str) -> Result<Vec<u8>, AppError> {
         match self {
-            Self::Local(storage) => tokio::fs::read(storage.verified_path(path).await?)
-                .await
-                .map_err(|error| AppError::Storage(error.to_string())),
+            Self::Local(storage) => storage.on_path(path, |file, _, _| fs::read(file)).await,
             Self::S3(storage) => {
                 let path = StorageService::checked_relative_path(path)?
                     .to_string_lossy()
@@ -347,11 +417,12 @@ impl StorageBackend {
     pub async fn delete_file(&self, path: &str) -> Result<(), AppError> {
         match self {
             Self::Local(storage) => {
-                match tokio::fs::remove_file(storage.verified_path(path).await?).await {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(AppError::Storage(error.to_string())),
-                }
+                storage
+                    .on_path(path, |file, _, _| match fs::remove_file(file) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        result => result,
+                    })
+                    .await
             }
             Self::S3(storage) => {
                 let path = StorageService::checked_relative_path(path)?
@@ -365,9 +436,7 @@ impl StorageBackend {
     #[cfg(test)]
     async fn exists(&self, path: &str) -> Result<bool, AppError> {
         match self {
-            Self::Local(storage) => tokio::fs::try_exists(storage.resolve_path(path)?)
-                .await
-                .map_err(|error| AppError::Storage(error.to_string())),
+            Self::Local(storage) => storage.on_path(path, |file, _, _| file.try_exists()).await,
             Self::S3(storage) => {
                 let path = StorageService::checked_relative_path(path)?
                     .to_string_lossy()
@@ -459,106 +528,43 @@ impl StorageService {
         }
     }
 
-    /// Reject symlinks and Windows junction/reparse components before I/O.
-    /// Upload APIs never create directories as links; reconciliation also never
-    /// descends links encountered in the configured, dedicated storage root.
     async fn verified_path(&self, path: &str) -> Result<PathBuf, AppError> {
-        let mut current = self.base_path.clone();
-        let mut paths = vec![current.clone()];
-        if !path.is_empty() {
-            for component in Self::checked_relative_path(path)?.components() {
-                current.push(component);
-                paths.push(current.clone());
-            }
-        }
-        for component in paths {
-            match tokio::fs::symlink_metadata(component).await {
-                Ok(metadata) if symlink_or_reparse(&metadata) => {
-                    return Err(AppError::Storage(
-                        "Storage symlinks and reparse points are not permitted".into(),
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(AppError::Storage(e.to_string())),
-            }
-        }
-        Ok(current)
+        self.on_path(path, |file, _, _| Ok(file)).await
     }
 
-    #[cfg(test)]
-    fn resolve_path(&self, path: &str) -> Result<PathBuf, AppError> {
-        Ok(self.base_path.join(Self::checked_relative_path(path)?))
-    }
-
-    /// Persist `data` to disk under `<base>/<owner_id>/<file_name>` and return
-    /// the relative storage path.
-    #[cfg(test)]
-    pub fn save_file(
+    /// Check the root, every component and the leaf in the same blocking job
+    /// as the I/O. Do not enqueue a separate job or clone a path per component.
+    async fn on_path<T: Send + 'static>(
         &self,
-        owner_id: &Uuid,
-        file_name: &str,
-        data: &[u8],
-    ) -> Result<String, AppError> {
-        self.ensure_user_dir(owner_id)?;
-        let file_name = Self::sanitize_file_name(file_name);
-        let rel_path = format!("{}/{}", owner_id, file_name);
-        let full_path = self.base_path.join(&rel_path);
-
-        // Avoid overwriting an existing file with the same name by appending a
-        // short unique suffix when necessary.
-        let full_path = if full_path.exists() {
-            let stem = Path::new(&file_name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&file_name);
-            let ext = Path::new(&file_name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let suffix = &Uuid::new_v4().to_string()[..8];
-            let new_name = if ext.is_empty() {
-                format!("{stem}_{suffix}")
-            } else {
-                format!("{stem}_{suffix}.{ext}")
-            };
-            let new_rel = format!("{}/{}", owner_id, new_name);
-            let p = self.base_path.join(&new_rel);
-            fs::write(&p, data).map_err(|e| AppError::Storage(e.to_string()))?;
-            return Ok(new_rel);
+        path: &str,
+        action: impl FnOnce(PathBuf, Instant, Instant) -> std::io::Result<T> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let mut file = self.base_path.clone();
+        let relative = if path.is_empty() {
+            PathBuf::new()
         } else {
-            full_path
+            Self::checked_relative_path(path)?
         };
-
-        fs::write(&full_path, data).map_err(|e| AppError::Storage(e.to_string()))?;
-        Ok(rel_path)
-    }
-
-    /// Read the contents of the file at the given relative `path`.
-    #[cfg(test)]
-    pub fn read_file(&self, path: &str) -> Result<Vec<u8>, AppError> {
-        let full_path = self.resolve_path(path)?;
-        fs::read(&full_path).map_err(|e| AppError::Storage(e.to_string()))
-    }
-
-    /// Delete the file at the given relative `path`.
-    #[cfg(test)]
-    pub fn delete_file(&self, path: &str) -> Result<(), AppError> {
-        let full_path = self.resolve_path(path)?;
-        if full_path.exists() {
-            fs::remove_file(&full_path).map_err(|e| AppError::Storage(e.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// Ensure the per-user directory exists.
-    #[cfg(test)]
-    pub fn ensure_user_dir(&self, owner_id: &Uuid) -> Result<(), AppError> {
-        let dir = self.base_path.join(owner_id.to_string());
-        if !dir.exists() {
-            fs::create_dir_all(&dir).map_err(|e| AppError::Storage(e.to_string()))?;
-        }
-        Ok(())
+        let queued = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let check = |file: &Path| match fs::symlink_metadata(file) {
+                Ok(metadata) if symlink_or_reparse(&metadata) => Err(AppError::Storage(
+                    "Storage symlinks and reparse points are not permitted".into(),
+                )),
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(AppError::Storage(e.to_string())),
+            };
+            check(&file)?;
+            for component in relative.components() {
+                file.push(component);
+                check(&file)?;
+            }
+            action(file, queued, started).map_err(|e| AppError::Storage(e.to_string()))
+        })
+        .await
+        .map_err(|e| AppError::Storage(format!("Local storage worker failed: {e}")))?
     }
 }
 
@@ -614,6 +620,7 @@ mod tests {
             .unwrap();
         assert!(first.starts_with(&format!("{owner}/")));
         assert!(first.ends_with("/secret__.txt"));
+        assert!(!temp_dir.path().join("secret__.txt").exists());
         assert_ne!(first, second);
         assert_eq!(storage.read_file(&first).await.unwrap(), b"first");
         assert_eq!(storage.read_file(&second).await.unwrap(), b"second");
@@ -641,34 +648,25 @@ mod tests {
         assert!(!storage.exists("nested/output.bin").await.unwrap());
     }
 
-    #[test]
-    fn save_file_sanitizes_upload_name() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let storage = StorageService::new(temp_dir.path().to_str().unwrap());
-        let owner = Uuid::new_v4();
-
-        let path = storage
-            .save_file(&owner, "../secret\r\n.txt", b"payload")
-            .unwrap();
-
-        assert_eq!(path, format!("{owner}/secret__.txt"));
-        assert_eq!(storage.read_file(&path).unwrap(), b"payload");
-        assert!(!temp_dir.path().join("secret__.txt").exists());
-    }
-
-    #[test]
-    fn read_and_delete_reject_parent_traversal() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let storage = StorageService::new(temp_dir.path().to_str().unwrap());
-
-        assert!(matches!(
-            storage.read_file("../outside.txt"),
-            Err(AppError::Storage(_))
-        ));
-        assert!(matches!(
-            storage.delete_file("nested/../../outside.txt"),
-            Err(AppError::Storage(_))
-        ));
+    #[tokio::test]
+    async fn local_paths_check_every_component_before_creating_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = StorageBackend::Local(StorageService::new(root.path().to_str().unwrap()));
+        for path in ["nested/../../outside.txt", "nested/../file", "."] {
+            assert!(matches!(
+                storage.read_file(path).await,
+                Err(AppError::Storage(_))
+            ));
+            assert!(matches!(
+                storage.delete_file(path).await,
+                Err(AppError::Storage(_))
+            ));
+            assert!(matches!(
+                storage.write_file(path, b"bad", "text/plain").await,
+                Err(AppError::Storage(_))
+            ));
+        }
+        assert!(root.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]

@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 
 use crate::database::schema::users::dsl as u;
@@ -40,13 +40,7 @@ pub async fn get_my_quota(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match u::users
         .filter(u::id.eq(&uid))
@@ -89,13 +83,7 @@ pub async fn get_user_quota(req: &mut Request, depot: &mut Depot, res: &mut Resp
     let state = crate::require_app_state!(depot, res);
     let target_user_id: String = req.param("user_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match u::users
         .filter(u::id.eq(&target_user_id))
@@ -119,7 +107,7 @@ pub async fn get_user_quota(req: &mut Request, depot: &mut Depot, res: &mut Resp
             res.status_code(StatusCode::OK);
             res.render(Json(ApiResponse::ok(resp)));
         }
-        Err(horme::Error::Query(diesel::result::Error::NotFound)) => {
+        Err(diesel::result::Error::NotFound) => {
             res.status_code(StatusCode::NOT_FOUND);
             res.render(Json(ApiResponse::<()>::err(
                 AppError::NotFound("User not found".into()).to_response(),
@@ -164,13 +152,7 @@ pub async fn set_user_quota(req: &mut Request, depot: &mut Depot, res: &mut Resp
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::update(u::users.filter(u::id.eq(&target_user_id)))
         .set(u::storage_quota.eq(Some(quota_bytes)))

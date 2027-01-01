@@ -4,10 +4,10 @@ mod common;
 use common::TestServer;
 use diesel::prelude::*;
 use serde_json::{Value, json};
-use std::time::Duration;
 use syntra_collab::{OpType, Operation};
 use syntra_doc_engine::writer::writer_content_with_text;
 use syntra_server::services::collaboration;
+use syntra_server::state::DbPool;
 use syntra_server::{
     database::models::NewWebhook,
     database::schema::{versions as v, webhook_deliveries as wd, webhooks},
@@ -23,7 +23,7 @@ async fn subscribe(server: &TestServer, actor: &str) {
         // before DNS or HTTP, after recording the payload in SQLite.
         url: "test://local".into(),
         secret: None,
-        events: json!(["document.updated"]).to_string(),
+        events: "document.updated".into(),
         is_active: true,
         created_by: actor.into(),
         created_at: now.clone(),
@@ -40,9 +40,8 @@ async fn subscribe(server: &TestServer, actor: &str) {
         .unwrap();
 }
 
-async fn events(server: &TestServer) -> Vec<Value> {
-    let rows = server
-        .db
+async fn events(observer: &DbPool) -> Vec<Value> {
+    let rows = observer
         .run(|conn| {
             wd::table
                 .filter(wd::event.eq("document.updated"))
@@ -59,25 +58,19 @@ async fn events(server: &TestServer) -> Vec<Value> {
     payloads
 }
 
-async fn expect_commits(server: &TestServer, expected: &[Value]) {
-    // The commit handler queues delivery work asynchronously. Observe each
-    // successful write before attempting its conflict or replay.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let actual = events(server).await;
-            if actual.len() >= expected.len() {
-                assert_eq!(actual, expected);
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("missing document.updated delivery");
+async fn expect_commits(observer: &DbPool, expected: &[Value]) {
+    // No polling. A separate connection must see every delivery as soon as
+    // the write is acknowledged, including after replay or a stale write.
+    assert_eq!(events(observer).await, expected);
 }
 
 #[tokio::test]
 async fn one_update_per_commit_across_transports_excluding_conflicts_and_replays() {
+    // Include webhook lookup and persistence errors in libtest's failure output.
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
     let server = TestServer::new().await;
     let (jwt, registration) = server
         .register("observer", "observer@example.org", "Password123!")
@@ -88,6 +81,9 @@ async fn one_update_per_commit_across_transports_excluding_conflicts_and_replays
         .await;
     assert_eq!(initial["data"]["version"], 1);
     subscribe(&server, actor).await;
+    // Observe committed SQLite state without competing with delivery workers
+    // for admission to the two-connection application pool.
+    let observer = DbPool::connect(&server.state.config.database).unwrap();
 
     let expected = ["rest", "wopi", "collaboration", "restore"]
         .into_iter().enumerate()
@@ -108,7 +104,7 @@ async fn one_update_per_commit_across_transports_excluding_conflicts_and_replays
             .await
             .unwrap();
         assert_eq!(response.status(), status);
-        expect_commits(&server, &expected[..1]).await;
+        expect_commits(&observer, &expected[..1]).await;
     }
 
     let file_url = server.url(&format!("/api/v1/wopi/files/{file}"));
@@ -137,7 +133,7 @@ async fn one_update_per_commit_across_transports_excluding_conflicts_and_replays
         .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["X-WOPI-ItemVersion"], "3");
-    expect_commits(&server, &expected[..2]).await;
+    expect_commits(&observer, &expected[..2]).await;
 
     let id = Uuid::parse_str(&doc).unwrap();
     let operation = Operation::new(
@@ -157,12 +153,11 @@ async fn one_update_per_commit_across_transports_excluding_conflicts_and_replays
             .await
             .unwrap();
         assert_eq!(result.version, 4);
-        expect_commits(&server, &expected[..3]).await;
+        expect_commits(&observer, &expected[..3]).await;
     }
 
     let document = doc.clone();
-    let revision = server
-        .db
+    let revision = observer
         .run(move |conn| {
             v::table
                 .filter(v::document_id.eq(document))
@@ -181,12 +176,64 @@ async fn one_update_per_commit_across_transports_excluding_conflicts_and_replays
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let restored = collaboration::snapshot(&server.db, id).await.unwrap();
+    let restored = collaboration::snapshot(&observer, id).await.unwrap();
     assert_eq!(restored.version, 5);
     assert_eq!(restored.content, rest);
 
-    expect_commits(&server, &expected).await;
-    // Check for duplicate deliveries queued after the last successful commit.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(events(&server).await, expected);
+    expect_commits(&observer, &expected).await;
+}
+
+#[tokio::test]
+async fn delivery_failure_rolls_back_document_and_retry_records_one_event() {
+    let server = TestServer::new().await;
+    let (jwt, registration) = server
+        .register("atomic", "atomic@example.org", "Password123!")
+        .await;
+    let actor = registration["data"]["user"]["id"].as_str().unwrap();
+    let (doc, _, initial) = server
+        .create_document(&jwt, "Atomic event", "writer", None)
+        .await;
+    subscribe(&server, actor).await;
+    let observer = DbPool::connect(&server.state.config.database).unwrap();
+    observer
+        .run(|conn| {
+            diesel::sql_query(
+                "CREATE TRIGGER fail_delivery BEFORE INSERT ON webhook_deliveries
+            WHEN NEW.event = 'document.updated'
+            BEGIN SELECT RAISE(ABORT, 'delivery failed'); END",
+            )
+            .execute(conn)
+        })
+        .await
+        .unwrap();
+    let id = Uuid::parse_str(&doc).unwrap();
+    let original = &initial["data"]["content"];
+    let changed = writer_content_with_text(original, "Retry");
+    let save = || {
+        server
+            .client
+            .put(server.url(&format!("/api/v1/documents/{doc}")))
+            .bearer_auth(&jwt)
+            .json(&json!({"content":changed, "expected_version":1}))
+            .send()
+    };
+    let failed = save().await.unwrap();
+    assert!(failed.status().is_server_error(), "{:?}", failed.status());
+    let snapshot = collaboration::snapshot(&observer, id).await.unwrap();
+    assert_eq!(snapshot.version, 1);
+    assert_eq!(&snapshot.content, original);
+    expect_commits(&observer, &[]).await;
+    observer
+        .run(|conn| diesel::sql_query("DROP TRIGGER fail_delivery").execute(conn))
+        .await
+        .unwrap();
+    assert_eq!(save().await.unwrap().status(), 200);
+    let snapshot = collaboration::snapshot(&observer, id).await.unwrap();
+    assert_eq!(snapshot.version, 2);
+    assert_eq!(snapshot.content, changed);
+    expect_commits(
+        &observer,
+        &[json!({"id":doc, "actor_id":actor, "version":2, "source":"rest"})],
+    )
+    .await;
 }

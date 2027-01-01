@@ -17,6 +17,7 @@ pub enum SheetEdit {
     Rename(String),
     Duplicate,
     MoveTo(usize),
+    Visibility(SheetVisibility),
     Delete,
 }
 
@@ -71,6 +72,18 @@ impl Workbook {
                 sheet.rename_references(&names[index], &sheet.name.clone());
                 for chart in &mut sheet.charts {
                     chart.id = Uuid::new_v4();
+                    if let super::ChartSource::Series(series) = &mut chart.source {
+                        for binding in series
+                            .iter_mut()
+                            .flat_map(super::SheetChartSource::bindings_mut)
+                        {
+                            if let super::ChartBinding::Named { scope_sheet_id, .. } = binding
+                                && *scope_sheet_id == Some(id)
+                            {
+                                *scope_sheet_id = Some(sheet.id);
+                            }
+                        }
+                    }
                 }
                 for image in &mut sheet.images {
                     image.id = Uuid::new_v4();
@@ -100,25 +113,56 @@ impl Workbook {
                     copies.push(copy);
                 }
                 self.pivot_tables.extend(copies);
+                let mut locals: Vec<_> = self
+                    .named_ranges
+                    .iter()
+                    .filter(|r| r.scope_sheet_id == Some(id))
+                    .cloned()
+                    .collect();
+                for range in &mut locals {
+                    range.scope_sheet_id = Some(sheet.id);
+                    range.remap_sheet(id, sheet.id);
+                }
+                self.named_ranges.extend(locals);
                 self.sheets.push(sheet);
                 Ok(self.sheets.len() - 1)
             }
+            SheetEdit::Visibility(visibility) => {
+                let active = if visibility.is_visible() {
+                    index
+                } else {
+                    self.other_visible_sheet(index)?
+                };
+                self.sheets[index].visibility = visibility;
+                Ok(active)
+            }
             SheetEdit::Delete => {
-                if self.sheets.len() == 1 {
-                    return Err(SheetEditError::LastSheet);
-                }
+                let active = self.other_visible_sheet(index)?;
                 self.sheets.remove(index);
+                self.named_ranges.retain(|r| r.scope_sheet_id != Some(id));
                 self.pivot_tables
                     .retain(|p| p.source_sheet_id != id && p.target_sheet_id != id);
-                for range in self.named_ranges.iter_mut().filter(|r| r.sheet_id == id) {
+                for range in self
+                    .named_ranges
+                    .iter_mut()
+                    .filter(|r| r.target_sheets().any(|target| target == id))
+                {
                     range.invalid_reference = true;
                 }
                 for sheet in &mut self.sheets {
+                    sheet.relocate_chart_ranges(Some(id), None);
                     sheet.rename_references(&names[index], "");
                 }
-                Ok(index.min(self.sheets.len() - 1))
+                Ok(if active > index { active - 1 } else { active })
             }
         }
+    }
+
+    fn other_visible_sheet(&self, index: usize) -> Result<usize, SheetEditError> {
+        (index + 1..self.sheets.len())
+            .chain((0..index).rev())
+            .find(|&i| self.sheets[i].is_visible())
+            .ok_or(SheetEditError::LastSheet)
     }
 }
 

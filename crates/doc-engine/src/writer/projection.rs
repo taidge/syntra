@@ -18,6 +18,8 @@ pub struct TextProjection {
     pub cell: &'static str,
     pub page: &'static str,
     pub include_objects: bool,
+    /// Add visible list markers and link destinations for a standalone TXT.
+    pub standalone: bool,
 }
 impl Default for TextProjection {
     fn default() -> Self {
@@ -27,6 +29,7 @@ impl Default for TextProjection {
             cell: "\t",
             page: "\u{000c}",
             include_objects: true,
+            standalone: false,
         }
     }
 }
@@ -35,16 +38,19 @@ type Marks<'a> = HashMap<(usize, Vec<RevisionPathStep>), Vec<&'a DocumentRevisio
 struct Renderer<'a> {
     options: TextProjection,
     marks: Marks<'a>,
+    series: &'a [Vec<ListLevel>],
     address: (usize, Vec<RevisionPathStep>),
 }
 
 pub(super) fn render(
     blocks: &[Block],
     revisions: &[DocumentRevision],
+    series: &[Vec<ListLevel>],
     options: TextProjection,
 ) -> String {
     let mut r = Renderer {
         options,
+        series,
         marks: HashMap::new(),
         address: (0, vec![]),
     };
@@ -61,6 +67,33 @@ pub(super) fn render(
 
 impl Renderer<'_> {
     fn runs(&self, runs: &[TextRun]) -> String {
+        if self.options.standalone && self.marks.is_empty() {
+            let mut out = String::new();
+            for run in runs {
+                if let Some(note) = &run.note {
+                    out.push('[');
+                    out.push_str(&note.text());
+                    out.push(']');
+                } else if let Some(picture) = &run.picture {
+                    if !self.options.include_objects {
+                        continue;
+                    }
+                    out.push_str(&picture.image.alt_text);
+                } else {
+                    out.push_str(&run.text);
+                }
+                if let Some(target) = run
+                    .link
+                    .as_deref()
+                    .filter(|url| safe_hyperlink(url) && *url != run.text)
+                {
+                    out.push_str(" <");
+                    out.push_str(target);
+                    out.push('>');
+                }
+            }
+            return out;
+        }
         let text = runs_plain_text(runs);
         match self.marks.get(&self.address) {
             None => text,
@@ -84,13 +117,27 @@ impl Renderer<'_> {
             }
         }
     }
-    fn items(&mut self, items: &[ListItem], depth: usize, out: &mut Vec<String>) {
+    fn items(&mut self, items: &[ListItem], ordered: bool, depth: usize, out: &mut Vec<String>) {
         for index in 0..=items.len() {
             self.address.1.push(RevisionPathStep::ListItem { index });
             self.deleted(out);
             if let Some(item) = items.get(index) {
-                out.push(format!("{}{}", "  ".repeat(depth), self.runs(&item.runs)));
-                self.items(&item.children, depth + 1, out);
+                let mut line = "  ".repeat(depth);
+                if self.options.standalone {
+                    if let Some(layout) = item.layout.as_ref().filter(|l| l.numbering.is_some()) {
+                        if let Some(label) = &layout.format.numbering_label {
+                            line.push_str(label);
+                            line.push_str(layout.label_separator(self.series));
+                        }
+                    } else if ordered {
+                        line.push_str(&format!("{}. ", index + 1));
+                    } else {
+                        line.push_str("- ");
+                    }
+                }
+                line.push_str(&self.runs(&item.runs));
+                out.push(line);
+                self.items(&item.children, ordered, depth + 1, out);
             }
             self.address.1.pop();
         }
@@ -113,6 +160,7 @@ impl Renderer<'_> {
                     Block::Paragraph(p) => lines.push(self.runs(&p.runs)),
                     Block::Heading(h) => lines.push(self.runs(&h.runs)),
                     Block::PageBreak => lines.push(self.options.page.into()),
+                    Block::ColumnBreak { .. } => lines.push(String::new()),
                     Block::HorizontalRule if self.options.include_objects => {
                         lines.push("---".into())
                     }
@@ -126,7 +174,7 @@ impl Renderer<'_> {
                         &q.blocks,
                         Some(&|block| RevisionPathStep::Blockquote { block }),
                     )),
-                    Block::List(l) => self.items(&l.items, 0, &mut lines),
+                    Block::List(l) => self.items(&l.items, l.ordered, 0, &mut lines),
                     Block::Table(t) => {
                         for (row, r) in t.rows.iter().enumerate() {
                             let mut cells = Vec::with_capacity(r.cells.len());
@@ -157,14 +205,19 @@ pub fn writer_content_to_plain(content: &Value) -> String {
         return String::new();
     };
     if let Ok(blocks) = Vec::<Block>::deserialize(&content["body"]) {
-        return render(&blocks, &[], TextProjection::default());
+        return render(&blocks, &[], &[], TextProjection::default());
     }
     let mut output = Vec::new();
     for value in body {
         if let Some(runs) = value.get("runs").and_then(Value::as_array) {
             output.push(extract_run_text(runs));
         } else if let Ok(block) = Block::deserialize(value) {
-            let text = render(std::slice::from_ref(&block), &[], TextProjection::default());
+            let text = render(
+                std::slice::from_ref(&block),
+                &[],
+                &[],
+                TextProjection::default(),
+            );
             if !text.is_empty()
                 || matches!(
                     block,
@@ -224,7 +277,12 @@ mod tests {
         let table = |cells| {
             Block::Table(Table {
                 id: Uuid::new_v4(),
-                rows: vec![TableRow { cells }],
+                rows: vec![TableRow {
+                    cells,
+                    ..Default::default()
+                }],
+                borders: Default::default(),
+                sizing: Default::default(),
                 column_widths: vec![],
             })
         };

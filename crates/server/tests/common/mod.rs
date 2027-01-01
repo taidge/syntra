@@ -1,6 +1,10 @@
+#[allow(dead_code)]
+pub mod conversion;
+
 use std::sync::Arc;
 
-use horme::prelude::*;
+use diesel::prelude::*;
+use syntra_server::database::RunQueryDsl;
 
 use salvo::conn::Acceptor;
 use salvo::prelude::*;
@@ -35,13 +39,14 @@ impl TestServer {
     }
 
     pub async fn new_with_ai(ai_config: AiConfig) -> Self {
-        Self::new_configured(ai_config, 30, 900, 15_000, 3_000, None).await
+        Self::new_configured(ai_config, 2, 30, 900, 15_000, 3_000, None).await
     }
 
     #[allow(dead_code)] // Only transport-specific integration binaries use this constructor.
     pub async fn new_with_body_timeouts(idle_secs: u64, total_secs: u64) -> Self {
         Self::new_configured(
             AiConfig::default(),
+            2,
             idle_secs,
             total_secs,
             15_000,
@@ -53,7 +58,7 @@ impl TestServer {
 
     #[allow(dead_code)] // Save-deadline tests exercise the actual SQLite worker.
     pub async fn new_with_database_deadlines(operation_ms: u64, busy_ms: u64) -> Self {
-        Self::new_configured(AiConfig::default(), 30, 900, operation_ms, busy_ms, None).await
+        Self::new_configured(AiConfig::default(), 2, 30, 900, operation_ms, busy_ms, None).await
     }
 
     #[allow(dead_code)] // Controlled loopback S3 gates exercise HTTP storage races.
@@ -65,11 +70,35 @@ impl TestServer {
                 .is_ok_and(|address| address.is_loopback()),
             "controlled S3 endpoint must use a loopback IP"
         );
-        Self::new_configured(AiConfig::default(), 30, 900, 15_000, 3_000, Some(endpoint)).await
+        Self::new_configured(
+            AiConfig::default(),
+            2,
+            30,
+            900,
+            15_000,
+            3_000,
+            Some(endpoint),
+        )
+        .await
+    }
+
+    #[allow(dead_code)] // Queue isolation needs capacity for HTTP, workers and lease cleanup.
+    pub async fn new_with_database_capacity(max_connections: u32) -> Self {
+        Self::new_configured(
+            AiConfig::default(),
+            max_connections,
+            30,
+            900,
+            15_000,
+            3_000,
+            None,
+        )
+        .await
     }
 
     async fn new_configured(
         ai_config: AiConfig,
+        max_connections: u32,
         idle_secs: u64,
         total_secs: u64,
         operation_ms: u64,
@@ -85,7 +114,7 @@ impl TestServer {
         let db_url = db_path.to_string_lossy().to_string();
         let db = DbPool::with_timeouts(
             &db_url,
-            2,
+            max_connections,
             std::time::Duration::from_secs(3),
             std::time::Duration::from_millis(operation_ms),
             std::time::Duration::from_millis(busy_ms),
@@ -106,7 +135,7 @@ impl TestServer {
             },
             database: DatabaseConfig {
                 url: db_url,
-                max_connections: 2,
+                max_connections,
                 checkout_timeout_ms: 3_000,
                 operation_timeout_ms: operation_ms,
                 busy_timeout_ms: busy_ms,
@@ -144,14 +173,20 @@ impl TestServer {
         }
 
         let db_clone = db.clone();
-        let storage = Arc::new(StorageBackend::from_config(&config.storage).unwrap());
+        let client = Self::loopback_client();
+        let storage = Arc::new(
+            match StorageBackend::from_config(&config.storage).unwrap() {
+                StorageBackend::S3(s3) => StorageBackend::S3(s3.with_client(client.clone())),
+                local => local,
+            },
+        );
         storage.attach_database(db.clone()).unwrap();
-        let ai = config
-            .ai
-            .enabled
-            .then(|| AiService::new(config.ai.clone()).unwrap());
+        let ai = config.ai.enabled.then(|| {
+            AiService::new(config.ai.clone(), reqwest::Client::builder().no_proxy()).unwrap()
+        });
         let notifications = Arc::new(NotificationBus::new());
         let state = Arc::new(AppState {
+            capacity: Default::default(),
             db: db_clone,
             config,
             storage,
@@ -184,14 +219,6 @@ impl TestServer {
         // Give the server a moment to start accepting connections.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        // This client only talks to this test's loopback listener. Inheriting
-        // system/environment proxies lets unrelated network software replace
-        // application responses (including large-upload errors) with a 502.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("build isolated loopback test client");
-
         TestServer {
             base_url,
             client,
@@ -207,6 +234,10 @@ impl TestServer {
         format!("{}{}", self.base_url, path)
     }
 
+    pub fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
     /// Register a new user and return (token, response_body).
     pub async fn register(
         &self,
@@ -214,41 +245,53 @@ impl TestServer {
         email: &str,
         password: &str,
     ) -> (String, serde_json::Value) {
-        let resp = self
-            .client
-            .post(self.url("/api/v1/auth/register"))
-            .json(&serde_json::json!({
-                "username": username,
-                "email": email,
-                "password": password
-            }))
-            .send()
-            .await
-            .unwrap();
-
-        let status = resp.status();
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(status, 201, "register failed with status {status}: {body}");
-        let token = body["data"]["token"].as_str().unwrap().to_string();
-        (token, body)
+        self.auth_request(
+            "register",
+            201,
+            serde_json::json!({"username": username, "email": email, "password": password}),
+        )
+        .await
     }
 
     /// Log in an existing user and return (token, response_body).
     pub async fn login(&self, email: &str, password: &str) -> (String, serde_json::Value) {
-        let resp = self
-            .client
-            .post(self.url("/api/v1/auth/login"))
-            .json(&serde_json::json!({
-                "email": email,
-                "password": password
-            }))
-            .send()
-            .await
-            .unwrap();
+        self.auth_request(
+            "login",
+            200,
+            serde_json::json!({"email": email, "password": password}),
+        )
+        .await
+    }
 
+    pub async fn send_timed(action: &str, request: reqwest::RequestBuilder) -> reqwest::Response {
+        // libtest can buffer panic output until the entire suite has finished.
+        let start = chrono::Utc::now().timestamp_millis();
+        request.send().await.unwrap_or_else(|error| {
+            panic!(
+                "request={action} pid={} start_ms={start} error_ms={} {error:?}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_millis()
+            )
+        })
+    }
+
+    async fn auth_request(
+        &self,
+        action: &str,
+        expected: u16,
+        payload: serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        let request = self
+            .client
+            .post(self.url(&format!("/api/v1/auth/{action}")))
+            .json(&payload);
+        let resp = Self::send_timed(action, request).await;
         let status = resp.status();
         let body: serde_json::Value = resp.json().await.unwrap();
-        assert_eq!(status, 200, "login failed with status {status}: {body}");
+        assert_eq!(
+            status, expected,
+            "{action} failed with status {status}: {body}"
+        );
         let token = body["data"]["token"].as_str().unwrap().to_string();
         (token, body)
     }
@@ -393,8 +436,8 @@ pub struct OccupiedPool {
 #[allow(dead_code)]
 impl OccupiedPool {
     pub async fn hold(server: &TestServer) -> Self {
-        use horme::GetConnection;
         use std::time::Duration;
+        use syntra_server::database::ConnectionSource;
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut quiet = None;
             let mut checkouts = server.db.state().checkouts;
@@ -418,10 +461,7 @@ impl OccupiedPool {
         .await
         .expect("prior queries, initial WS timer, and connection cleanup retire before saturation");
         let mut db = server.db.clone();
-        let leases = vec![
-            db.get_mut_conn().await.unwrap(),
-            db.get_mut_conn().await.unwrap(),
-        ];
+        let leases = vec![db.lease().await.unwrap(), db.lease().await.unwrap()];
         assert_eq!(
             server.db.state().admitted_operations,
             2,

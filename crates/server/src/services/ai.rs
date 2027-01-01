@@ -43,8 +43,8 @@ struct CompletionAnswer {
 }
 
 impl AiService {
-    pub fn new(config: AiConfig) -> anyhow::Result<Self> {
-        let client = Client::builder()
+    pub fn new(config: AiConfig, http: reqwest::ClientBuilder) -> anyhow::Result<Self> {
+        let client = http
             .timeout(Duration::from_secs(config.timeout_seconds))
             .build()
             .context("Could not build AI HTTP client")?;
@@ -196,10 +196,13 @@ mod tests {
 
     #[tokio::test]
     async fn quota_is_enforced_per_user() {
-        let service = AiService::new(AiConfig {
-            max_requests_per_hour: 1,
-            ..AiConfig::default()
-        })
+        let service = AiService::new(
+            AiConfig {
+                max_requests_per_hour: 1,
+                ..AiConfig::default()
+            },
+            Client::builder().no_proxy(),
+        )
         .unwrap();
         service.consume_quota("one").await.unwrap();
         assert!(service.consume_quota("one").await.is_err());

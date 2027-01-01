@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -72,17 +72,7 @@ pub async fn assist(req: &mut Request, depot: &mut Depot, res: &mut Response) {
     // Authorize before revealing whether AI is configured. This prevents the
     // assistant endpoint from becoming a document-existence oracle.
     let document_content = {
-        let mut conn = match state.db.get() {
-            Ok(conn) => conn,
-            Err(error) => {
-                render_error(
-                    res,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    AppError::database(error),
-                );
-                return;
-            }
-        };
+        let mut conn = state.db.clone();
         match load_accessible_document(&mut conn, document_id, &user_id, "viewer").await {
             Ok(Some(_)) => {}
             Ok(None) | Err(AppError::NotFound(_)) | Err(AppError::Forbidden(_)) => {
@@ -167,28 +157,27 @@ pub async fn assist(req: &mut Request, depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    if let Ok(mut conn) = state.db.get() {
-        let details = serde_json::json!({
-            "mode": body.mode,
-            "model": ai.model(),
-            "prompt_chars": prompt.chars().count(),
-            "answer_chars": answer.chars().count(),
-        })
-        .to_string();
-        AuditService::log(
-            &mut conn,
-            &user_id,
-            "ai.assist",
-            "document",
-            document_id,
-            AuditContext {
-                details: Some(&details),
-                ip_address: Some(&ip_address),
-                user_agent: user_agent.as_deref(),
-            },
-        )
-        .await;
-    }
+    let mut conn = state.db.clone();
+    let details = serde_json::json!({
+        "mode": body.mode,
+        "model": ai.model(),
+        "prompt_chars": prompt.chars().count(),
+        "answer_chars": answer.chars().count(),
+    })
+    .to_string();
+    AuditService::log(
+        &mut conn,
+        &user_id,
+        "ai.assist",
+        "document",
+        document_id,
+        AuditContext {
+            details: Some(&details),
+            ip_address: Some(&ip_address),
+            user_agent: user_agent.as_deref(),
+        },
+    )
+    .await;
 
     res.status_code(StatusCode::OK);
     res.render(Json(ApiResponse::ok(AssistResponse { answer })));

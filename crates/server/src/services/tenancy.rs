@@ -1,10 +1,10 @@
 //! Tenant boundaries are enforced by the shared ACL and credential services.
 //! Unassigned users share the default namespace; tenant-bound users cannot use
 //! memberships or shares to cross into another tenant or the default namespace.
+use crate::database::RunQueryDsl;
 use crate::error::AppError;
 use diesel::prelude::*;
 use diesel::sql_types::{Integer, Nullable, Text};
-use horme::RunQueryDsl;
 
 #[derive(diesel::QueryableByName)]
 struct Membership {
@@ -40,7 +40,7 @@ pub fn ensure_same_tenant(
     Ok(())
 }
 pub async fn user_tenant_async(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     user: &str,
 ) -> Result<Option<String>, AppError> {
     let row = diesel::sql_query(MEMBERSHIP_SQL)
@@ -50,7 +50,7 @@ pub async fn user_tenant_async(
     active(row)
 }
 pub async fn ensure_same_tenant_async(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     first: &str,
     second: &str,
 ) -> Result<(), AppError> {

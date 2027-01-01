@@ -1,8 +1,8 @@
 //! Durable collaboration: the database document is the authoritative snapshot.
 //! An operation and its idempotency record commit together before any ACK.
+use crate::database::RunQueryDsl;
 use crate::state::AppState;
 use diesel::prelude::*;
-use horme::{OptionalExtension, RunQueryDsl};
 use serde_json::Value;
 use syntra_collab::{EditError, OpType, Operation, PendingEdit, apply, validate_operation_budget};
 fn edit_error(value: EditError) -> AppError {

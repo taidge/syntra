@@ -10,7 +10,6 @@ fn paragraph(text: &str) -> w::Block {
         id: Uuid::new_v4(),
         runs: vec![w::TextRun::plain(text)],
         alignment: w::Alignment::Left,
-        indent_level: 0,
         spacing: w::Spacing::default(),
     })
 }
@@ -35,9 +34,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut writer = w::WriterDocument::new("PDF 中文排版验证".into());
-    writer.professional.header = "syntra · 文档页眉".into();
-    writer.professional.footer = "保留文字、图片与表格".into();
-    writer.professional.page_numbers = true;
+    writer.professional.first_section.header = Some("syntra · 文档页眉".into());
+    writer.professional.first_section.footer = Some(
+        syntra_doc_engine::writer::RunningText::with_page_number("保留文字、图片与表格  "),
+    );
+
     writer.body.push(w::Block::Heading(w::Heading {
         id: Uuid::new_v4(),
         level: 1,
@@ -60,6 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
     writer.body.push(w::Block::Table(w::Table {
         id: Uuid::new_v4(),
+        borders: Default::default(),
+        sizing: Default::default(),
         column_widths: vec![1., 2.],
         rows: vec![w::TableRow {
             cells: vec![
@@ -78,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     background_color: None,
                 },
             ],
+            ..Default::default()
         }],
     }));
     writer.body.push(w::Block::PageBreak);
@@ -113,12 +117,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         id: Uuid::new_v4(),
         title: "Sales / 销售图".into(),
         chart_type: c::SheetChartType::Bar,
-        data_start: c::CellRef::new(0, 0),
-        data_end: c::CellRef::new(4, 1),
+        source: syntra_doc_engine::calc::ChartSource::Selection {
+            start: c::CellRef::new(0, 0),
+            end: c::CellRef::new(4, 1),
+        },
         anchor_start: c::CellRef::new(1, 6),
         anchor_end: c::CellRef::new(20, 12),
         cached_data: None,
-        series_sources: Vec::new(),
     });
 
     let mut presentation = s::Presentation::new("PDF 演示文稿验证".into());
@@ -133,6 +138,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     presentation.slides[0]
         .elements
         .push(s::SlideElement::Image(s::SlideImage {
+            alpha_modifiers: Vec::new(),
+            flip: Default::default(),
             id: Uuid::new_v4(),
             x: 80.,
             y: 220.,
@@ -144,9 +151,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             crop: None,
         }));
     let second = presentation.add_slide(s::SlideLayout::Blank);
-    second.background = s::Background::Gradient("#dbeafe".into(), "#ffedd5".into(), 45.);
+    second.background = s::Background::linear("#dbeafe", "#ffedd5", 45);
     second.add_text_box(60., 50., 1000., 100., "第二页 · 图形与图表");
     second.elements.push(s::SlideElement::Shape(s::Shape {
+        text_layout: None,
+        flip: Default::default(),
         id: Uuid::new_v4(),
         x: 80.,
         y: 220.,
@@ -159,6 +168,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         text: None,
     }));
     second.elements.push(s::SlideElement::Chart(s::SlideChart {
+        workbook: None,
+        rotation: 0.,
+        flip: Default::default(),
         id: Uuid::new_v4(),
         x: 430.,
         y: 200.,
@@ -169,6 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             presentation: None,
             labels: vec!["一".into(), "二".into(), "三".into()],
             datasets: vec![s::Dataset {
+                x_values: None,
                 name: "销售".into(),
                 values: vec![4., 2., 7.],
                 color: Some("#2563eb".into()),

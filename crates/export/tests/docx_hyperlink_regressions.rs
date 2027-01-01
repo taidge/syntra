@@ -3,8 +3,8 @@ use std::io::{Cursor, Read, Write};
 
 use quick_xml::{Reader, events::Event};
 use syntra_doc_engine::writer::{
-    Alignment, Block, DocumentNote, List, ListItem, Paragraph, Spacing, Table, TableCell, TableRow,
-    TextRun, WriterDocument,
+    Alignment, Block, DocumentNote, List, ListItem, NoteKind, Paragraph, ParagraphFormat, Spacing,
+    Table, TableCell, TableRow, TextRun, WriterDocument,
 };
 use syntra_export::docx::{docx_to_writer, writer_to_docx};
 use uuid::Uuid;
@@ -16,18 +16,13 @@ use zip::{
 #[test]
 fn functional_docx_footnotes_and_endnotes_preserve_xml_entities_without_sidecar() {
     let mut doc = WriterDocument::new("Notes".into());
-    doc.body = vec![paragraph(vec![TextRun::plain("Body")])];
-    let text = "A & B < C > D \"quoted\" '中文'";
-    doc.professional.footnotes.push(DocumentNote {
-        id: 1,
-        reference_block: 0,
-        text: text.into(),
-    });
-    doc.professional.endnotes.push(DocumentNote {
-        id: 2,
-        reference_block: 0,
-        text: text.into(),
-    });
+    let text = "A & B < C > D \"quoted\" '中文'\n  next\tcolumn ";
+    doc.body = vec![paragraph(vec![
+        TextRun::plain("Body"),
+        DocumentNote::plain(NoteKind::Footnote, 1, text).into_run(),
+        TextRun::plain(" middle "),
+        DocumentNote::plain(NoteKind::Endnote, 1, text).into_run(),
+    ])];
     let bytes = without_native_parts(&writer_to_docx(&doc).unwrap());
     for name in ["word/footnotes.xml", "word/endnotes.xml"] {
         let xml = part(&bytes, name);
@@ -36,10 +31,96 @@ fn functional_docx_footnotes_and_endnotes_preserve_xml_entities_without_sidecar(
         }
     }
     let imported = docx_to_writer(&bytes).unwrap();
-    assert_eq!(imported.professional.footnotes[0].id, 1);
-    assert_eq!(imported.professional.footnotes[0].text, text);
-    assert_eq!(imported.professional.endnotes[0].id, 2);
-    assert_eq!(imported.professional.endnotes[0].text, text);
+    assert_eq!(imported.body.len(), 1);
+    assert_eq!(
+        imported
+            .notes()
+            .iter()
+            .map(|n| n.text())
+            .collect::<Vec<_>>(),
+        [text, text]
+    );
+    let Block::Paragraph(p) = &imported.body[0] else {
+        panic!()
+    };
+    assert_eq!(p.runs.len(), 4);
+    assert_eq!(p.runs[1].note.as_ref().unwrap().kind, NoteKind::Footnote);
+    assert_eq!(p.runs[2].text, " middle ");
+    assert_eq!(p.runs[3].note.as_ref().unwrap().kind, NoteKind::Endnote);
+}
+
+#[test]
+fn note_formats_follow_first_paragraph_and_nested_cells_across_reimports() {
+    let mut doc = WriterDocument::new("Note indents".into());
+    let mut refs = Vec::new();
+    for (kind, start) in [(NoteKind::Footnote, -9.75), (NoteKind::Endnote, 42.25)] {
+        let mut note = DocumentNote::plain(kind, 1, "Head");
+        let Block::Paragraph(head) = &note.blocks[0] else {
+            panic!()
+        };
+        let cell = paragraph(vec![TextRun::plain("Cell")]);
+        let Block::Paragraph(inner) = &cell else {
+            panic!()
+        };
+        note.paragraph_formats = vec![
+            ParagraphFormat {
+                block_id: head.id,
+                start_indent_pt: Some(start),
+                ..Default::default()
+            },
+            ParagraphFormat {
+                block_id: inner.id,
+                start_indent_chars: Some(1.25),
+                first_line_indent_pt: Some(-4.15),
+                end_indent_pt: Some(8.5),
+                ..Default::default()
+            },
+        ];
+        note.blocks.push(table(vec![table(vec![cell])]));
+        refs.push(note.into_run());
+    }
+    doc.body = vec![paragraph(refs)];
+    for _ in 0..2 {
+        let bytes = without_native_parts(&writer_to_docx(&doc).unwrap());
+        for (name, twips) in [("word/footnotes.xml", -195), ("word/endnotes.xml", 845)] {
+            let xml = part(&bytes, name);
+            for (attr, value) in [
+                ("left", twips),
+                ("leftChars", 125),
+                ("hanging", 83),
+                ("right", 170),
+            ] {
+                assert!(
+                    xml.contains(&format!(r#"w:{attr}="{value}""#)),
+                    "{name} {attr}"
+                );
+            }
+        }
+        doc = docx_to_writer(&bytes).unwrap();
+        let notes = doc.notes();
+        assert_eq!(notes.len(), 2);
+        for (note, expected) in notes.iter().zip([-9.75, 42.25]) {
+            assert_eq!(
+                note.paragraph_formats
+                    .iter()
+                    .filter_map(|f| f.start_indent_pt)
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
+            assert_eq!(
+                note.paragraph_formats
+                    .iter()
+                    .filter_map(|f| f.start_indent_chars)
+                    .collect::<Vec<_>>(),
+                [1.25]
+            );
+            assert!(!doc.professional.paragraph_formats.iter().any(|f| {
+                note.paragraph_formats
+                    .iter()
+                    .any(|n| n.block_id == f.block_id)
+            }));
+        }
+    }
 }
 
 fn part(bytes: &[u8], name: &str) -> String {
@@ -83,7 +164,6 @@ fn paragraph(runs: Vec<TextRun>) -> Block {
         id: Uuid::new_v4(),
         runs,
         alignment: Default::default(),
-        indent_level: 0,
         spacing: Default::default(),
     })
 }
@@ -91,6 +171,8 @@ fn paragraph(runs: Vec<TextRun>) -> Block {
 fn table(blocks: Vec<Block>) -> Block {
     Block::Table(Table {
         id: Uuid::new_v4(),
+        borders: Default::default(),
+        sizing: Default::default(),
         column_widths: vec![120.0],
         rows: vec![TableRow {
             cells: vec![TableCell {
@@ -100,6 +182,7 @@ fn table(blocks: Vec<Block>) -> Block {
                 row_span: 1,
                 background_color: None,
             }],
+            ..Default::default()
         }],
     })
 }
@@ -135,8 +218,8 @@ fn runs(blocks: &[Block]) -> Vec<&TextRun> {
 fn docx_standard_hyperlink_relationships_roundtrip_through_nested_content() {
     let url = "https://example.org/search?q=a&quote=\"yes\"";
     let mut doc = WriterDocument::new("Links & <中文>".into());
-    doc.professional.header = "Header & <标题>".into();
-    doc.professional.footer = "Footer & <页脚>".into();
+    doc.professional.first_section.header = Some("Header & <标题>".into());
+    doc.professional.first_section.footer = Some("Footer & <页脚>".into());
     doc.body = vec![
         paragraph(vec![
             TextRun::plain("Before "),
@@ -212,8 +295,40 @@ fn docx_standard_hyperlink_relationships_roundtrip_through_nested_content() {
     assert_eq!(xml.matches("<w:hyperlink ").count(), 5);
     let imported = docx_to_writer(&without_native_parts(&bytes)).unwrap();
     assert_eq!(imported.title, "Links & <中文>");
-    assert_eq!(imported.professional.header, "Header & <标题>");
-    assert_eq!(imported.professional.footer, "Footer & <页脚>");
+    assert_eq!(
+        imported
+            .professional
+            .first_section
+            .header
+            .as_ref()
+            .unwrap()
+            .paragraphs[0]
+            .runs,
+        doc.professional
+            .first_section
+            .header
+            .as_ref()
+            .unwrap()
+            .paragraphs[0]
+            .runs
+    );
+    assert_eq!(
+        imported
+            .professional
+            .first_section
+            .footer
+            .as_ref()
+            .unwrap()
+            .paragraphs[0]
+            .runs,
+        doc.professional
+            .first_section
+            .footer
+            .as_ref()
+            .unwrap()
+            .paragraphs[0]
+            .runs
+    );
     let imported_runs = runs(&imported.body);
     for (text, expected) in [
         ("web", Some(url)),
@@ -262,12 +377,21 @@ fn external_package(document: &str, relationships: &str) -> Vec<u8> {
 #[test]
 fn paragraph_properties_and_text_controls_survive_standard_docx_roundtrip() {
     let mut doc = WriterDocument::new("Paragraph layout".into());
+    let body_id = Uuid::new_v4();
+    let cell_id = Uuid::new_v4();
+    doc.professional.paragraph_formats = [(body_id, 72.0), (cell_id, -9.75)]
+        .into_iter()
+        .map(|(block_id, value)| ParagraphFormat {
+            block_id,
+            start_indent_pt: Some(value),
+            ..Default::default()
+        })
+        .collect();
     doc.body = vec![
         Block::Paragraph(Paragraph {
-            id: Uuid::new_v4(),
+            id: body_id,
             runs: vec![linked("A\tB\nC", "https://example.org/layout")],
             alignment: Alignment::Center,
-            indent_level: 2,
             spacing: Spacing {
                 before: 6.0,
                 after: 12.0,
@@ -275,10 +399,9 @@ fn paragraph_properties_and_text_controls_survive_standard_docx_roundtrip() {
             },
         }),
         table(vec![Block::Paragraph(Paragraph {
-            id: Uuid::new_v4(),
+            id: cell_id,
             runs: vec![],
             alignment: Alignment::Right,
-            indent_level: 1,
             spacing: Spacing {
                 before: 2.0,
                 after: 3.0,
@@ -297,7 +420,16 @@ fn paragraph_properties_and_text_controls_survive_standard_docx_roundtrip() {
         panic!("paragraph missing")
     };
     assert_eq!(p.alignment, Alignment::Center);
-    assert_eq!(p.indent_level, 2);
+    assert_eq!(
+        imported
+            .professional
+            .paragraph_formats
+            .iter()
+            .find(|f| f.block_id == p.id)
+            .unwrap()
+            .start_indent_pt,
+        Some(72.0)
+    );
     assert_eq!(
         (p.spacing.before, p.spacing.after, p.spacing.line_height),
         (6.0, 12.0, 1.5)
@@ -314,7 +446,16 @@ fn paragraph_properties_and_text_controls_survive_standard_docx_roundtrip() {
         panic!("empty paragraph missing")
     };
     assert_eq!(empty.alignment, Alignment::Right);
-    assert_eq!(empty.indent_level, 1);
+    assert_eq!(
+        imported
+            .professional
+            .paragraph_formats
+            .iter()
+            .find(|f| f.block_id == empty.id)
+            .unwrap()
+            .start_indent_pt,
+        Some(-9.75)
+    );
     assert_eq!(
         (
             empty.spacing.before,
@@ -334,7 +475,16 @@ fn alternate_prefix_external_docx_keeps_paragraphs_hyperlinks_tabs_and_breaks() 
         panic!("valid alternate-prefix document text must not silently disappear")
     };
     assert_eq!(p.alignment, Alignment::Justify);
-    assert_eq!(p.indent_level, 3);
+    assert_eq!(
+        imported
+            .professional
+            .paragraph_formats
+            .iter()
+            .find(|f| f.block_id == p.id)
+            .unwrap()
+            .start_indent_pt,
+        Some(108.0)
+    );
     assert_eq!(
         (p.spacing.before, p.spacing.after, p.spacing.line_height),
         (9.0, 3.0, 1.25)

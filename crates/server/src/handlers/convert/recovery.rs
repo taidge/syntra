@@ -185,7 +185,7 @@ async fn mixed_export_recovery() {
         eprintln!("tenant {i} wait after unlock (ms): {wait:?}");
     }
 
-    assert!(root.join("files").join(orphan).is_file());
+    assert!(root.join("files").join(&orphan.data).is_file());
     let mut cursor = storage.begin_scan().await.unwrap();
     let config = crate::config::MaintenanceConfig {
         orphan_grace_seconds: 300,
@@ -208,7 +208,7 @@ async fn mixed_export_recovery() {
     crate::services::persistence::drain_storage_gc(&db, &storage)
         .await
         .unwrap();
-    assert!(!root.join("files").join(orphan).exists());
+    assert!(!root.join("files").join(&orphan.data).exists());
     let rows = cj::conversion_jobs
         .order(cj::id)
         .select((cj::status, cj::output_path, cj::reclaims, cj::error_message))

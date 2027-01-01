@@ -1,9 +1,18 @@
 use super::{
-    DocumentRevision, ParagraphRevision, RevisionKind, RevisionPathStep, TextRun, extract_run_text,
+    DocumentRevision, NoteKind, ParagraphRevision, RevisionKind, RevisionPathStep, TextRun,
+    extract_run_text,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
+
+#[path = "comments.rs"]
+mod comments;
+use comments::AnchoredRanges;
+
+#[path = "review.rs"]
+mod review;
+pub use review::{ReviewDecision, review_changes, reviewed_document};
 
 /// Interleave the accepted text with its deletions and insertions. A legacy
 /// insertion without a character offset can only be placed when its text
@@ -118,7 +127,7 @@ fn changed_paragraph(
     before: &str,
     before_runs: &[Value],
     after: &str,
-    parts: Vec<(&str, Option<&DocumentRevision>)>,
+    parts: &[(&str, Option<&DocumentRevision>)],
     author: Option<&str>,
     address: &Address,
 ) -> Vec<DocumentRevision> {
@@ -232,6 +241,7 @@ impl Address {
 #[derive(Clone, Copy)]
 enum Container<'a> {
     Body,
+    Note(NoteKind, u32),
     Cell(&'a Address, usize, usize),
     List(&'a Address),
     Quote(&'a Address),
@@ -240,6 +250,10 @@ enum Container<'a> {
 impl Container<'_> {
     fn at(self, index: usize) -> Address {
         match self {
+            Self::Note(kind, id) => Address {
+                block: index,
+                path: vec![RevisionPathStep::Note { kind, id }],
+            },
             Self::Body => Address {
                 block: index,
                 path: Vec::new(),
@@ -390,6 +404,7 @@ fn pair_siblings(old: &[Value], new: &[Value], kind: Siblings) -> Vec<Option<usi
 }
 
 struct Tracker<'a> {
+    comments: AnchoredRanges,
     author: Option<&'a str>,
     marks: HashMap<Address, Vec<DocumentRevision>>,
     removed: HashMap<Address, Vec<DocumentRevision>>,
@@ -402,10 +417,25 @@ struct Tracker<'a> {
 fn original_runs(runs: &[Value], prior: &[DocumentRevision]) -> Vec<Value> {
     let text = extract_run_text(runs);
     let parts = revision_text_parts(&text, &prior.iter().collect::<Vec<_>>());
+    rebuild_runs(runs, parts, |_, _| true)
+}
+
+// Consume accepted text exactly once, including rejected insertions that
+// advance the source cursor but produce no output.
+fn rebuild_runs(
+    runs: &[Value],
+    parts: Vec<(&str, Option<&DocumentRevision>)>,
+    mut reject: impl FnMut(&DocumentRevision, usize) -> bool,
+) -> Vec<Value> {
     let mut restored = Vec::new();
-    let (mut index, mut offset) = (0, 0);
+    let (mut index, mut offset, mut produced) = (0, 0, 0);
     for (part, mark) in parts {
+        let rejected = mark.is_some_and(|m| reject(m, produced));
         if let Some(deletion) = mark.filter(|mark| mark.kind == RevisionKind::Delete) {
+            if !rejected {
+                continue;
+            }
+            produced += part.chars().count();
             if !deletion.deleted_runs.is_empty()
                 && deletion
                     .deleted_runs
@@ -426,11 +456,14 @@ fn original_runs(runs: &[Value], prior: &[DocumentRevision]) -> Vec<Value> {
             }
             continue;
         }
+        if !rejected {
+            produced += part.chars().count();
+        }
         let mut remaining = part.len();
         while remaining > 0 && index < runs.len() {
             let content = runs[index]["text"].as_str().unwrap_or_default();
             let take = remaining.min(content.len() - offset);
-            if take != 0 && mark.is_none() {
+            if take != 0 && !rejected {
                 let mut run = runs[index].clone();
                 run["text"] = content[offset..offset + take].into();
                 restored.push(run);
@@ -443,6 +476,7 @@ fn original_runs(runs: &[Value], prior: &[DocumentRevision]) -> Vec<Value> {
             }
         }
     }
+    super::graphemes::join_json_runs(&mut restored);
     restored
 }
 
@@ -561,14 +595,16 @@ impl Tracker<'_> {
                     let parts = revision_text_parts(&before, &marks.iter().collect::<Vec<_>>());
                     let placed: HashSet<_> =
                         parts.iter().filter_map(|(_, m)| m.map(|m| m.id)).collect();
-                    self.output.extend(changed_paragraph(
+                    let changed = changed_paragraph(
                         &before,
                         array(old, "runs"),
                         &after,
-                        parts,
+                        &parts,
                         self.author,
                         address,
-                    ));
+                    );
+                    self.comments.edit(node, &parts, &after, &changed);
+                    self.output.extend(changed);
                     // Old records with no usable offset still retain their metadata.
                     marks.retain(|m| {
                         m.paragraph.is_some() || (m.offset.is_none() && !placed.contains(&m.id))
@@ -635,19 +671,78 @@ impl Tracker<'_> {
     }
 }
 
+fn note_key(note: &Value) -> Option<(NoteKind, u32)> {
+    let kind = serde_json::from_value(note.get("kind")?.clone()).ok()?;
+    Some((kind, note["id"].as_u64()?.try_into().ok()?))
+}
+
+// References can move between body paragraphs. Paragraph IDs inside a note
+// survive row insertion and cell merges, even across two nested tables.
+fn visit_note_text<'a>(
+    nodes: &'a [Value],
+    visit: &mut impl FnMut((NoteKind, u32, &'a str), &'a Value, Address),
+) {
+    fn blocks<'a>(
+        nodes: &'a [Value],
+        owner: (NoteKind, u32),
+        parent: Container<'_>,
+        visit: &mut impl FnMut((NoteKind, u32, &'a str), &'a Value, Address),
+    ) {
+        for (i, node) in nodes.iter().enumerate() {
+            let address = parent.at(i);
+            if node["runs"].is_array()
+                && let Some(id) = node["id"].as_str()
+            {
+                visit((owner.0, owner.1, id), node, address);
+                continue;
+            }
+            for (r, row) in array(node, "rows").iter().enumerate() {
+                for (c, cell) in array(row, "cells").iter().enumerate() {
+                    blocks(
+                        array(cell, "blocks"),
+                        owner,
+                        Container::Cell(&address, r, c),
+                        visit,
+                    );
+                }
+            }
+        }
+    }
+    for node in nodes {
+        for run in array(node, "runs") {
+            let note = &run["note"];
+            if let Some(owner) = note_key(note) {
+                blocks(
+                    array(note, "blocks"),
+                    owner,
+                    Container::Note(owner.0, owner.1),
+                    visit,
+                );
+            }
+        }
+        for field in ["rows", "cells", "blocks", "items", "children"] {
+            if let Some(children) = node.get(field).and_then(Value::as_array) {
+                visit_note_text(children, visit);
+            }
+        }
+    }
+}
+
 /// Track changes within native Writer paragraphs. Previous ranges follow
 /// surviving blocks and list items even while tracking is switched off.
 pub fn track_text_changes(base: &Value, next: &mut Value, author: Option<&str>) {
     let previous = base
         .pointer("/professional/revisions")
         .and_then(Value::as_array);
-    if author.is_none() && previous.is_none_or(Vec::is_empty) {
+    let comments = AnchoredRanges::read(base).unwrap_or_default();
+    if author.is_none() && previous.is_none_or(Vec::is_empty) && comments.is_empty() {
         return;
     }
     let (Some(old), Some(new)) = (base["body"].as_array(), next["body"].as_array()) else {
         return;
     };
     let mut tracker = Tracker {
+        comments,
         author,
         marks: HashMap::new(),
         removed: HashMap::new(),
@@ -669,6 +764,17 @@ pub fn track_text_changes(base: &Value, next: &mut Value, author: Option<&str>) 
         index.entry(address).or_default().push(mark);
     }
     tracker.sequence(old, Some(Container::Body), new, Container::Body);
+    let mut prior = HashMap::new();
+    visit_note_text(old, &mut |key, p, address| {
+        prior.insert(key, (p, address));
+    });
+    if !prior.is_empty() {
+        visit_note_text(new, &mut |key, p, address| {
+            if let Some(before) = prior.remove(&key) {
+                tracker.node(Some(before), p, &address);
+            }
+        });
+    }
     if !tracker.output.is_empty() || previous.is_some_and(|p| !p.is_empty()) {
         let Some(object) = next.as_object_mut() else {
             return;
@@ -680,6 +786,7 @@ pub fn track_text_changes(base: &Value, next: &mut Value, author: Option<&str>) 
             properties.insert("revisions".into(), serde_json::json!(tracker.output));
         }
     }
+    tracker.comments.write(next);
 }
 
 #[cfg(test)]
@@ -703,6 +810,49 @@ mod tests {
             .filter(|(_, mark)| mark.is_none_or(|r| accept == (r.kind == RevisionKind::Insert)))
             .map(|(text, _)| text)
             .collect()
+    }
+
+    #[test]
+    fn note_tracking_follows_relocated_references_and_merged_paragraphs() {
+        let note = json!({"kind":"footnote","id":9,"blocks":[{"type":"Table","rows":[{"cells":[
+            {"blocks":[{"id":"first","type":"Paragraph","runs":[{"text":"same"}]}]},
+            {"blocks":[{"id":"other","type":"Paragraph","runs":[{"text":"α🙂xyz"}]}]}
+        ]}]}]});
+        let mut base = json!({"body":[{"id":"a","type":"Paragraph","runs":[{"text":"\u{fffc}","note":note}]},{"id":"b","type":"Paragraph","runs":[]}]});
+        let mut edited = base.clone();
+        edited["body"][0]["runs"][0]["note"]["blocks"][0]["rows"][0]["cells"][1]["blocks"][0]["runs"]
+            [0]["text"] = json!("α🙂new");
+        track_text_changes(&base, &mut edited, Some("Lin"));
+        let changes = edited["professional"]["revisions"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .all(|c| c["offset"] == 2 && c["path"][1]["TableCell"]["cell"] == 1)
+        );
+        base = edited.clone();
+        let mut moved = edited["body"][0]["runs"].as_array_mut().unwrap().remove(0);
+        let cells = moved["note"]["blocks"][0]["rows"][0]["cells"]
+            .as_array_mut()
+            .unwrap();
+        let second = cells.remove(1)["blocks"][0].clone();
+        cells[0]["blocks"].as_array_mut().unwrap().push(second);
+        edited["body"][1]["runs"] = json!([moved]);
+        track_text_changes(&base, &mut edited, None);
+        assert_eq!(
+            edited["professional"]["revisions"][0]["id"],
+            base["professional"]["revisions"][0]["id"]
+        );
+        let step = &edited["professional"]["revisions"][0]["path"][1]["TableCell"];
+        assert_eq!(step["cell"], 0);
+        assert_eq!(step["block"], 1);
+        let result = review_changes(&edited, None, ReviewDecision::Reject).unwrap();
+        let blocks =
+            &result["body"][1]["runs"][0]["note"]["blocks"][0]["rows"][0]["cells"][0]["blocks"];
+        assert_eq!(extract_run_text(array(&blocks[1], "runs")), "α🙂xyz");
+        assert_eq!(extract_run_text(array(&blocks[0], "runs")), "same");
+        edited["professional"]["revisions"][1]["path"][0]["Note"]["id"] = json!(7);
+        assert!(review_changes(&edited, None, ReviewDecision::Accept).is_err());
     }
 
     #[test]

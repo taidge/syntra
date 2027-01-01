@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -24,7 +23,7 @@ use crate::middleware::auth::get_user_id;
 /// Whether `user_id` is a member or the owner of `room_id`. Room owners are not
 /// necessarily present in `room_members`, so both are checked.
 async fn is_room_participant(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     room_id: &str,
     user_id: &str,
 ) -> bool {
@@ -107,13 +106,7 @@ pub async fn create_room(req: &mut Request, depot: &mut Depot, res: &mut Respons
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let room_id_val = Uuid::new_v4();
     let now = Utc::now();
@@ -192,13 +185,7 @@ pub async fn list_rooms(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Get room IDs where user is a member.
     let member_room_ids: Vec<String> = match rm::room_members
@@ -271,13 +258,7 @@ pub async fn get_room(req: &mut Request, depot: &mut Depot, res: &mut Response) 
 
     let room_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match r::rooms
         .filter(r::id.eq(&room_id_param))
@@ -352,13 +333,7 @@ pub async fn update_room(req: &mut Request, depot: &mut Depot, res: &mut Respons
 
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Build update depending on which fields are provided.
     let result = match (&body.name, &body.description) {
@@ -447,38 +422,37 @@ pub async fn delete_room(req: &mut Request, depot: &mut Depot, res: &mut Respons
 
     let room_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Authorization belongs to every mutation, including dependent rows. Keep
     // the owner check and both deletes in one transaction so a failed parent
     // delete cannot leave the room without members.
-    let deletion: Result<usize, AppError> = horme::transaction(&mut conn, async |conn| {
-        diesel::delete(
-            rm::room_members.filter(
-                rm::room_id.eq_any(
-                    r::rooms
-                        .filter(r::id.eq(&room_id_param))
-                        .filter(r::owner_id.eq(&uid))
-                        .select(r::id),
+    let deletion: Result<usize, AppError> = async {
+        use crate::database::ConnectionSource;
+        let mut lease = conn.lease().await?;
+        diesel_async::AsyncConnection::transaction(&mut *lease, async |conn| {
+            diesel::delete(
+                rm::room_members.filter(
+                    rm::room_id.eq_any(
+                        r::rooms
+                            .filter(r::id.eq(&room_id_param))
+                            .filter(r::owner_id.eq(&uid))
+                            .select(r::id),
+                    ),
                 ),
-            ),
-        )
-        .execute(conn)
-        .await?;
-        Ok(diesel::delete(
-            r::rooms
-                .filter(r::id.eq(&room_id_param))
-                .filter(r::owner_id.eq(&uid)),
-        )
-        .execute(conn)
-        .await?)
-    })
+            )
+            .execute(conn)
+            .await?;
+            Ok(diesel::delete(
+                r::rooms
+                    .filter(r::id.eq(&room_id_param))
+                    .filter(r::owner_id.eq(&uid)),
+            )
+            .execute(conn)
+            .await?)
+        })
+        .await
+    }
     .await;
     match deletion {
         Ok(0) => {
@@ -519,13 +493,7 @@ pub async fn toggle_archive(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let room_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Fetch current archive status.
     let room = match r::rooms
@@ -607,13 +575,7 @@ pub async fn add_member(req: &mut Request, depot: &mut Depot, res: &mut Response
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify room ownership.
     let room_count: i64 = match r::rooms
@@ -723,13 +685,7 @@ pub async fn remove_member(req: &mut Request, depot: &mut Depot, res: &mut Respo
     let room_id_param: String = req.param("id").unwrap_or_default();
     let user_id_param: String = req.param("user_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify room ownership.
     let room_count: i64 = match r::rooms
@@ -800,13 +756,7 @@ pub async fn list_members(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let room_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !is_room_participant(&mut conn, &room_id_param, &uid).await {
         res.status_code(StatusCode::FORBIDDEN);
@@ -887,13 +837,7 @@ pub async fn list_room_files(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let room_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !is_room_participant(&mut conn, &room_id_param, &uid).await {
         res.status_code(StatusCode::FORBIDDEN);
@@ -948,13 +892,7 @@ pub async fn update_room_logo(req: &mut Request, depot: &mut Depot, res: &mut Re
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now();
 
@@ -1024,13 +962,7 @@ pub async fn update_room_color(req: &mut Request, depot: &mut Depot, res: &mut R
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now();
 
@@ -1097,13 +1029,7 @@ pub async fn set_room_quota(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Check if user is admin or room owner.
     let room = match r::rooms
@@ -1201,13 +1127,7 @@ pub async fn set_room_lifetime(req: &mut Request, depot: &mut Depot, res: &mut R
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now();
 

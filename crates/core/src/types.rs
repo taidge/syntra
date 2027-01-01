@@ -30,7 +30,33 @@ pub enum DocumentType {
     Whiteboard,
 }
 
+/// Export extensions grouped by the component that produces the bytes.
+#[derive(Debug, Serialize)]
+pub struct ExportCapabilities {
+    pub server: &'static [&'static str],
+    pub browser: &'static [&'static str],
+}
+
 impl DocumentType {
+    pub const ALL: [Self; 4] = [Self::Writer, Self::Calc, Self::Slides, Self::Whiteboard];
+
+    pub const fn exports(self) -> ExportCapabilities {
+        let server: &'static [&'static str] = match self {
+            Self::Writer => &["docx", "pdf", "html", "md", "txt", "json"],
+            Self::Calc => &["xlsx", "csv", "pdf", "json"],
+            Self::Slides => &["pptx", "pdf", "json"],
+            Self::Whiteboard => &["pdf", "json"],
+        };
+        ExportCapabilities {
+            server,
+            browser: if matches!(self, Self::Whiteboard) {
+                &["svg", "png"]
+            } else {
+                &[]
+            },
+        }
+    }
+
     pub fn native_mime_type(&self) -> &'static str {
         match self {
             Self::Writer => "application/vnd.syntra.writer",
@@ -47,15 +73,6 @@ impl DocumentType {
             DocumentType::Slides => "slides",
             DocumentType::Whiteboard => "whiteboard",
         }
-    }
-}
-
-impl std::str::FromStr for DocumentType {
-    type Err = serde::de::value::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        // Reuse the wire contract so storage and API identifiers cannot drift.
-        Self::try_from(value)
     }
 }
 
@@ -119,9 +136,9 @@ impl RoomType {
 
 macro_rules! stored_enum {
     ($($ty:ty),+) => {$(
-        impl TryFrom<&str> for $ty {
-            type Error = serde::de::value::Error;
-            fn try_from(value: &str) -> Result<Self, Self::Error> {
+        impl std::str::FromStr for $ty {
+            type Err = serde::de::value::Error;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
                 Self::deserialize(serde::de::value::StrDeserializer::new(value))
             }
         }
@@ -141,11 +158,11 @@ fn stored_enums_accept_only_wire_values() {
     macro_rules! check {
         ($ty:ident, $($v:ident),+) => {{
             for item in [$($ty::$v),+] {
-                assert_eq!($ty::try_from(item.as_str()).unwrap(), item);
+                assert_eq!(item.as_str().parse::<$ty>().unwrap(), item);
                 assert_eq!(serde_json::to_value(item).unwrap(), item.as_str());
             }
             for bad in ["", "ADMIN", "read ", "edtor", "future", "disabled"] {
-                assert!($ty::try_from(bad).is_err());
+                assert!(bad.parse::<$ty>().is_err());
             }
         }};
     }
@@ -162,14 +179,9 @@ mod document_type_tests {
 
     #[test]
     fn native_types_round_trip_through_storage_and_request_json() {
-        for kind in [
-            DocumentType::Writer,
-            DocumentType::Calc,
-            DocumentType::Slides,
-            DocumentType::Whiteboard,
-        ] {
+        for kind in DocumentType::ALL {
             let name = kind.as_str();
-            assert_eq!(DocumentType::try_from(name).unwrap(), kind);
+            assert_eq!(name.parse::<DocumentType>().unwrap(), kind);
             assert_eq!(serde_json::to_value(kind).unwrap(), name);
             let request = serde_json::json!({"name":"test","document_type":name});
             assert_eq!(
@@ -194,7 +206,6 @@ mod document_type_tests {
             let request = serde_json::json!({"name":"test","document_type":name});
             assert!(serde_json::from_value::<CreateDocumentRequest>(request).is_err());
             assert!(name.parse::<DocumentType>().is_err());
-            assert!(DocumentType::try_from(name).is_err());
         }
     }
 }

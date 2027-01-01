@@ -222,7 +222,7 @@ impl WorkerHandle {
     }
 
     /// Query-only policy: this payload is an Admission anchor, NEVER a
-    /// physical connection. ManagedSqlite's unique Drop registers it once.
+    /// physical connection. The retirement guard registers it once.
     /// Final release has no affinity and must not wait for native scheduling.
     pub(super) fn release_after_jobs<T: Send + 'static>(&self, owned: T) {
         let mut release: Option<Callback> = Some(Box::new(move || drop(owned)));

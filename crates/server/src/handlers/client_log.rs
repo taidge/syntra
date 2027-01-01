@@ -1,6 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -87,13 +87,7 @@ pub async fn submit_client_logs(req: &mut Request, depot: &mut Depot, res: &mut 
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let mut inserted_count = 0u64;
 
@@ -159,13 +153,7 @@ pub async fn list_client_logs(req: &mut Request, depot: &mut Depot, res: &mut Re
     let limit_val = per_page as i64;
     let level_filter: Option<String> = req.query("level");
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let result = if let Some(level) = level_filter {
         cl::client_logs
@@ -230,13 +218,7 @@ pub async fn clear_client_logs(req: &mut Request, depot: &mut Depot, res: &mut R
     // Optional: delete logs older than N days (default: delete all).
     let older_than_days: Option<u32> = req.query("older_than_days");
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let result = if let Some(days) = older_than_days {
         let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();

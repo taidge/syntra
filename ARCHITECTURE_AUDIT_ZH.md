@@ -2,51 +2,26 @@
 
 定位以初审提交 `d4f3338` 为准。表内路径相对于各项目的 src，重构后请按函数名或功能查找。P1 在继续扩展相关模块前处理，P2 与局部重构一起处理。验收列为待补检查，性能影响以实测为准。
 
-优先处理 Calc 跨版本历史和冲突恢复。跨应用验收见[格式验证计划](OFFICE_VERIFICATION_ZH.md)。
+优先复测 Calc 发布构建的交互耗时。跨应用验收见[格式验证计划](OFFICE_VERIFICATION_ZH.md)。
 
-## 1 · crates/doc-engine
-
-|维度|问题与影响|改进及验收|
-|---|---|---|
-|P2 图层验收|混合透明度白板尚缺渲染差分与峰值内存记录。|比较分组前后像素和大画布峰值内存。|
-
-## 2 · crates/collab
+## 1 · crates/server
 
 |维度|问题与影响|改进及验收|
 |---|---|---|
-|P2 状态粒度|session.rs:153–207 用用户计连接数，同时只留一个 cursor。双标签页交替移动会互相覆盖，关闭刚移动的页后可能保留其位置。|明确选择每用户一个活动光标或按连接存储。推荐按连接保存，名单按用户聚合。双标签退出、慢订阅者重订阅后核对名单及剩余光标。保留 watch 快照和独立 presence 通道。|
+|P2 SQLite 并发写入|[链接高峰复测](tests/benchmark/README.md#writer-saves-during-windows-linking)期间，Chromium 出现预留和收尾排队超时、上传超时和保存无响应。另一次 Firefox 在预留队列等待 3.010 秒后返回 503。历史记录缺少元数据提交结束时间及 11.14 秒文件创建对应的请求 ID。|在低可用内存、高并行链接时复现，用[请求与事务记录](tests/benchmark/README.md#matching-sqlite-writes-to-http-requests)的线程号和时间区间核对 Windows 文件 I/O 与调度事件，定位等待来源。|
+|P2 SQLite 冷启动延迟|Windows 高负载下，首次借用在 WAL 设置阶段耗尽 3 秒，当时只有一个初始化任务，尚未交出连接。另有 4 项 API 注册时取连接超时，1 项在打开 SQLite、3 项在设置 WAL 时超过 15 秒。并行编译时又有 4 项 `gc_backlog_regressions` 在 WAL 设置阶段耗时 14.923 至 14.960 秒，首次借用总耗时超过 15 秒。单独复测均通过，仍缺失败时的线程记录。|[同一程序的对照](tests/benchmark/README.md#sqlite-cold-checkout)显示，WAL 设置最慢耗时从空闲时的 4.208 毫秒增至编译时的 9.023 秒。[工作线程采样](tests/benchmark/README.md#windows-sqlite-worker-tracing)在四次无锁 WAL 设置中均采到 `Wait.Executive`，线程有待处理的 I/O，耗时 36.365 至 39.313 毫秒，均未超时。加上双端计数后，240 次无锁借用均未采到完整的慢阶段。自然复现时将同一线程的慢阶段与文件 I/O 和调度事件对齐，区分存储等待与调度延迟。|
 
-## 3 · crates/export
-
-|维度|问题与影响|改进及验收|
-|---|---|---|
-|P2 诊断|docx_to_writer 和服务分派仍依赖错误字符串。|按部件、位置、类别记录错误及格式损失，验证下载和后台转换返回相同诊断。|
-
-## 4 · crates/server
+## 2 · e2e、脚本与发布
 
 |维度|问题与影响|改进及验收|
 |---|---|---|
-|P2 SQLite 锁分类|当前 Diesel 将 SQLite 的 BUSY、LOCKED 归入 Unknown，database/diagnostics.rs 仍需识别驱动的锁错误消息。|驱动能保留 SQLite 结果码后改用原始码，复测真实锁竞争、非锁错误与 HTTP 重试策略。|
-|P2 可维护性|database.rs:97、246、435–522、645 起同处管理 SQL 观测、阻塞运行时、连接归还、池配置，取消时资源归还规则分散。|先以超时、取消、清理完成作为状态机测试，再分离观测适配器和连接所有者。只保留一个归还路径，确认清理结束前容量没有提前释放。|
-
-## 5 · crates/frontend
-
-|维度|问题与影响|改进及验收|
-|---|---|---|
-|P1 Calc 跨版本历史|共同基线之前的行列插删仍会截断更早历史。|重建可安全回放的历史区间，验证旧命令不会恢复远端已删除的数据。|
-|P1 Calc 冲突恢复|同表不同目的地、同一行不同排序去向、删除区间内部插入、删除与写入或依赖公式修改交叉时需裁决。版本链缺失、超过 100 步、累计排序映射超过 65,536 行或双端操作对超过 256 时也需恢复。|定位结构冲突的工作表和区间，支持从恢复文件选取共同版本或任一分支重建独立文档。实测断线重连、重复保存时未选分支可恢复。|
-|P2 Calc 局部更新|同一名称或透视表集合中只要有一条记录引用目标表，行列编辑仍会复制整个集合。|测量混合引用时的开销，按记录共享未受影响的内容。|
-|P2 表示重复|pages/slides.rs 手建过渡、文本框 JSON，doc-engine/slides.rs 已有类型化行为。whiteboard.rs 的 PNG 依赖浏览器，而服务端分派没有该路径。|构造器和默认值回到引擎，UI 只传意图。能力表显式标记浏览器或服务端执行，测试工具栏和 API 各自只展示可执行操作。|
-
-## 6 · e2e、脚本与发布
-
-|维度|问题与影响|改进及验收|
-|---|---|---|
-|P1 测试隔离与性能|仍缺随机顺序复跑及跨浏览器剪贴板、打印验证。Firefox 调试构建的保存中切表用例在并发编译时曾超过 60 秒。|按随机种子复现顺序，检查并行 UI 测试的共享状态。在独立机器用发布构建分别测首次加载、切表重绘、保存和下载耗时。|
-|P2 交付一致性|scripts/package.ps1:17–34 和 docker/Dockerfile:13–23 分别编排前端产物。脚本列举关键资源，双链路易遗漏新字体、Worker 或 OCR 资产。|在前端构建时输出同一资产清单，包和镜像均校验相对路径及摘要。离线打开含中文、公式、扫描页的样本，主动删一项验证失败。|
+|P1 交互性能|[本机复测](tests/benchmark/README.md#compiler-activity-during-calc-workloads)四组运行期间均有编译活动。仍缺独立机器的发布构建数据和慢保存现场的内核跟踪。[上次 CI](https://github.com/taidge/syntra/actions/runs/51608580494) 缺四份交互性能报告。Firefox 的 [31.04 毫秒保存](tests/benchmark/README.md#driver-thread-activity-during-a-save)慢在发出请求前，[21.890 毫秒保存](tests/benchmark/README.md#local-file-writes-during-a-calc-save)慢在响应通知。本机启动内核跟踪被拒绝。|在独立空闲机器按[性能验收](tests/benchmark/README.md#calc-sheet-switching-saves-and-filter-history)只开请求汇总，复测七项操作、逐轮交集和启动前及运行期间的负载。在获授权的 Windows 环境用[同批调度记录](tests/benchmark/README.md#aligning-a-calc-save-with-windows-scheduler-events)核对 ETW 导出的时间误差、事件字段、线程归属和切换次数，区分两个慢阶段的执行、就绪与等待时间。|
+|P1 Firefox 启动|历史两次默认启动的触发条件仍不明。[继承重启标记的对照](tests/benchmark/README.md#firefox-troubleshoot-mode-control)在 146 同时复现了编译器拒绝和关闭上下文失败。历史现场没有记录启动环境和实际运行模式。|若在已隔离重启标记和启动快捷键的测试中再次发生，保留首次跟踪，核对同一进程的运行模式、基线编译器可用性与调试观察状态。单凭缓存失效标记无法确定安全模式。|
+|P2 Windows 并行测试|运行工作区测试和 135 项浏览器回归期间，`upload_transport_regressions` 的并发预留用例在注册请求的本地 TCP 绑定阶段遇到 WinSock 10055，尚未到达上传断言。上传用例单独和多轮并行复测均未重现。另一次工作区回归中，`api_tests::test_health_check` 请求也在本地绑定阶段报 10055。该次未记录请求时间和端口状态，无法判定触发条件。工作区与 Writer 浏览器回归并行时，236 次采样中分别有 14 次和 2 次观察到 API、上传测试与服务进程重叠，端口峰值 868，未发生绑定失败。|按[并行运行记录](tests/benchmark/README.md#windows-loopback-failures)自然复现时用[采样核对脚本](scripts/inspect-loopback.py)查找请求期间及相邻的连接状态、端口探测和系统资源记录，确认进程身份并定位触发条件，按原负载复测。|
+|P2 镜像交付|当前工作树缺生产镜像构建和离线验收结果。WSL 仍登记了 D 盘的 OfficeContainerValidation20261111，但对应的 ext4.vhdx 已不存在。旧提交 `a3135c56` 的 [container-smoke](https://github.com/taidge/syntra/actions/runs/51608580494) 只有启动、重启持久化等早期检查，缺少离线清单和两份浏览器首轮报告。|在远端或数据盘位于 D 盘的构建器上，运行 `test-package.ps1 -Image` 配合 `-BrowserTests`。按[交付验收](tests/benchmark/README.md#release-package-evidence)核对 `image_id`、清单、文件数、缺件负对照及两份浏览器首轮报告，复核公式、中文批注和扫描页 OCR。|
 
 ## 后续次序
 
-1. 处理 Calc 跨版本历史与冲突恢复。
-2. 在 PowerPoint 验证嵌套动画播放，减少 Slides 的手写 JSON。
-3. 拆分数据库观测与连接生命周期管理，统一交付清单。保留资源预算、原件存储、修订记录和损失提示。
+1. 核对独立机器上的发布构建交互耗时与并行测试结果。
+2. 按[格式验证计划 P04](OFFICE_VERIFICATION_ZH.md)在 PowerPoint 核对嵌套子对象与整组目标的播放差异。
+3. 在符合存储要求的构建器上验收生产镜像。

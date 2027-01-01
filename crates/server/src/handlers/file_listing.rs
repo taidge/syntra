@@ -1,3 +1,4 @@
+use crate::database::RunQueryDsl;
 use crate::state::DbPool;
 use crate::{database::models::File, error::AppError};
 use chrono::Utc;
@@ -5,7 +6,6 @@ use diesel::{
     QueryableByName, sql_query,
     sql_types::{BigInt, Nullable, Text},
 };
-use horme::RunQueryDsl;
 use syntra_core::dto::FileResponse;
 
 /// Used by both directory listings and document search. The outer table is

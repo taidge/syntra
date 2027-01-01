@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -199,13 +198,7 @@ pub async fn list_templates(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Return user's own templates plus global templates.
     let visible = tmpl::templates
@@ -271,13 +264,7 @@ pub async fn get_template(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let template_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Allow access to own templates or global templates.
     match tmpl::templates
@@ -432,13 +419,7 @@ pub async fn delete_template(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let template_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Only the owner can delete the template.
     match diesel::delete(
@@ -518,13 +499,7 @@ pub async fn create_document_from_template(
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Fetch the template (own or global).
     let template = match tmpl::templates
@@ -582,8 +557,8 @@ pub async fn create_document_from_template(
             document_type,
             parent_id: body.parent_id,
             room_id: None,
+            initial_content: content,
         },
-        content,
         req.uri().path().to_owned(),
     )
     .await;

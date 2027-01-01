@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -84,7 +83,7 @@ fn render_access_error(res: &mut Response, error: AppError) {
 }
 
 async fn resolve_document_id(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     identifier: &str,
     user: &str,
     role: &str,
@@ -102,7 +101,7 @@ async fn resolve_document_id(
 
 #[handler]
 pub async fn create_document(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let body: CreateDocumentRequest = match req.parse_json().await {
+    let body = match req.parse_json::<CreateDocumentRequest>().await {
         Ok(b) => b,
         Err(e) => {
             res.status_code(StatusCode::BAD_REQUEST);
@@ -113,14 +112,13 @@ pub async fn create_document(req: &mut Request, depot: &mut Depot, res: &mut Res
         }
     };
 
-    create_with_content(depot, res, body, None, req.uri().path().to_owned()).await;
+    create_with_content(depot, res, body, req.uri().path().to_owned()).await;
 }
 
 pub(super) async fn create_with_content(
     depot: &Depot,
     res: &mut Response,
-    body: CreateDocumentRequest,
-    initial_content: Option<serde_json::Value>,
+    mut body: CreateDocumentRequest,
     request_path: String,
 ) {
     let state = crate::require_app_state!(depot, res);
@@ -144,8 +142,29 @@ pub(super) async fn create_with_content(
     let now = Utc::now();
     let parent_id_str = body.parent_id.map(|pid| pid.to_string());
     let requested_room_id = body.room_id.map(|rid| rid.to_string());
-    let content =
-        initial_content.unwrap_or_else(|| default_content(&body.document_type, &body.name));
+    let content = match body.initial_content.take() {
+        Some(mut snapshot) => {
+            // A copy owns a new root and history, but all internal references stay local.
+            if snapshot["id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .is_none()
+            {
+                render_error(
+                    res,
+                    AppError::Validation("Invalid native document ID".into()),
+                );
+                return;
+            }
+            snapshot
+                .as_object_mut()
+                .unwrap()
+                .remove("collaboration_structure");
+            snapshot["id"] = serde_json::json!(Uuid::new_v4());
+            snapshot
+        }
+        None => default_content(&body.document_type, &body.name),
+    };
     let content_str =
         match crate::services::persistence::serialize_document(&content).and_then(|raw| {
             crate::services::persistence::validate_snapshot(body.document_type, &raw)?;
@@ -158,13 +177,7 @@ pub(super) async fn create_with_content(
             }
         };
     let storage_name = document_storage_name(&body.name);
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let room_id_for_new_document = if let Some(parent_id) = parent_id_str.as_deref() {
         match load_accessible_target_folder(&mut conn, parent_id, &uid, "editor").await {
@@ -344,13 +357,7 @@ pub async fn get_document(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let doc_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "viewer").await
     {
@@ -622,13 +629,7 @@ pub async fn get_document_content(req: &mut Request, depot: &mut Depot, res: &mu
 
     let doc_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "viewer").await
     {
@@ -686,117 +687,112 @@ pub async fn get_document_content(req: &mut Request, depot: &mut Depot, res: &mu
 // POST /documents/:id/export/:format
 // ---------------------------------------------------------------------------
 
-#[handler]
-pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Response) {
-    let state = crate::require_app_state!(depot, res);
-    let uid = match get_user_id(depot) {
-        Some(val) => val,
-        None => {
-            res.status_code(StatusCode::UNAUTHORIZED);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Auth("Not authenticated".into()).to_response(),
-            )));
-            return;
-        }
-    };
+struct ExportSnapshot {
+    kind: DocumentType,
+    content: String,
+    file_name: String,
+}
 
-    let doc_id_param: String = req.param("id").unwrap_or_default();
-    let format_str: String = req.param("format").unwrap_or_default();
-
-    let export_format = match ExportFormat::from_extension(&format_str) {
-        Some(fmt) => fmt,
-        None => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(format!("Unsupported export format: {format_str}"))
-                    .to_response(),
-            )));
-            return;
-        }
-    };
-
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
-
-    let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "viewer").await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::NotFound("Document not found".into()).to_response(),
-            )));
-            return;
-        }
-        Err(e) => {
-            render_error(res, e);
-            return;
-        }
-    };
-
-    let row = d::documents
+// Read the version with the bytes. A preflight query could race a commit.
+async fn export_snapshot(
+    req: &mut Request,
+    db: &crate::database::Database,
+    user: &str,
+) -> Result<ExportSnapshot, AppError> {
+    let mut conn = db.clone();
+    let id: String = req.param("id").unwrap_or_default();
+    let missing = || AppError::NotFound("Document not found".into());
+    let id = resolve_document_id(&mut conn, &id, user, "viewer")
+        .await?
+        .ok_or_else(missing)?;
+    let (stored_type, content, file_name, version) = d::documents
         .inner_join(f::files.on(d::file_id.eq(f::id)))
-        .filter(d::id.eq(&resolved_doc_id))
+        .filter(d::id.eq(id))
         .select((d::doc_type, d::content, f::name, d::version))
         .first::<(String, Option<String>, String, i32)>(&mut conn)
         .await
-        .optional();
-
-    let (doc_type, content_opt, file_name, source_version) = match row {
-        Ok(Some((stored_type, content, name, version))) => {
-            match crate::database::document_type(&stored_type) {
-                Ok(kind) => (kind, content, name, version),
-                Err(error) => {
-                    render_error(res, error);
-                    return;
-                }
-            }
-        }
-        Ok(None) => {
-            res.status_code(StatusCode::NOT_FOUND);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::NotFound("Document not found".into()).to_response(),
-            )));
-            return;
-        }
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
-
-    // Compare against the version selected together with the bytes. A separate
-    // preflight read could let a concurrent commit change the exported content.
+        .optional()
+        .map_err(AppError::database)?
+        .ok_or_else(missing)?;
     if let Some(raw) = req.queries().get("expected_version") {
-        let Some(expected) = raw.parse::<i32>().ok().filter(|v| *v > 0) else {
-            render_error(res, AppError::Validation("Invalid export version".into()));
-            return;
-        };
-        if expected != source_version {
-            render_error(
-                res,
-                AppError::Conflict(
-                    "The document changed before export. Review the latest version and retry."
-                        .into(),
-                ),
-            );
-            return;
+        let expected = raw
+            .parse::<i32>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| AppError::Validation("Invalid export version".into()))?;
+        if expected != version {
+            return Err(AppError::Conflict(
+                "The document changed before export. Review the latest version and retry.".into(),
+            ));
         }
     }
-    let Some(content) = content_opt else {
-        render_error(res, AppError::Internal("Missing document snapshot".into()));
+    Ok(ExportSnapshot {
+        kind: crate::database::document_type(&stored_type)?,
+        content: content
+            .ok_or_else(|| AppError::Format(super::convert::export::missing_snapshot()))?,
+        file_name,
+    })
+}
+
+#[handler]
+pub async fn note_preview(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let state = crate::require_app_state!(depot, res);
+    let Some(uid) = get_user_id(depot) else {
+        render_error(res, AppError::Auth("Not authenticated".into()));
         return;
     };
-    let prepared = if export_format == ExportFormat::Pdf {
-        crate::services::pdf_resources::prepare_document(&state.db, &state.storage, &uid, content)
-            .await
-    } else {
-        Ok(content)
+    if !req.queries().contains_key("expected_version") {
+        render_error(
+            res,
+            AppError::Validation("Note preview requires a document version".into()),
+        );
+        return;
+    }
+    let snapshot = match export_snapshot(req, &state.db, &uid).await {
+        Ok(s) if s.kind == DocumentType::Writer => s,
+        Ok(_) => {
+            return render_error(
+                res,
+                AppError::Validation("Expected a Writer document".into()),
+            );
+        }
+        Err(error) => return render_error(res, error),
+    };
+    match super::convert::export::note_preview(snapshot.content, (&state.db, &state.storage, &uid))
+        .await
+    {
+        Ok(data) => {
+            res.status_code(StatusCode::OK);
+            res.headers_mut().insert(
+                "content-type",
+                salvo::http::HeaderValue::from_static("application/json"),
+            );
+            res.body(salvo::http::body::ResBody::Once(bytes::Bytes::from(data)));
+        }
+        Err(error) => render_error(res, AppError::Format(error)),
+    }
+}
+
+#[handler]
+pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+    let state = crate::require_app_state!(depot, res);
+    let Some(uid) = get_user_id(depot) else {
+        render_error(res, AppError::Auth("Not authenticated".into()));
+        return;
+    };
+    let format_str: String = req.param("format").unwrap_or_default();
+    use super::convert::export;
+    let Some(export_format) = ExportFormat::from_extension(&format_str) else {
+        render_error(res, AppError::Format(export::unsupported()));
+        return;
+    };
+    let ExportSnapshot {
+        kind: doc_type,
+        content,
+        file_name,
+    } = match export_snapshot(req, &state.db, &uid).await {
+        Ok(s) => s,
+        Err(error) => return render_error(res, error),
     };
     let sheet_id = match req
         .query::<String>("sheet_id")
@@ -806,25 +802,24 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
     {
         Ok(id) => id,
         Err(_) => {
-            render_error(res, AppError::Validation("Invalid sheet_id".into()));
+            render_error(res, AppError::Format(export::invalid_sheet()));
             return;
         }
     };
-    let exported = match prepared {
-        Ok(content) => {
-            super::convert::export_content(content, doc_type, export_format, sheet_id).await
-        }
-        Err(error) => Err(error),
-    };
-
-    match exported {
-        Ok(data) => {
-            if let Some(warning) = super::convert::csv_warning(&format_str, sheet_id.is_some()) {
-                res.headers_mut().insert(
-                    "x-syntra-warning",
-                    salvo::http::HeaderValue::from_static(warning),
-                );
-            }
+    match export::document(
+        &state.db,
+        &state.storage,
+        &uid,
+        content,
+        doc_type,
+        export_format,
+        sheet_id,
+    )
+    .await
+    {
+        Ok(output) => {
+            export::headers(res, &output.diagnostics);
+            let data = output.data;
             // Sanitize the name before it goes into the header to avoid header
             // injection (CR/LF/quote) and parse panics on odd characters.
             let safe_stem = StorageService::sanitize_file_name(&file_name);
@@ -838,12 +833,7 @@ pub async fn export_document(req: &mut Request, depot: &mut Depot, res: &mut Res
             }
             res.body(salvo::http::body::ResBody::Once(bytes::Bytes::from(data)));
         }
-        Err(msg) => {
-            res.status_code(StatusCode::BAD_REQUEST);
-            res.render(Json(ApiResponse::<()>::err(
-                AppError::Validation(msg).to_response(),
-            )));
-        }
+        Err(error) => render_error(res, AppError::Format(error)),
     }
 }
 
@@ -867,13 +857,7 @@ pub async fn list_versions(req: &mut Request, depot: &mut Depot, res: &mut Respo
 
     let doc_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "viewer").await
     {
@@ -1093,13 +1077,7 @@ pub async fn diff_versions(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let resolved_doc_id = match resolve_document_id(&mut conn, &doc_id_param, &uid, "viewer").await
     {

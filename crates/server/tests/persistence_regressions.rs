@@ -1942,7 +1942,8 @@ async fn cancelling_a_staged_s3_write_retains_capacity_until_the_real_worker_ret
             "test-access",
             "test-secret",
             &format!("http://{address}"),
-        ),
+        )
+        .with_client(TestServer::loopback_client()),
     ));
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let permit = std::sync::Arc::new(semaphore.clone().acquire_owned().await.unwrap());
@@ -2040,7 +2041,9 @@ async fn edited_office_downloads_and_copies_deliver_standard_parts() {
             .await
             .unwrap();
         let file = uploaded["data"]["id"].as_str().unwrap();
-        let doc = uploaded["data"]["document_id"].as_str().unwrap();
+        let doc = uploaded["data"]["document_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("No document for {name}: {uploaded}"));
         let snapshot = document(&server, &token, doc).await;
         let marker = format!("Changed-{}-content", format.extension());
         let model = match format {

@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -104,13 +103,7 @@ pub async fn create_webhook(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let webhook_id = Uuid::new_v4();
     let now = Utc::now();
@@ -172,13 +165,7 @@ pub async fn list_webhooks(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match w::webhooks
         .order(w::created_at.desc())
@@ -220,13 +207,7 @@ pub async fn get_webhook(req: &mut Request, depot: &mut Depot, res: &mut Respons
 
     let webhook_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match w::webhooks
         .filter(w::id.eq(&webhook_id_param))
@@ -284,13 +265,7 @@ pub async fn update_webhook(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify the webhook exists.
     let existing = w::webhooks
@@ -379,13 +354,7 @@ pub async fn delete_webhook(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let webhook_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Delete associated deliveries first.
     let _ = diesel::delete(wd::webhook_deliveries.filter(wd::webhook_id.eq(&webhook_id_param)))
@@ -437,13 +406,7 @@ pub async fn list_deliveries(req: &mut Request, depot: &mut Depot, res: &mut Res
 
     let webhook_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify the webhook exists.
     let count: i64 = match w::webhooks

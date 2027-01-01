@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use diesel::prelude::*;
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
-use horme::prelude::*;
 use salvo::prelude::*;
+use syntra_server::database::RunQueryDsl;
 use tracing_subscriber::EnvFilter;
 
 use syntra_collab::CollabManager;
@@ -180,7 +181,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // -----------------------------------------------------------------------
-    // 4. Create an on-demand Horme / Diesel-async SQLite provider
+    // 4. Create an on-demand diesel-async SQLite provider
     // -----------------------------------------------------------------------
     let db = database::Database::connect(&config.database)
         .context("Failed to configure startup database pool")?;
@@ -209,7 +210,6 @@ async fn main() -> anyhow::Result<()> {
             .context("Failed to initialize storage backend")?,
     );
     storage_backend.attach_database(db.clone())?;
-    handlers::convert::start_conversion_workers(db.clone(), storage_backend.clone());
 
     // Ensure the database-specific backup directory exists.
     if services::database_backup::is_file_backed(&db_path) {
@@ -227,7 +227,7 @@ async fn main() -> anyhow::Result<()> {
     let ai_service = config
         .ai
         .enabled
-        .then(|| services::AiService::new(config.ai.clone()))
+        .then(|| services::AiService::new(config.ai.clone(), reqwest::Client::builder()))
         .transpose()?;
 
     // -----------------------------------------------------------------------
@@ -240,6 +240,7 @@ async fn main() -> anyhow::Result<()> {
     // 8. Build application state and router
     // -----------------------------------------------------------------------
     let state = Arc::new(AppState {
+        capacity: Default::default(),
         db,
         config: config.clone(),
         storage: storage_backend,
@@ -250,6 +251,8 @@ async fn main() -> anyhow::Result<()> {
         notifications: Arc::new(services::NotificationBus::new()),
         wopi_sessions: Arc::new(services::WopiSessionStore::new()),
     });
+
+    handlers::convert::wake_conversion_workers(&state);
 
     // Retry session retirement independently: database/storage/trash work must
     // not postpone this 60-second policy, and constructors never spawn tasks.

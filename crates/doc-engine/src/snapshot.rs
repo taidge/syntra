@@ -22,6 +22,10 @@ pub fn validate_snapshot(kind: DocumentType, raw: &str) -> Result<(), String> {
         DocumentType::Calc => decode::<Workbook>(raw).and_then(|book| workbook(&book)),
         DocumentType::Slides => decode::<Presentation>(raw).and_then(|deck| {
             dimensions(deck.metadata.slide_width, deck.metadata.slide_height)?;
+            deck.pptx_slide_ids()?;
+            for tree in deck.template_trees() {
+                elements(tree, &mut HashSet::new())?;
+            }
             let mut ids = HashSet::new();
             for slide in &deck.slides {
                 unique(&mut ids, slide.id, "slide")?;
@@ -72,15 +76,45 @@ fn unique(ids: &mut HashSet<Uuid>, id: Uuid, kind: &str) -> Result<(), String> {
 }
 
 fn blocks(body: &[Block], ids: &mut HashSet<Uuid>) -> Result<(), String> {
+    use crate::writer::{ListItem, OBJECT, TextRun};
+    fn pictures(runs: &[TextRun], ids: &mut HashSet<Uuid>) -> Result<(), String> {
+        for r in runs {
+            if let Some(p) = &r.picture {
+                if r.text != OBJECT {
+                    return Err("Invalid picture run".into());
+                }
+                p.validate()?;
+                unique(ids, p.image.id, "picture")?;
+            }
+        }
+        Ok(())
+    }
+    fn items(list: &[ListItem], ids: &mut HashSet<Uuid>) -> Result<(), String> {
+        for item in list {
+            pictures(&item.runs, ids)?;
+            items(&item.children, ids)?;
+        }
+        Ok(())
+    }
     for block in body {
         let id = match block {
-            Block::Paragraph(v) => v.id,
-            Block::Heading(v) => v.id,
-            Block::List(v) => v.id,
+            Block::Paragraph(v) => {
+                pictures(&v.runs, ids)?;
+                v.id
+            }
+            Block::Heading(v) => {
+                pictures(&v.runs, ids)?;
+                v.id
+            }
+            Block::List(v) => {
+                items(&v.items, ids)?;
+                v.id
+            }
             Block::Image(v) => v.id,
             Block::CodeBlock(v) => v.id,
-            Block::PageBreak | Block::HorizontalRule => continue,
+            Block::PageBreak | Block::ColumnBreak { .. } | Block::HorizontalRule => continue,
             Block::Table(table) => {
+                table.grid()?;
                 for row in &table.rows {
                     for cell in &row.cells {
                         blocks(&cell.blocks, ids)?;
@@ -100,22 +134,20 @@ fn blocks(body: &[Block], ids: &mut HashSet<Uuid>) -> Result<(), String> {
 
 fn elements(items: &[SlideElement], ids: &mut HashSet<Uuid>) -> Result<(), String> {
     for item in items {
-        let id = match item {
-            SlideElement::TextBox(v) => v.id,
-            SlideElement::Image(v) => v.id,
-            SlideElement::Shape(v) => v.id,
-            SlideElement::Chart(v) => v.id,
-            SlideElement::Table(v) => {
-                v.validate_grid()?;
-                v.id
-            }
-            SlideElement::Video(v) => v.id,
+        match item {
+            SlideElement::Image(v) => crate::slides::check_alpha_steps(&v.alpha_modifiers)?,
+            SlideElement::Video(v) => crate::slides::check_alpha_steps(&v.alpha_modifiers)?,
+            SlideElement::Table(v) => v.validate_grid()?,
+            SlideElement::TextBox(tb) => tb.validate_text_sources()?,
             SlideElement::Group(group) => {
+                if let Some(transform) = group.transform {
+                    transform.validate()?;
+                }
                 elements(&group.elements, ids)?;
-                group.id
             }
-        };
-        unique(ids, id, "slide element")?;
+            _ => {}
+        }
+        unique(ids, item.id(), "slide element")?;
     }
     Ok(())
 }
@@ -160,7 +192,7 @@ fn check_merges(ranges: &[crate::calc::MergedRange]) -> Result<(), String> {
 }
 
 fn workbook(book: &Workbook) -> Result<(), String> {
-    book.validate_sheet_names()?;
+    book.validate_sheets()?;
     let mut sheets = HashSet::new();
     for sheet in &book.sheets {
         unique(&mut sheets, sheet.id, "sheet")?;
@@ -188,12 +220,20 @@ fn workbook(book: &Workbook) -> Result<(), String> {
             coordinate(&rule.range_end)?;
         }
     }
+    let mut bindings = HashSet::new();
     for range in &book.named_ranges {
-        if !range.invalid_reference && !sheets.contains(&range.sheet_id) {
+        if range.scope_sheet_id.is_some_and(|id| !sheets.contains(&id)) {
+            return Err("missing named range scope".into());
+        }
+        if range.name.trim().is_empty()
+            || !bindings.insert((range.scope_sheet_id, range.name.to_lowercase()))
+        {
+            return Err("invalid or duplicate range name in scope".into());
+        }
+        if !range.invalid_reference && range.target_sheets().any(|id| !sheets.contains(&id)) {
             return Err("missing named range sheet".into());
         }
-        coordinate(&range.start)?;
-        coordinate(&range.end)?;
+        range.validate()?;
     }
     let mut pivots = HashSet::new();
     for pivot in &book.pivot_tables {
@@ -251,6 +291,7 @@ mod tests {
         check(DocumentType::Slides, &deck).unwrap();
         let items = &mut deck.slides[0].elements;
         items.push(SlideElement::Group(ElementGroup {
+            transform: None,
             id: Uuid::new_v4(),
             elements: vec![items[0].clone()],
         }));
@@ -310,6 +351,7 @@ mod tests {
         let id = slide.add_text_box(1., 1., 20., 20., "target");
         let nested = std::mem::take(&mut slide.elements);
         slide.elements.push(SlideElement::Group(ElementGroup {
+            transform: None,
             id: Uuid::new_v4(),
             elements: nested,
         }));
@@ -324,13 +366,12 @@ mod tests {
 
         let mut book = Workbook::new("references".into());
         let point = CellRef::new(0, 0);
-        book.named_ranges.push(crate::calc::NamedRange {
-            name: "data".into(),
-            sheet_id: Uuid::new_v4(),
-            start: point.clone(),
-            end: point.clone(),
-            invalid_reference: false,
-        });
+        book.named_ranges.push(crate::calc::NamedRange::rectangle(
+            "data",
+            Uuid::new_v4(),
+            point.clone(),
+            point.clone(),
+        ));
         assert!(
             check(DocumentType::Calc, &book)
                 .unwrap_err()
@@ -349,6 +390,7 @@ mod tests {
             row_field_col: 0,
             value_field_col: 1,
             aggregation: crate::calc::PivotAggregation::Sum,
+            filters: vec![],
             output_rows: 0,
         });
         assert!(

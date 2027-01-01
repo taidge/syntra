@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -28,13 +27,7 @@ pub async fn get_watermark(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match ws::watermark_settings
         .first::<WatermarkSettings>(&mut conn)
@@ -119,13 +112,7 @@ pub async fn update_watermark(req: &mut Request, depot: &mut Depot, res: &mut Re
 
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let existing = ws::watermark_settings
         .first::<WatermarkSettings>(&mut conn)
@@ -237,13 +224,7 @@ pub async fn disable_watermark(depot: &mut Depot, res: &mut Response) {
     let state = crate::require_app_state!(depot, res);
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Set is_enabled = false on all watermark settings rows.
     match diesel::update(ws::watermark_settings)

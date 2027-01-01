@@ -3,16 +3,11 @@
 Uses only Python's standard library. The uncompressed PNG exceeds the old
 2 MiB media limit, while the ZIP stays small. Contains no user document data.
 """
-from pathlib import Path
 from struct import pack
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 import binascii
 import zlib
 
-HERE = Path(__file__).parent
-A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
-P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
-R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+from generate_external_fixtures import A, P, R, blank_deck, slide_links, write_fixture
 
 
 def chunk(kind, data):
@@ -30,12 +25,6 @@ def background():
             + chunk(b'IDAT', zlib.compress(b''.join(rows), level=0)) + chunk(b'IEND', b''))
 
 
-def relationships(items):
-    return ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            + ''.join(f'<Relationship Id="{key}" Type="{R}/{kind}" Target="{target}"/>'
-                      for key, kind, target in items) + '</Relationships>')
-
-
 def slide(index):
     return f'''<p:sld xmlns:p="{P}" xmlns:a="{A}" xmlns:r="{R}"><p:cSld><p:spTree>
 <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
@@ -46,22 +35,13 @@ def slide(index):
 
 
 def generate():
-    parts = {
-        '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>' + ''.join(f'<Override PartName="/ppt/slides/slide{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' for i in range(1, 21)) + '</Types>',
-        '_rels/.rels': relationships([('presentation', 'officeDocument', 'ppt/presentation.xml')]),
-        'ppt/presentation.xml': f'<p:presentation xmlns:p="{P}" xmlns:r="{R}"><p:sldIdLst>' + ''.join(f'<p:sldId id="{255+i}" r:id="slide{i}"/>' for i in range(1, 21)) + '</p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>',
-        'ppt/_rels/presentation.xml.rels': relationships([(f'slide{i}', 'slide', f'slides/slide{i}.xml') for i in range(1, 21)]),
-        'ppt/media/background.png': background(),
-    }
+    parts = blank_deck(range(1, 21), width=12192000)
+    parts["ppt/media/background.png"] = background()
     assert len(parts['ppt/media/background.png']) > 2 * 1024 * 1024
     for i in range(1, 21):
         parts[f'ppt/slides/slide{i}.xml'] = slide(i)
-        parts[f'ppt/slides/_rels/slide{i}.xml.rels'] = relationships([('picture', 'image', '../media/background.png')])
-    with ZipFile(HERE / 'reused-large-background.pptx', 'w') as output:
-        for path, value in parts.items():
-            entry = ZipInfo(path, (2026, 1, 1, 0, 0, 0))
-            entry.compress_type = ZIP_DEFLATED
-            output.writestr(entry, value)
+        parts[f'ppt/slides/_rels/slide{i}.xml.rels'] = slide_links(('picture', 'image', '../media/background.png', False))
+    write_fixture('reused-large-background.pptx', parts)
 
 
 if __name__ == '__main__':

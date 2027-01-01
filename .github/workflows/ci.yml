@@ -23,7 +23,7 @@ jobs:
         run: |
           cargo tree --locked -p syntra-core --edges normal --prefix none > "$RUNNER_TEMP/api-deps"
           cargo tree --locked -p syntra-frontend --target wasm32-unknown-unknown --edges normal --prefix none >> "$RUNNER_TEMP/api-deps"
-          if grep -E '^(diesel|diesel-async|horme|deadpool|libsqlite3-sys) ' "$RUNNER_TEMP/api-deps"; then
+          if grep -E '^(diesel|diesel-async|deadpool|libsqlite3-sys) ' "$RUNNER_TEMP/api-deps"; then
             exit 1
           fi
 
@@ -55,26 +55,59 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --workspace --features syntra-frontend/ssr
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install openpyxl==3.1.5 python-pptx==1.0.2
-      - name: Independent OOXML readers and corruption controls
+      - name: Run workspace tests and record individual results
         run: |
-          out="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/office-smoke"
+          out="$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/office-smoke-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "OFFICE_OUTPUT=$out" >> "$GITHUB_ENV"
-          cargo run --locked -p syntra-export --example office_fixture_smoke -- "$out"
-          SYNTRA_OFFICE_OUTPUT="$out" cargo test --locked -p syntra-frontend --features ssr --lib xlsx_axis_history -- --ignored
-          python crates/export/tests/verify_office_readers.py "$out"
+          python tests/office/run_rust_tests.py "$out"
+      - name: Check partial Calc benchmark batches
+        shell: pwsh
+        run: ./scripts/test-calc-benchmark.ps1
+      - name: Check native Office failure reporting with simulated applications
+        shell: pwsh
+        run: ./tests/office/test_office_fixture.ps1 -Folder (Split-Path -Parent $env:OFFICE_OUTPUT)
+      - run: python -m pip install -r tests/office/requirements.txt
+      - name: Compare compact and full print fonts and verify stalled browser recovery
+        run: |
+          export SYNTRA_PDF_BROWSER="$(command -v google-chrome)"
+          export SYNTRA_STATIC_DIR="$OFFICE_OUTPUT-web"
+          export SYNTRA_PRINT_FONT_OUTPUT="$OFFICE_OUTPUT/print-fonts"
+          npm ci --prefix crates/frontend --ignore-scripts --no-audit --no-fund
+          node crates/frontend/build-pdf-assets.mjs "$SYNTRA_STATIC_DIR/assets"
+          cargo test --locked --workspace --features syntra-frontend/ssr --lib services::pdf_renderer::tests::compare_print_fonts -- --ignored --exact
+          python -B tests/office/print_fonts.py "$SYNTRA_PRINT_FONT_OUTPUT"
+          cargo test --locked --workspace --features syntra-frontend/ssr --lib services::pdf_renderer::tests::writer_reprints_tables_and_notes_when_browser_shutdown_stalls -- --ignored --exact --nocapture
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Check Windows trace correlation
+        run: |
+          python scripts/test_sqlite_checkout.py
+          python scripts/test_loopback.py
+          python scripts/test_writer_save.py
+      - name: Check independent readers, corruption controls, pagination and schemas
+        run: python -B tests/office/run_checks.py "$OFFICE_OUTPUT" --phase files
       - name: Verify Writer sections and revisions, Calc recalculation and Impress content
         timeout-minutes: 5
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress python3-uno
-          /usr/bin/python3 e2e/tests/check-writer-revisions-lo.py /usr/bin/soffice "$OFFICE_OUTPUT/tracked-standard.docx" smoke
-          /usr/bin/python3 e2e/tests/check-writer-revisions-lo.py /usr/bin/soffice "$OFFICE_OUTPUT/fields.csv" calc
+          python -B tests/office/run_checks.py "$OFFICE_OUTPUT" --phase calc
+      - name: Compare individual and bulk Writer decisions after reopening
+        timeout-minutes: 5
+        run: python -B tests/office/run_checks.py "$OFFICE_OUTPUT" --phase writer
+      - name: Verify page order, inherited text and Impress PDF rendering
+        timeout-minutes: 5
+        run: python -B tests/office/run_checks.py "$OFFICE_OUTPUT" --phase impress
+      - name: Compare LibreOffice pages after repacking Office sources
+        timeout-minutes: 5
+        run: SYNTRA_PDF_BROWSER="$(command -v google-chrome)" python -B tests/office/run_checks.py "$OFFICE_OUTPUT" --phase pages
+      - name: Reopen external variants and verify original downloads
+        timeout-minutes: 5
+        run: python -B tests/office/run_checks.py "$OFFICE_OUTPUT" --phase variants
       - uses: actions/upload-artifact@v4
         if: always() && env.OFFICE_OUTPUT != ''
         with:
@@ -105,12 +138,13 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo install wasm-bindgen-cli --locked --version 0.2.130
+      - run: node --test crates/frontend/tests/pdf-ocr.test.mjs
       - shell: pwsh
         run: ./scripts/build-frontend.ps1 -Release
       - uses: actions/upload-artifact@v4
         with:
           name: frontend-web
-          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/syntra-web
+          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/syntra-web-release
 
   container:
     name: Build and test container image
@@ -150,8 +184,10 @@ jobs:
           path: |
             ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/result.json
             ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/logs/*.log
-            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/browser/**/*.png
-            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/browser/**/error-context.md
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/SHA256SUMS
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/browser-*/first-run.json
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/browser-*/**/*.png
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/package-smoke/*/browser-*/**/error-context.md
           if-no-files-found: ignore
           retention-days: 7
 
@@ -170,30 +206,64 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: frontend-web
-          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/syntra-web
+          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/syntra-web-release
       - name: Build server
-        run: cargo build --locked -p syntra-server
+        run: cargo build --locked --release -p syntra-server
       - name: Install Playwright
         working-directory: e2e
         run: |
           npm ci
+          npx playwright test --list --reporter=json --project=ui-tests --project=firefox-smoke |
+            python3 -B ../tests/office/browser_inputs.py --check-list
           npx playwright install --with-deps chromium firefox
+          sudo apt-get install -y --no-install-recommends fonts-liberation fonts-noto-cjk
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install -r tests/office/requirements.txt
+      - name: Compare serial and parallel Calc interactions on the release build
+        shell: pwsh
+        run: ./scripts/benchmark-calc-ui.ps1 -SkipBuild
       - name: Run API tests
         shell: pwsh
-        run: ./scripts/test-e2e.ps1 -SkipBuild -Project api-tests
-      - name: Check Calc selection and CSV export in Firefox
+        run: ./scripts/test-e2e.ps1 -Release -SkipBuild -Project api-tests
+      - name: Check the PDF deadline across parallel exports, retries and queueing
         shell: pwsh
-        run: ./scripts/test-e2e.ps1 -SkipBuild -Project firefox-smoke
+        run: ./scripts/test-e2e.ps1 -Release -SkipBuild -PdfStall
+      - name: Check the system clipboard in isolated Chromium and Firefox displays
+        run: |
+          sudo apt-get install -y --no-install-recommends xclip xvfb xauth
+          bash scripts/test-clipboard.sh -Release
+      - name: Check Calc selection, printing and CSV export in Firefox
+        shell: pwsh
+        run: ./scripts/test-e2e.ps1 -Release -SkipBuild -Project firefox-smoke -FirefoxCompilerTrace -PdfBrowser google-chrome -PdfSaveTrace
       - name: Run browser tests
         shell: pwsh
         # Use the installed Chrome package for sandboxed server-side printing.
         # The Chromium snap launcher cannot reliably share the server's temp files.
-        run: ./scripts/test-e2e.ps1 -SkipBuild -Project ui-tests -PdfBrowser google-chrome
+        run: ./scripts/test-e2e.ps1 -Release -SkipBuild -Project ui-tests -PdfBrowser google-chrome -PdfSaveTrace
+      - name: Check Calc startup timing against first-run annotations
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          cd "$SYNTRA_TARGET_DIRECTORY"
+          for log in e2e-instance-*/server.stdout.log; do
+            awk '/pdf_renderer: PDF browser (exited|stopped) prepare_ms=/' "$log" > "$(dirname "$log")/pdf-render.log"
+          done
+          python -B "$GITHUB_WORKSPACE/scripts/inspect-firefox-traces.py" . > firefox-traces.jsonl
+          node "$GITHUB_WORKSPACE/scripts/inspect-calc-startup.mjs" e2e-instance-*/playwright/first-run.json > calc-startup.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: playwright-first-run
-          path: ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/playwright/first-run.json
+          path: |
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/playwright/first-run.json
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/pdf-render.log
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/pdf-save.json
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/calc-ui-*/*.json
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/calc-startup.jsonl
+            ${{ env.SYNTRA_TARGET_DIRECTORY }}/firefox-traces.jsonl
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -202,3 +272,46 @@ jobs:
             ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/playwright/
             ${{ env.SYNTRA_TARGET_DIRECTORY }}/e2e-instance-*/server.*.log
           retention-days: 7
+
+  office-evidence:
+    needs: [test, e2e]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: office-smoke
+          path: evidence/office
+      - uses: actions/download-artifact@v4
+        with:
+          name: playwright-first-run
+          path: evidence/browser
+      - name: Recompute Calc timing evidence from the downloaded browser reports
+        working-directory: evidence/browser
+        run: |
+          python3 -B ../../scripts/test_calc_scheduling.py
+          python3 -B ../../scripts/test_pdf_save.py
+          node ../../scripts/compare-calc-ui.mjs calc-ui-* 3 --verify
+          node ../../scripts/inspect-calc-startup.mjs --verify calc-startup.jsonl calc-ui-*/comparison.json e2e-instance-*/playwright/first-run.json
+          python3 -B ../../scripts/test_calc_evidence.py calc-ui-* e2e-instance-*/playwright/first-run.json
+      - name: Match browser exports to the Office fixtures and Impress observations
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libreoffice-writer python3-uno fonts-liberation fonts-noto-cjk
+          python3 -m pip install -r tests/office/requirements.txt
+          python3 -B tests/office/print_fonts.py evidence/office/print-fonts
+          python3 -B tests/office/test_writer_readback.py
+          python3 tests/office/verify_browser_evidence.py evidence/office evidence/browser --uno-python /usr/bin/python3 --soffice /usr/bin/soffice
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: office-comparison
+          path: |
+            evidence/office/browser-comparison.json
+            evidence/office/*-readback/

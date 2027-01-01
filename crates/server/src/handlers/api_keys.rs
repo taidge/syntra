@@ -1,6 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use rand::Rng;
 use salvo::prelude::*;
 use sha2::{Digest, Sha256};
@@ -107,13 +107,7 @@ pub async fn create_api_key(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Generate a random 32-byte key and encode as hex
     let mut raw_key = [0u8; 32];
@@ -184,13 +178,7 @@ pub async fn list_api_keys(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match ak::api_keys
         .filter(ak::user_id.eq(&uid))
@@ -265,13 +253,7 @@ pub async fn revoke_api_key(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let key_id: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(
         ak::api_keys
@@ -371,13 +353,7 @@ pub async fn update_api_key(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let target = ak::api_keys
         .filter(ak::id.eq(&key_id))

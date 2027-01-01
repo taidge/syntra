@@ -1,273 +1,165 @@
-//! Markdown export for Writer documents.
-//!
-//! Converts a [`WriterDocument`] into a CommonMark-compatible Markdown string.
+//! CommonMark with inline HTML for styles and recursive table cells.
+use crate::html;
+use std::fmt::Write;
+use syntra_doc_engine::writer::{Block, ListItem, TextRun, WriterDocument, safe_hyperlink};
 
-use syntra_doc_engine::writer::{
-    Block, Blockquote, CodeBlock, Heading, ImageBlock, List, ListItem, Paragraph, Table, TextRun,
-    WriterDocument,
-};
-
-/// Convert a [`WriterDocument`] to a Markdown string.
-pub fn writer_to_markdown(doc: &WriterDocument) -> String {
-    let mut md = String::with_capacity(2048);
-
-    // Emit the document title as a top-level heading if non-empty.
+pub(super) fn writer_to_markdown(doc: &WriterDocument) -> String {
+    let mut out = String::new();
     if !doc.title.is_empty() {
-        md.push_str(&format!("# {}\n\n", doc.title));
+        writeln!(out, "# {}\n", literal(&doc.title)).unwrap();
     }
-
-    for block in &doc.body {
-        block_to_markdown(block, &mut md);
-        md.push('\n');
+    blocks(&doc.body, &mut out);
+    if out.ends_with("\n\n") {
+        out.pop();
     }
-
-    // Trim trailing whitespace but keep a single trailing newline.
-    let trimmed = md.trim_end().to_string();
-    if trimmed.is_empty() {
-        return trimmed;
-    }
-    format!("{trimmed}\n")
+    out
 }
 
-/// Render a single block-level element into `out`.
-fn block_to_markdown(block: &Block, out: &mut String) {
-    match block {
-        Block::Paragraph(p) => paragraph_to_md(p, out),
-        Block::Heading(h) => heading_to_md(h, out),
-        Block::List(list) => list_to_md(list, out),
-        Block::Table(table) => table_to_md(table, out),
-        Block::Image(img) => image_to_md(img, out),
-        Block::CodeBlock(cb) => code_block_to_md(cb, out),
-        Block::Blockquote(bq) => blockquote_to_md(bq, out),
-        Block::HorizontalRule => out.push_str("---\n"),
-        Block::PageBreak => out.push_str("---\n"),
-    }
-}
-
-fn paragraph_to_md(p: &Paragraph, out: &mut String) {
-    for run in &p.runs {
-        text_run_to_md(run, out);
-    }
-    out.push('\n');
-}
-
-fn heading_to_md(h: &Heading, out: &mut String) {
-    let level = h.level.clamp(1, 6) as usize;
-    for _ in 0..level {
-        out.push('#');
-    }
-    out.push(' ');
-    for run in &h.runs {
-        text_run_to_md(run, out);
-    }
-    out.push('\n');
-}
-
-fn list_to_md(list: &List, out: &mut String) {
-    for (i, item) in list.items.iter().enumerate() {
-        list_item_to_md(item, list.ordered, i + 1, 0, out);
-    }
-}
-
-fn list_item_to_md(item: &ListItem, ordered: bool, number: usize, depth: usize, out: &mut String) {
-    // Indent nested items.
-    for _ in 0..depth {
-        out.push_str("    ");
-    }
-
-    if ordered {
-        out.push_str(&format!("{number}. "));
-    } else {
-        out.push_str("- ");
-    }
-
-    for run in &item.runs {
-        text_run_to_md(run, out);
-    }
-    out.push('\n');
-
-    for (i, child) in item.children.iter().enumerate() {
-        list_item_to_md(child, ordered, i + 1, depth + 1, out);
-    }
-}
-
-fn table_to_md(table: &Table, out: &mut String) {
-    if table.rows.is_empty() {
-        return;
-    }
-
-    // Determine column count from the widest row.
-    let col_count = table.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
-
-    if col_count == 0 {
-        return;
-    }
-
-    // Collect all cell texts for width calculation.
-    let cell_texts: Vec<Vec<String>> = table
-        .rows
-        .iter()
-        .map(|row| {
-            let mut cells: Vec<String> = row
-                .cells
-                .iter()
-                .map(|cell| {
-                    let mut s = String::new();
-                    for b in &cell.blocks {
-                        block_inline_text(b, &mut s);
-                    }
-                    s
-                })
-                .collect();
-            // Pad to col_count.
-            cells.resize(col_count, String::new());
-            cells
-        })
-        .collect();
-
-    // Compute column widths (min 3 for the separator line).
-    let mut widths: Vec<usize> = vec![3; col_count];
-    for row_texts in &cell_texts {
-        for (j, text) in row_texts.iter().enumerate() {
-            widths[j] = widths[j].max(text.len());
-        }
-    }
-
-    // First row = header.
-    out.push('|');
-    for (j, text) in cell_texts[0].iter().enumerate() {
-        out.push_str(&format!(" {:<width$} |", text, width = widths[j]));
-    }
-    out.push('\n');
-
-    // Separator.
-    out.push('|');
-    for w in &widths {
-        out.push(' ');
-        for _ in 0..*w {
-            out.push('-');
-        }
-        out.push_str(" |");
-    }
-    out.push('\n');
-
-    // Data rows.
-    for row_texts in cell_texts.iter().skip(1) {
-        out.push('|');
-        for (j, text) in row_texts.iter().enumerate() {
-            out.push_str(&format!(" {:<width$} |", text, width = widths[j]));
-        }
-        out.push('\n');
-    }
-}
-
-/// Extract inline plain text from a block (used for table cells in Markdown
-/// where we cannot nest full block-level elements).
-fn block_inline_text(block: &Block, out: &mut String) {
-    match block {
-        Block::Paragraph(p) => {
-            for run in &p.runs {
-                text_run_to_md(run, out);
+fn blocks(body: &[Block], out: &mut String) {
+    for block in body {
+        match block {
+            Block::Paragraph(p) => runs(&p.runs, out),
+            Block::Heading(h) => {
+                out.push_str(&"#".repeat(h.level.clamp(1, 6) as usize));
+                out.push(' ');
+                runs(&h.runs, out);
+            }
+            Block::List(list) => items(&list.items, list.ordered, 0, out),
+            Block::Blockquote(quote) => {
+                let mut inner = String::new();
+                blocks(&quote.blocks, &mut inner);
+                for line in inner.trim_end_matches('\n').lines() {
+                    writeln!(out, "> {line}").unwrap();
+                }
+            }
+            Block::HorizontalRule => out.push_str("---\n"),
+            Block::CodeBlock(code) => {
+                let ticks = code
+                    .code
+                    .split(|c| c != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let fence = "`".repeat(3.max(ticks + 1));
+                let language = code
+                    .language
+                    .as_deref()
+                    .filter(|lang| {
+                        lang.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_+.-#".contains(&b))
+                    })
+                    .unwrap_or_default();
+                writeln!(out, "{fence}{language}").unwrap();
+                out.push_str(&code.code);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                writeln!(out, "{fence}").unwrap();
+            }
+            // A pipe table cannot represent merged cells or nested blocks.
+            // A blank line would end a CommonMark raw HTML block.
+            Block::Table(_) | Block::Image(_) | Block::PageBreak | Block::ColumnBreak { .. } => {
+                let mut html = String::new();
+                html::block_to_html(block, &mut html);
+                writeln!(
+                    out,
+                    "{}",
+                    html.trim_end()
+                        .replace('\r', "&#13;")
+                        .replace('\n', "&#10;")
+                )
+                .unwrap();
             }
         }
-        Block::Heading(h) => {
-            for run in &h.runs {
-                text_run_to_md(run, out);
-            }
-        }
-        Block::CodeBlock(cb) => {
-            out.push('`');
-            out.push_str(&cb.code);
-            out.push('`');
-        }
-        _ => {} // Complex blocks inside table cells are simplified away.
+        out.push('\n');
     }
 }
 
-fn image_to_md(img: &ImageBlock, out: &mut String) {
-    out.push_str(&format!("![{}]({})\n", img.alt_text, img.url));
+fn items(list: &[ListItem], ordered: bool, indent: usize, out: &mut String) {
+    for (i, item) in list.iter().enumerate() {
+        let marker = if ordered {
+            format!("{}. ", i + 1)
+        } else {
+            "- ".into()
+        };
+        write!(out, "{:indent$}{marker}", "").unwrap();
+        runs(&item.runs, out);
+        items(&item.children, ordered, indent + marker.len(), out);
+    }
 }
 
-fn code_block_to_md(cb: &CodeBlock, out: &mut String) {
-    out.push_str("```");
-    if let Some(lang) = &cb.language {
-        out.push_str(lang);
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        match c {
+            '\n' => out.push_str("<br>"),
+            '\r' => out.push_str("&#13;"),
+            '\t' => out.push_str("&#9;"),
+            ' ' if i == 0 || i + 1 == text.len() => out.push_str("&#32;"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '.' if i > 0 && i <= 9 && text[..i].bytes().all(|b| b.is_ascii_digit()) => {
+                out.push_str("\\.")
+            }
+            '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '!'
+            | '|' | '~' | '=' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn runs(runs: &[TextRun], out: &mut String) {
+    for run in runs.iter().filter(|r| !r.text.is_empty()) {
+        if let Some(note) = &run.note {
+            out.push_str(&literal(&format!("[{}]", note.text())));
+            continue;
+        }
+        let text = literal(&run.text);
+        // Delimiter runs can merge across styles or fail at whitespace.
+        if run.picture.is_some()
+            || run.underline
+            || run.strikethrough
+            || run.subscript
+            || run.superscript
+            || run.font_family.is_some()
+            || run.color.is_some()
+            || run.background_color.is_some()
+            || run.font_size.is_some()
+            || ((run.bold || run.italic)
+                && (runs.len() > 1
+                    || run.text.starts_with(char::is_whitespace)
+                    || run.text.ends_with(char::is_whitespace)))
+        {
+            html::inline(run, &text, out);
+            continue;
+        }
+        let link = run.link.as_deref().filter(|url| safe_hyperlink(url));
+        if link.is_some() {
+            out.push('[');
+        }
+        let marker = match (run.bold, run.italic) {
+            (true, true) => "***",
+            (true, false) => "**",
+            (false, true) => "*",
+            _ => "",
+        };
+        write!(out, "{marker}{text}{marker}").unwrap();
+        if let Some(url) = link {
+            write!(
+                out,
+                "](<{}>)",
+                syntra_print::escape(url).replace('\\', "\\\\")
+            )
+            .unwrap();
+        }
     }
     out.push('\n');
-    out.push_str(&cb.code);
-    if !cb.code.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str("```\n");
 }
-
-fn blockquote_to_md(bq: &Blockquote, out: &mut String) {
-    // Render inner blocks into a temporary buffer, then prefix each line with "> ".
-    let mut inner = String::new();
-    for b in &bq.blocks {
-        block_to_markdown(b, &mut inner);
-    }
-    for line in inner.lines() {
-        out.push_str("> ");
-        out.push_str(line);
-        out.push('\n');
-    }
-}
-
-/// Render a single styled [`TextRun`] as inline Markdown.
-fn text_run_to_md(run: &TextRun, out: &mut String) {
-    if run.text.is_empty() {
-        return;
-    }
-
-    // Determine which markers to wrap around the text.  Order matters:
-    // outermost first so they nest correctly.
-    let mut prefix = String::new();
-    let mut suffix = String::new();
-
-    if run.bold && run.italic {
-        prefix.push_str("***");
-        suffix.insert_str(0, "***");
-    } else {
-        if run.bold {
-            prefix.push_str("**");
-            suffix.insert_str(0, "**");
-        }
-        if run.italic {
-            prefix.push('*');
-            suffix.insert(0, '*');
-        }
-    }
-
-    if run.strikethrough {
-        prefix.push_str("~~");
-        suffix.insert_str(0, "~~");
-    }
-
-    // Inline code: we do not nest other formatting inside backticks, so we
-    // check this last and only when no other formatting is active.
-    let is_code = prefix.is_empty() && suffix.is_empty() && run.link.is_none();
-
-    if let Some(href) = &run.link {
-        out.push('[');
-        out.push_str(&prefix);
-        out.push_str(&run.text);
-        out.push_str(&suffix);
-        out.push_str(&format!("]({})", href));
-    } else if is_code && run.font_family.as_deref() == Some("monospace") {
-        out.push('`');
-        out.push_str(&run.text);
-        out.push('`');
-    } else {
-        out.push_str(&prefix);
-        out.push_str(&run.text);
-        out.push_str(&suffix);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -300,7 +192,7 @@ mod tests {
             ..TextRun::default()
         };
         let mut out = String::new();
-        text_run_to_md(&run, &mut out);
-        assert_eq!(out, "***both***");
+        runs(&[run], &mut out);
+        assert_eq!(out, "***both***\n");
     }
 }

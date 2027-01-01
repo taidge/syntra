@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { authHeaders, createDocument, createFolder, registerUser, uniqueEmail, uniqueUsername } from './helpers';
 
@@ -17,9 +18,11 @@ test('directory pagination and global body search preserve navigation @ui', asyn
   }
   const nested = (await createDocument(request,actor.token,'Memo 50','writer',folder.id)).body.data;
   const saved = await request.put('/api/v1/documents/'+nested.id,{headers,data:{
-    expected_version:1,content:{...nested.content,body:[{type:'Paragraph',runs:[{text:'needle '},{text:'春天'}]}]}
+    expected_version: nested.version, content: { ...nested.content, body: [{
+      type: 'Paragraph', id: randomUUID(), alignment: 'Left',
+      spacing: { before: 0, after: 8, line_height: 1.15 }, runs:[{text:'needle '},{text:'春天'}]}]}
   }});
-  expect(saved.ok()).toBeTruthy();
+  expect(saved.status(), await saved.text()).toBe(200);
   await page.goto('/files');
   await page.getByRole('button',{name:'Next page'}).click();
   await expect(page.locator('.file-name').filter({hasText:/^Memo 50$/})).toBeVisible();

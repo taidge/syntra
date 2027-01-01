@@ -56,6 +56,7 @@ impl LimitedServer {
         let storage = Arc::new(StorageBackend::from_config(&config.storage).unwrap());
         storage.attach_database(db.clone()).unwrap();
         let state = Arc::new(AppState {
+            capacity: Default::default(),
             db: db.clone(),
             config,
             storage,

@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::{Duration, Utc};
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -16,7 +15,7 @@ use crate::middleware::auth::get_user_id;
 /// Authorize the caller for `required_role` on a file, rendering the proper
 /// error and returning `false` when access is denied or the file is missing.
 async fn ensure_file_access(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     file_id: &str,
     user_id: &str,
     required_role: &str,
@@ -64,13 +63,7 @@ pub async fn acquire_lock(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let file_id_param: String = req.param("file_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Verify the file exists and the caller may edit it (locking is a write).
     if !ensure_file_access(&mut conn, &file_id_param, &uid, "editor", res).await {
@@ -119,13 +112,7 @@ pub async fn release_lock(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let file_id_param: String = req.param("file_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(
         fl::file_locks
@@ -174,13 +161,7 @@ pub async fn check_lock(req: &mut Request, depot: &mut Depot, res: &mut Response
 
     let file_id_param: String = req.param("file_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !ensure_file_access(&mut conn, &file_id_param, &uid, "viewer", res).await {
         return;
@@ -245,13 +226,7 @@ pub async fn refresh_lock(req: &mut Request, depot: &mut Depot, res: &mut Respon
 
     let file_id_param: String = req.param("file_id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !ensure_file_access(&mut conn, &file_id_param, &uid, "editor", res).await {
         return;

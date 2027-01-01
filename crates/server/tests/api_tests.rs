@@ -1,10 +1,11 @@
 mod common;
+use common::conversion::{conversion_server, converted, finished_job};
 
 /// Exhausting the tiny test pool must apply backpressure without invalidating
 /// a valid login. The same token works again as soon as leases are returned.
 #[tokio::test]
 async fn database_backpressure_preserves_sessions_and_recovers() {
-    use horme::GetConnection;
+    use syntra_server::database::ConnectionSource;
 
     let server = common::TestServer::new().await;
     let (token, _) = server
@@ -12,8 +13,8 @@ async fn database_backpressure_preserves_sessions_and_recovers() {
         .await;
     let mut first = server.db.clone();
     let mut second = server.db.clone();
-    let first_lease = first.get_mut_conn().await.unwrap();
-    let second_lease = second.get_mut_conn().await.unwrap();
+    let first_lease = first.lease().await.unwrap();
+    let second_lease = second.lease().await.unwrap();
 
     let response = server
         .client
@@ -804,28 +805,133 @@ async fn export_checks_the_revision_of_the_selected_content() {
 }
 
 #[tokio::test]
-async fn test_export_document_json() {
+async fn native_json_roundtrips_preserve_references_and_isolate_edits() {
+    use serde_json::{Value, json};
+    use syntra_doc_engine::slides::{Animation, SlideElement, TextBoxRole};
     let server = TestServer::new().await;
     let (token, _) = server
-        .register("user1", "user1@test.com", "password123")
+        .register("json_copy", "json_copy@test.com", "password123")
         .await;
-    let (doc_id, _, _) = server
-        .create_document(&token, "ExportJson", "writer", None)
-        .await;
-
-    let resp = server
-        .client
-        .post(server.url(&format!("/api/v1/documents/{}/export/json", doc_id)))
-        .headers(server.auth_header(&token))
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    // Should be valid JSON.
-    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert!(parsed.is_object());
+    let url = server.url("/api/v1/documents");
+    let export = async |id: &str| {
+        let response = server
+            .client
+            .post(format!("{url}/{id}/export/json"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
+        response.json::<Value>().await.unwrap()
+    };
+    let create = async |kind: &str, snapshot: &Value| {
+        server
+            .client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({
+                "name":"Independent copy", "document_type":kind, "initial_content":snapshot
+            }))
+            .send()
+            .await
+            .unwrap()
+    };
+    assert_eq!(create("writer", &Value::Null).await.status(), 400);
+    for kind in ["writer", "calc", "slides", "whiteboard"] {
+        let (source, _, _) = server.create_document(&token, "Source", kind, None).await;
+        let mut content = export(&source).await;
+        match kind {
+            "writer" => {
+                content = json!(
+                    syntra_export::docx::docx_to_writer(include_bytes!(
+                        "../../export/tests/fixtures/review-boundaries.docx"
+                    ))
+                    .unwrap()
+                );
+            }
+            "calc" => {
+                content["named_ranges"] = json!([{
+                    "name":"Local", "scope_sheet_id":content["sheets"][0]["id"],
+                    "sheet_id":content["sheets"][0]["id"],"start":{"row":0,"col":0},"end":{"row":1,"col":0}
+                }]);
+            }
+            "slides" => {
+                let shape = SlideElement::text_field(TextBoxRole::Title, "标题");
+                let SlideElement::TextBox(text) = &shape else {
+                    unreachable!()
+                };
+                content["slides"][0]["animations"] = json!([Animation::fade(text.id, 1)]);
+                content["slides"][0]["elements"] = json!([shape]);
+            }
+            _ => {
+                content["layers"][0]["elements"] = json!([{
+                    "type":"Path","id":uuid::Uuid::new_v4(),"points":[{"x":1,"y":2}],
+                    "stroke_width":3,"stroke_color":"#ffffff","closed":false
+                }])
+            }
+        }
+        let save = async |id: &str, data: &Value| {
+            let response = server
+                .client
+                .put(format!("{url}/{id}"))
+                .bearer_auth(&token)
+                .json(&json!({"content":data,"expected_version":1}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                200,
+                "{kind}: {}",
+                response.text().await.unwrap()
+            );
+        };
+        save(&source, &content).await;
+        let original = export(&source).await;
+        assert_eq!(original, content);
+        let mut invalid = original.clone();
+        match kind {
+            "writer" => invalid["body"][1]["id"] = original["body"][0]["id"].clone(),
+            "calc" => invalid["named_ranges"][0]["sheet_id"] = json!(uuid::Uuid::new_v4()),
+            "slides" => {
+                invalid["slides"][0]["animations"][0]["behaviors"][0]["target_id"] =
+                    json!(uuid::Uuid::new_v4())
+            }
+            _ => invalid["layers"][0]["elements"]
+                .as_array_mut()
+                .unwrap()
+                .push(original["layers"][0]["elements"][0].clone()),
+        }
+        assert_eq!(create(kind, &invalid).await.status(), 400, "{kind}");
+        let wrong_type = if kind == "writer" { "slides" } else { "writer" };
+        assert_eq!(create(wrong_type, &original).await.status(), 400, "{kind}");
+        content["collaboration_structure"] = json!({"previous":source});
+        let created = create(kind, &content).await;
+        assert_eq!(
+            created.status(),
+            201,
+            "{kind}: {}",
+            created.text().await.unwrap()
+        );
+        let document = created.json::<Value>().await.unwrap();
+        let copy = document["data"]["id"].as_str().unwrap();
+        assert_ne!(copy, source);
+        let mut restored = export(copy).await;
+        assert_ne!(restored["id"], original["id"]);
+        let mut expected = original.clone();
+        expected["id"] = restored["id"].clone();
+        assert_eq!(restored, expected);
+        restored["title"] = json!("独立修改");
+        save(copy, &restored).await;
+        assert_eq!(export(copy).await, restored);
+        assert_eq!(export(&source).await, original);
+    }
 }
 
 // ===========================================================================
@@ -1309,12 +1415,19 @@ async fn test_search_matches_document_content_without_external_index() {
     let (document_id, _, _) = server
         .create_document(&token, "Unrelated title", "writer", None)
         .await;
+    let mut writer = syntra_doc_engine::WriterDocument::new("Unrelated title".into());
+    writer.add_paragraph("The internal phrase is sapphire-orbit");
+    writer.professional.first_section.header = Some("cobalt-banner".into());
+    writer.professional.first_section.first_footer = Some(
+        syntra_doc_engine::writer::RunningText::with_page_number("jade-caption "),
+    );
+    writer.professional.first_section.different_first_page = true;
     let updated = server
         .client
         .put(server.url(&format!("/api/v1/documents/{document_id}")))
         .headers(server.auth_header(&token))
         .json(&serde_json::json!({
-            "content": writer_paragraph("Unrelated title", "The internal phrase is sapphire-orbit"),
+            "content": writer,
             "expected_version": 1
         }))
         .send()
@@ -1322,22 +1435,24 @@ async fn test_search_matches_document_content_without_external_index() {
         .unwrap();
     assert_eq!(updated.status(), 200);
 
-    let response = server
-        .client
-        .get(server.url("/api/v1/search?q=sapphire-orbit"))
-        .headers(server.auth_header(&token))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["data"]["total"], 1);
-    assert!(
-        body["data"]["results"][0]["snippet"]
-            .as_str()
-            .unwrap()
-            .contains("sapphire-orbit")
-    );
+    for term in ["sapphire-orbit", "cobalt-banner", "jade-caption"] {
+        let response = server
+            .client
+            .get(server.url(&format!("/api/v1/search?q={term}")))
+            .headers(server.auth_header(&token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["data"]["total"], 1);
+        assert!(
+            body["data"]["results"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains(term)
+        );
+    }
 }
 
 #[tokio::test]
@@ -1472,7 +1587,8 @@ async fn test_ai_assistant_calls_provider_sanitizes_output_and_audits() {
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["data"]["answer"], "safe answer");
 
-    use horme::prelude::*;
+    use diesel::prelude::*;
+    use syntra_server::database::RunQueryDsl;
     use syntra_server::database::schema::activity_logs::dsl as logs;
     let mut connection = server.db.clone();
     let details: String = logs::activity_logs
@@ -2081,6 +2197,7 @@ async fn test_file_rename() {
         .await
         .unwrap();
 
+    assert_eq!(upload_resp.status(), 201);
     let upload_body: serde_json::Value = upload_resp.json().await.unwrap();
     let file_id = upload_body["data"]["id"].as_str().unwrap();
 
@@ -2777,7 +2894,8 @@ async fn test_accept_invitation_creates_hashed_user_and_allows_login() {
 
 #[tokio::test]
 async fn test_room_member_can_access_room_files_and_upload_inherits_room_id() {
-    use horme::prelude::*;
+    use diesel::prelude::*;
+    use syntra_server::database::RunQueryDsl;
     use syntra_server::database::models::{NewFile, NewRoomMember};
     use syntra_server::database::schema::files::dsl as f;
     use syntra_server::database::schema::room_members::dsl as rm;
@@ -2919,7 +3037,8 @@ async fn test_room_member_can_access_room_files_and_upload_inherits_room_id() {
 
 #[tokio::test]
 async fn test_room_member_can_create_room_root_folder_and_upload_root_file() {
-    use horme::prelude::*;
+    use diesel::prelude::*;
+    use syntra_server::database::RunQueryDsl;
     use syntra_server::database::models::NewRoomMember;
     use syntra_server::database::schema::files::dsl as f;
     use syntra_server::database::schema::room_members::dsl as rm;
@@ -3065,7 +3184,8 @@ async fn test_room_member_can_create_room_root_folder_and_upload_root_file() {
 
 #[tokio::test]
 async fn test_document_creation_requires_parent_access_and_supports_room_root() {
-    use horme::prelude::*;
+    use diesel::prelude::*;
+    use syntra_server::database::RunQueryDsl;
     use syntra_server::database::models::NewRoomMember;
     use syntra_server::database::schema::files::dsl as f;
     use syntra_server::database::schema::room_members::dsl as rm;
@@ -4102,12 +4222,8 @@ async fn test_admin_set_quota() {
 async fn test_health_check() {
     let server = TestServer::new().await;
 
-    let resp = server
-        .client
-        .get(server.url("/api/v1/health"))
-        .send()
-        .await
-        .unwrap();
+    let request = server.client.get(server.url("/api/v1/health"));
+    let resp = TestServer::send_timed("health", request).await;
 
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
@@ -4235,7 +4351,8 @@ async fn test_totp_enabled_login_requires_valid_second_factor() {
         .unwrap()
         .to_string();
     {
-        use horme::prelude::*;
+        use diesel::prelude::*;
+        use syntra_server::database::RunQueryDsl;
         use syntra_server::database::schema::totp_secrets::dsl as ts;
 
         let mut conn = server.db.clone();
@@ -4510,7 +4627,7 @@ async fn test_clear_recent() {
 
 #[tokio::test]
 async fn test_create_conversion_job() {
-    let server = TestServer::new().await;
+    let server = conversion_server().await;
     let (token, _) = server
         .register("user1", "user1@test.com", "password123")
         .await;
@@ -4536,9 +4653,51 @@ async fn test_create_conversion_job() {
     assert!(body["data"]["id"].is_string());
     assert_eq!(body["data"]["source_file_id"], file_id);
     assert_eq!(body["data"]["target_format"], "html");
-    // Status should be either "pending" or "completed" (conversion runs synchronously).
-    let status = body["data"]["status"].as_str().unwrap();
-    assert!(status == "pending" || status == "completed" || status == "failed");
+    assert_eq!(body["data"]["status"], "pending");
+    converted(&server, &token, body["data"]["id"].as_str().unwrap()).await;
+}
+
+#[tokio::test]
+async fn test_failed_conversion_can_be_requeued_by_owner() {
+    let server = conversion_server().await;
+    let (token, _) = server
+        .register("retry-user", "retry@test.com", "password123")
+        .await;
+    let (_, file_id, _) = server
+        .create_document(&token, "Retry", "writer", None)
+        .await;
+    let created: serde_json::Value = server
+        .client
+        .post(server.url("/api/v1/convert"))
+        .headers(server.auth_header(&token))
+        .json(&serde_json::json!({"file_id":file_id,"target_format":"unsupported"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["data"]["id"].as_str().unwrap();
+    let failed = finished_job(&server, &token, id).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(
+        failed["diagnostics"][0]["category"], "unsupported",
+        "{failed}"
+    );
+    let response = server
+        .client
+        .post(server.url(&format!("/api/v1/convert/{id}/retry")))
+        .headers(server.auth_header(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    let queued: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(queued["data"]["id"], id);
+    assert_eq!(queued["data"]["status"], "pending");
+    let retried = finished_job(&server, &token, id).await;
+    assert_eq!(retried["status"], "failed", "{retried}");
+    assert_eq!(retried["diagnostics"], failed["diagnostics"]);
 }
 
 #[tokio::test]
@@ -4562,59 +4721,6 @@ async fn test_list_conversion_jobs() {
     assert_eq!(body["success"], true);
     let jobs = body["data"].as_array().unwrap();
     assert!(jobs.is_empty());
-}
-
-#[tokio::test]
-async fn test_failed_conversion_can_be_requeued_by_owner() {
-    let server = TestServer::new().await;
-    let (token, _) = server
-        .register("retry-user", "retry@test.com", "password123")
-        .await;
-    let (_, file_id, _) = server
-        .create_document(&token, "Retry", "writer", None)
-        .await;
-    let created: serde_json::Value = server
-        .client
-        .post(server.url("/api/v1/convert"))
-        .headers(server.auth_header(&token))
-        .json(&serde_json::json!({"file_id":file_id,"target_format":"unsupported"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let id = created["data"]["id"].as_str().unwrap();
-    let mut failed = false;
-    for _ in 0..50 {
-        let status: serde_json::Value = server
-            .client
-            .get(server.url(&format!("/api/v1/convert/{id}")))
-            .headers(server.auth_header(&token))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if status["data"]["status"] == "failed" {
-            failed = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        failed,
-        "background worker should record the conversion failure"
-    );
-    let response = server
-        .client
-        .post(server.url(&format!("/api/v1/convert/{id}/retry")))
-        .headers(server.auth_header(&token))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 202);
 }
 
 #[tokio::test]

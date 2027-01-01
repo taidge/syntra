@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::{Duration, Utc};
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -42,7 +41,7 @@ fn session_is_expired(session: &UploadSession) -> bool {
 }
 
 async fn check_room_access(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     user_id: &str,
     room_id: &str,
     required_role: &str,
@@ -51,7 +50,7 @@ async fn check_room_access(
 }
 
 async fn verify_upload_destination(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     user_id: &str,
     parent_id: Option<&str>,
     room_id: Option<&str>,
@@ -160,13 +159,7 @@ pub async fn create_upload_session(req: &mut Request, depot: &mut Depot, res: &m
     let parent_id = body.parent_id.map(|pid| pid.to_string());
     let requested_room_id = body.room_id.map(|rid| rid.to_string());
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_app_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let room_id = match verify_upload_destination(
         &mut conn,
@@ -330,9 +323,7 @@ pub async fn upload_chunk(req: &mut Request, depot: &mut Depot, res: &mut Respon
         );
         return;
     }
-    static CAPACITY: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
-    let capacity = match CAPACITY.clone().try_acquire_owned() {
+    let capacity = match state.capacity.chunks.clone().try_acquire_owned() {
         Ok(permit) => std::sync::Arc::new(permit),
         Err(_) => {
             render_app_error(
@@ -637,9 +628,7 @@ pub async fn complete_upload(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     };
     let id: String = req.param("id").unwrap_or_default();
-    static CAPACITY: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
-    let capacity = match CAPACITY.clone().try_acquire_owned() {
+    let capacity = match state.capacity.completions.clone().try_acquire_owned() {
         Ok(permit) => std::sync::Arc::new(permit),
         Err(_) => {
             render_app_error(

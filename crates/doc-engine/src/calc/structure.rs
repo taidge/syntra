@@ -1,8 +1,8 @@
 //! Coordinate rules for inserting and deleting worksheet rows and columns.
 use super::{CellRef, MergedRange, PivotTable, Sheet, ValidationRule};
 mod formula;
-pub(super) use formula::adjust_formula_refs;
-pub use formula::{formula_sheet_targets, rename_sheet_references};
+pub(super) use formula::{adjust_formula_refs, cell_operand};
+pub use formula::{excel_formula, formula_sheet_targets, rename_sheet_references};
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SheetAxis {
@@ -50,6 +50,10 @@ pub enum AxisTransform {
 impl AxisEdit {
     pub fn valid(self) -> bool {
         self.count > 0 && self.at < self.axis.limit() && self.count <= self.axis.limit() - self.at
+    }
+
+    pub fn interval(self) -> (SheetAxis, u32, u32) {
+        (self.axis, self.at, self.at + self.count - 1)
     }
 
     pub fn row(self, row: u32) -> Option<u32> {
@@ -181,7 +185,14 @@ impl AxisEdit {
     pub fn range(&self, start: &CellRef, end: &CellRef) -> Option<(CellRef, CellRef)> {
         let a = self.axis.index(start.row, start.col);
         let b = self.axis.index(end.row, end.col);
-        let (first, last) = (a.min(b), a.max(b));
+        let [lo, hi] = self.span([a.min(b), a.max(b)])?;
+        let (mut start, mut end) = (start.clone(), end.clone());
+        self.axis.set(&mut start, if a <= b { lo } else { hi });
+        self.axis.set(&mut end, if a <= b { hi } else { lo });
+        Some((start, end))
+    }
+
+    fn span(&self, [first, last]: [u32; 2]) -> Option<[u32; 2]> {
         let (first, last) = if self.insert {
             (
                 self.index(first)?,
@@ -196,10 +207,7 @@ impl AxisEdit {
             }
             (lo as u32, (hi - 1) as u32)
         };
-        let (mut start, mut end) = (start.clone(), end.clone());
-        self.axis.set(&mut start, if a <= b { first } else { last });
-        self.axis.set(&mut end, if a <= b { last } else { first });
-        Some((start, end))
+        Some([first, last])
     }
 
     /// Plan before editing cells so an invalid pivot edit leaves the entire
@@ -237,14 +245,18 @@ impl AxisEdit {
                 if self.axis == SheetAxis::Column {
                     pivot.row_field_col = self.index(pivot.row_field_col)?;
                     pivot.value_field_col = self.index(pivot.value_field_col)?;
+                    for filter in &mut pivot.filters {
+                        filter.col = self.index(filter.col)?;
+                    }
                 }
             }
             if pivot.target_sheet_id == sheet {
                 // Outputs may move as a unit. Splitting or deleting part of the
                 // owned rectangle would let a later refresh erase unrelated cells.
-                let first = self
-                    .axis
-                    .index(pivot.target.row.saturating_sub(1), pivot.target.col);
+                let first = self.axis.index(
+                    pivot.target.row.saturating_sub(pivot.heading_rows()),
+                    pivot.target.col,
+                );
                 let last = self.axis.index(
                     pivot
                         .target
@@ -311,19 +323,49 @@ impl Sheet {
             visit(&mut image.anchor_start);
         }
         for chart in &mut self.charts {
-            for point in [
-                &mut chart.anchor_start,
-                &mut chart.anchor_end,
-                &mut chart.data_start,
-                &mut chart.data_end,
-            ] {
-                visit(point);
+            visit(&mut chart.anchor_start);
+            visit(&mut chart.anchor_end);
+        }
+    }
+
+    pub(super) fn chart_ranges_fit(&self, target: Option<uuid::Uuid>, edit: AxisEdit) -> bool {
+        use super::ChartSource::*;
+        self.charts.iter().all(|chart| match &chart.source {
+            Selection { start, end } => {
+                target.is_some() || edit.fits_cells([start.clone(), end.clone()].into_iter())
             }
-            for series in &mut chart.series_sources {
-                visit(&mut series.value_start);
-                visit(&mut series.value_end);
-                series.label_start.iter_mut().for_each(&mut visit);
-                series.label_end.iter_mut().for_each(&mut visit);
+            Series(series) => series
+                .iter()
+                .flat_map(|s| s.bindings())
+                .all(|b| b.fits(target, edit)),
+        })
+    }
+
+    pub(super) fn relocate_chart_ranges(
+        &mut self,
+        target: Option<uuid::Uuid>,
+        edit: Option<AxisEdit>,
+    ) {
+        use super::ChartSource::*;
+        for chart in &mut self.charts {
+            match &mut chart.source {
+                Selection { start, end } if target.is_none() => {
+                    if let Some((a, b)) = edit.and_then(|e| e.range(start, end)) {
+                        *start = a;
+                        *end = b;
+                    } else {
+                        chart.source = Series(vec![super::SheetChartSource {
+                            values: super::ChartBinding::Broken,
+                            ..Default::default()
+                        }]);
+                    }
+                }
+                Selection { .. } => {}
+                Series(series) => {
+                    for source in series {
+                        source.relocate(target, edit);
+                    }
+                }
             }
         }
     }
@@ -336,6 +378,15 @@ impl Sheet {
         if edit.count == 0 {
             return true;
         }
+        if self.cells.iter().any(|(p, cell)| {
+            matches!(cell.array, Some(super::ArrayFormula::Anchor { .. }))
+                && !cell.array.unwrap().permits(p, edit)
+        }) {
+            return false;
+        }
+        if !self.chart_ranges_fit(None, edit) {
+            return false;
+        }
         let mut furthest_drawing = None;
         if edit.insert {
             self.visit_drawing_references(|point| {
@@ -343,9 +394,17 @@ impl Sheet {
                     furthest_drawing.max(Some(edit.axis.index(point.row, point.col)));
             });
         }
-        let sizes = match edit.axis {
-            SheetAxis::Row => &mut self.row_heights,
-            SheetAxis::Column => &mut self.column_widths,
+        let (sizes, hidden, titles) = match edit.axis {
+            SheetAxis::Row => (
+                &mut self.row_heights,
+                &mut self.hidden_rows,
+                &mut self.print_title_rows,
+            ),
+            SheetAxis::Column => (
+                &mut self.column_widths,
+                &mut self.hidden_columns,
+                &mut self.print_title_columns,
+            ),
         };
         let cells = self
             .cells
@@ -361,6 +420,7 @@ impl Sheet {
             cells
                 .chain(merges)
                 .chain(sizes.keys().copied())
+                .chain(hidden.last().copied())
                 .chain(furthest_drawing),
         ) {
             return false;
@@ -388,6 +448,22 @@ impl Sheet {
                 Some((key, cell))
             })
             .collect();
+        *hidden = std::mem::take(hidden)
+            .into_iter()
+            .filter_map(|i| edit.index(i))
+            .collect();
+        *titles = titles.and_then(|span| edit.span(span));
+        if let Some(filter) = self.auto_filter.take() {
+            self.auto_filter = filter.edited(edit);
+        }
+        self.print_areas.retain_mut(|area| {
+            let Some((start, end)) = edit.range(&area.start, &area.end) else {
+                return false;
+            };
+            area.start = start;
+            area.end = end;
+            true
+        });
         *sizes = std::mem::take(sizes)
             .into_iter()
             .filter_map(|(index, size)| Some((edit.index(index)?, size)))
@@ -403,6 +479,7 @@ impl Sheet {
             edit.resize_rule(&mut validation.range_start, &mut validation.range_end)
         });
         self.rewrite_validations(edit, &self.name.clone());
+        self.relocate_chart_ranges(None, Some(edit));
         self.visit_drawing_references(|point| {
             let index = edit.axis.index(point.row, point.col);
             edit.axis
@@ -438,6 +515,28 @@ mod tests {
             start: CellRef::new(start.0, start.1),
             end: CellRef::new(end.0, end.1),
         }
+    }
+
+    #[test]
+    fn edits_shift_or_remove_print_ranges_and_hidden_dimensions() {
+        let mut sheet = Sheet::new("Print".into());
+        sheet.print_areas = vec![range((2, 1), (4, 4)), range((9, 2), (10, 3))];
+        sheet.print_title_rows = Some([1, 3]);
+        sheet.print_title_columns = Some([2, 3]);
+        sheet.hidden_rows.extend([2, 5]);
+        sheet.hidden_columns.extend([1, 3]);
+        sheet.insert_rows(2, 2);
+        assert_eq!(sheet.print_title_rows, Some([1, 5]));
+        assert_eq!(sheet.print_areas[0].start, CellRef::new(4, 1));
+        sheet.delete_rows(3, 4);
+        assert_eq!(sheet.print_title_rows, Some([1, 2]));
+        assert_eq!(sheet.print_areas.len(), 1);
+        assert_eq!(sheet.print_areas[0].start, CellRef::new(7, 2));
+        assert_eq!(sheet.hidden_rows.iter().copied().collect::<Vec<_>>(), [3]);
+        sheet.delete_cols(2, 2);
+        assert_eq!(sheet.print_title_columns, None);
+        assert!(sheet.print_areas.is_empty());
+        assert_eq!(sheet.hidden_columns.into_iter().collect::<Vec<_>>(), [1]);
     }
 
     #[test]

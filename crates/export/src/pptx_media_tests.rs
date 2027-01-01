@@ -2,6 +2,57 @@ use super::*;
 use std::io::Write;
 use zip::write::SimpleFileOptions;
 
+#[test]
+fn svg_import_rejects_active_unbounded_and_external_content() {
+    let mut importer = MediaImporter::new(960., 720.);
+    for body in [
+        r#"<image href="file:///image.png"/>"#,
+        r#"<script/>"#,
+        r##"<use href="#x"/>"##,
+        r#"<text>Unsupported</text>"#,
+        r#"<path onclick="f()"/>"#,
+    ] {
+        let xml =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">{body}</svg>"#);
+        let bytes = package("ppt/media/source.svg", xml.as_bytes());
+        let mut archive = Archive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let mut warnings = vec![];
+        importer.cache.clear();
+        assert!(
+            media(
+                &mut archive,
+                &relation("ppt/media/source.svg"),
+                &mut warnings,
+                &mut importer
+            )
+            .is_none()
+        );
+        assert!(warnings[0].contains("static shape subset") && warnings[0].contains("original"));
+    }
+    for xml in [
+        r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="20000"/>"#,
+        r#"<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>"#,
+    ] {
+        assert!(importer.svg(xml.as_bytes()).is_err(), "{xml}");
+    }
+    importer.pixels_remaining = 199;
+    assert!(importer.svg(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#).err().unwrap().contains("pixel budget"));
+}
+
+#[test]
+fn animated_webp_is_not_silently_flattened() {
+    let bytes = include_bytes!("../tests/fixtures/animated.webp");
+    let mut importer = MediaImporter::new(960., 720.);
+    assert!(
+        importer
+            .raster(bytes.to_vec())
+            .err()
+            .unwrap()
+            .contains("Animated WebP")
+    );
+}
+
 fn package(part: &str, bytes: &[u8]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     writer
@@ -79,7 +130,7 @@ fn raster_optimization_preserves_transparency() {
         .unwrap();
     let mut importer = MediaImporter::new(1280.0, 720.0);
     importer.max_side = 32;
-    let (mime, output) = importer.raster(source.into_inner()).unwrap();
+    let (mime, output, _) = importer.raster(source.into_inner()).unwrap();
     assert_eq!(mime, "image/png");
     let decoded = image::load_from_memory(&output).unwrap().to_rgba8();
     assert_eq!(decoded.dimensions(), (32, 32));
@@ -95,11 +146,45 @@ fn compact_opaque_png_stays_lossless_after_resizing() {
         .unwrap();
     let mut importer = MediaImporter::new(1280.0, 720.0);
     importer.max_side = 32;
-    let (mime, output) = importer.raster(source.into_inner()).unwrap();
+    let (mime, output, _) = importer.raster(source.into_inner()).unwrap();
     assert_eq!(mime, "image/png");
     let decoded = image::load_from_memory(&output).unwrap().to_rgb8();
     assert_eq!(decoded.dimensions(), (32, 32));
     assert_eq!(decoded.get_pixel(16, 16).0, [91, 149, 203]);
+}
+
+#[test]
+fn downsampling_retains_embedded_density_for_tiled_bitmap_consumers() {
+    let mut importer = MediaImporter::new(960., 720.);
+    importer.max_side = 32;
+    let mut archive = Archive::new(Cursor::new(
+        include_bytes!("../tests/fixtures/tiles.pptx").as_slice(),
+    ))
+    .unwrap();
+    let mut png = Vec::new();
+    std::io::Read::read_to_end(
+        &mut archive.by_name("ppt/media/image1.png").unwrap(),
+        &mut png,
+    )
+    .unwrap();
+    assert_eq!(BitmapSize::density(&png), Some([192, 192]));
+    let mut jpeg = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+    encoder.set_pixel_density(image::codecs::jpeg::PixelDensity::dpi(144));
+    encoder
+        .encode_image(&image::RgbImage::new(160, 120))
+        .unwrap();
+    for (bytes, expected) in [(png, 192), (jpeg, 144)] {
+        let (_, stored, bitmap) = importer.raster(bytes).unwrap();
+        assert_eq!(bitmap.original, [160, 120]);
+        assert_eq!(bitmap.stored, [32, 24]);
+        assert_eq!(BitmapSize::density(&stored), Some([expected, expected]));
+        assert_eq!(
+            image::load_from_memory(&stored).unwrap().dimensions(),
+            (32, 24)
+        );
+    }
+    assert!(BitmapSize::png_density(b"\x89PNG\r\n\x1a\n\xff\xff\xff\xffIHDR1234").is_none());
 }
 
 #[test]

@@ -122,9 +122,9 @@ pub async fn collab_ws(req: &mut Request, depot: &mut Depot, res: &mut Response)
         }
     };
     let username = {
+        use crate::database::RunQueryDsl;
         use crate::database::schema::users::dsl as u;
         use diesel::prelude::*;
-        use horme::RunQueryDsl;
         let mut db = state.db.clone();
         match u::users
             .find(&credential.user_id)
@@ -233,22 +233,23 @@ async fn handle_ws(
     // Subscribe before loading the snapshot. Queued state messages are filtered
     // by the snapshot's durable version, eliminating the subscribe/read race.
     let mut subscription = state.collab.join_session(id, user, username).await;
+    let connection = subscription.connection;
     // The handshake and upgrade have async gaps. A credential revoked while
     // upgrading must not receive even its first document body.
     if let Err(error) = authorized(&state, &credential, id).await {
         close_with_error(&mut ws, &error).await;
-        state.collab.leave_session(id, user).await;
+        state.collab.leave_session(id, connection).await;
         return;
     }
     let roster = CollabMessage::Participants {
         users: std::mem::take(&mut subscription.roster),
     };
     if !send(&mut ws, &roster).await {
-        state.collab.leave_session(id, user).await;
+        state.collab.leave_session(id, connection).await;
         return;
     }
     let Some(mut observed) = send_snapshot(&mut ws, &state, &credential, id).await else {
-        state.collab.leave_session(id, user).await;
+        state.collab.leave_session(id, connection).await;
         return;
     };
     let period = std::time::Duration::from_secs(2);
@@ -293,7 +294,7 @@ async fn handle_ws(
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Rebuild only the roster. Keep the independent document
                         // receiver, including any commit waiting to be sent.
-                        let Some(fresh) = state.collab.resubscribe(id, user).await else { break; };
+                        let Some(fresh) = state.collab.resubscribe(id, connection).await else { break; };
                         subscription.presence = fresh.presence;
                         CollabMessage::Participants { users: fresh.roster }
                     }
@@ -358,9 +359,8 @@ async fn handle_ws(
                     // delta stream. They never need a document-sized payload.
                     Ok(CollabMessage::CursorUpdate(_)) if text.len() > 4096 =>
                         Some(CollabMessage::Error{message:"Cursor update is too large".into()}),
-                    Ok(CollabMessage::CursorUpdate(mut cursor))=>{
-                        cursor.user_id=user;
-                        state.collab.update_cursor(id,cursor).await;None
+                    Ok(CollabMessage::CursorUpdate(cursor))=>{
+                        state.collab.update_cursor(id,connection,cursor).await;None
                     }
                     Ok(CollabMessage::SyncRequest{..})=>{
                         let Some(version)=send_snapshot(&mut ws,&state,&credential,id).await else{break;};
@@ -380,7 +380,7 @@ async fn handle_ws(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws.send(Message::close()))
             .await;
     }
-    state.collab.leave_session(id, user).await;
+    state.collab.leave_session(id, connection).await;
 }
 
 #[cfg(test)]

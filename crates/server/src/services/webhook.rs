@@ -2,9 +2,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::result::Result;
 use std::time::Duration;
 
+use crate::database::RunQueryDsl;
 use chrono::Utc;
+use diesel::prelude::*;
 use hmac::{Hmac, Mac};
-use horme::prelude::*;
 use sha2::Sha256;
 use uuid::Uuid;
 
@@ -23,85 +24,85 @@ const MAX_ATTEMPTS: usize = 4;
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
+// The webhook API stores comma-separated event names. A prefix or
+// substring in a different event must never select a subscriber.
+fn subscribes(events: &str, event: &str) -> bool {
+    events
+        .split(',')
+        .map(str::trim)
+        .any(|name| name == event || name == "*")
+}
+
 pub struct WebhookService;
 
 impl WebhookService {
-    /// Fire webhooks for a given event. This queries all active webhooks that subscribe
-    /// to the event, then spawns async tasks to deliver payloads with retry.
-    ///
-    /// Delivery is best-effort: errors are logged but never propagated to the caller.
-    pub async fn fire_event(pool: &crate::state::DbPool, event: &str, payload: &serde_json::Value) {
-        let mut conn = match pool.get() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("WebhookService: failed to get db connection: {e}");
-                return;
-            }
-        };
-
-        // Load all active webhooks whose `events` JSON array contains this event.
-        let hooks: Vec<Webhook> = match w::webhooks
-            .filter(w::is_active.eq(true))
-            .load::<Webhook>(&mut conn)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::error!("WebhookService: failed to load webhooks: {e}");
-                return;
-            }
-        };
-
-        let payload_str = serde_json::to_string(payload).unwrap_or_default();
+    /// Persist the delivery intent on the caller's transaction. A document
+    /// version and its subscribed deliveries must commit or roll back together.
+    pub(super) fn enqueue(
+        conn: &mut diesel::SqliteConnection,
+        event: &str,
+        payload: &serde_json::Value,
+    ) -> diesel::QueryResult<Vec<(Webhook, NewWebhookDelivery)>> {
+        let hooks =
+            diesel::RunQueryDsl::load::<Webhook>(w::webhooks.filter(w::is_active.eq(true)), conn)?;
+        let mut pending = Vec::new();
         let now = Utc::now().to_rfc3339();
-
+        let payload = payload.to_string();
         for hook in hooks {
-            // The `events` column stores a JSON array of event names.
-            // Check whether this webhook subscribes to the fired event.
-            let subscribed = match serde_json::from_str::<Vec<String>>(&hook.events) {
-                Ok(evts) => evts.iter().any(|e| e == event || e == "*"),
-                // If it is a comma-separated string rather than JSON, fall back to contains.
-                Err(_) => hook.events.contains(event),
-            };
-
-            if !subscribed {
+            if !subscribes(&hook.events, event) {
                 continue;
             }
-
-            let delivery_id = Uuid::new_v4().to_string();
-
-            // Record the initial delivery attempt as pending.
             let delivery = NewWebhookDelivery {
-                id: delivery_id.clone(),
+                id: Uuid::new_v4().to_string(),
                 webhook_id: hook.id.clone(),
-                event: event.to_string(),
-                payload: payload_str.clone(),
+                event: event.to_owned(),
+                payload: payload.clone(),
                 response_status: None,
                 response_body: Some("Delivery in progress".into()),
                 delivered_at: now.clone(),
                 success: false,
             };
-
-            if let Err(e) = diesel::insert_into(wd::webhook_deliveries)
-                .values(&delivery)
-                .execute(&mut conn)
-                .await
-            {
-                tracing::error!(
-                    "WebhookService: failed to record delivery for webhook {}: {e}",
-                    hook.id
-                );
-                continue;
+            let written = diesel::RunQueryDsl::execute(
+                diesel::insert_into(wd::webhook_deliveries).values(&delivery),
+                conn,
+            )?;
+            if written != 1 {
+                return Err(diesel::result::Error::RollbackTransaction);
             }
+            pending.push((hook, delivery));
+        }
+        Ok(pending)
+    }
 
-            // Spawn an async task to perform the actual HTTP delivery with retry.
-            let pool_clone = pool.clone();
-            let event_str = event.to_string();
-            let payload_body = payload_str.clone();
+    pub(super) fn dispatch(
+        runtime: &tokio::runtime::Handle,
+        pool: &crate::state::DbPool,
+        pending: Vec<(Webhook, NewWebhookDelivery)>,
+    ) {
+        for (hook, delivery) in pending {
+            runtime.spawn(deliver_with_retry(
+                pool.clone(),
+                delivery.id,
+                hook,
+                delivery.event,
+                delivery.payload,
+            ));
+        }
+    }
 
-            tokio::spawn(async move {
-                deliver_with_retry(pool_clone, delivery_id, hook, event_str, payload_body).await;
-            });
+    /// Standalone notifications remain best effort. No network I/O runs
+    /// inside the transaction or on the SQLite connection's worker.
+    pub async fn fire_event(pool: &crate::state::DbPool, event: &str, payload: &serde_json::Value) {
+        let event = event.to_owned();
+        let payload = payload.clone();
+        let result = pool
+            .run(move |conn| {
+                conn.immediate_transaction(|conn| Self::enqueue(conn, &event, &payload))
+            })
+            .await;
+        match result {
+            Ok(pending) => Self::dispatch(&tokio::runtime::Handle::current(), pool, pending),
+            Err(error) => tracing::error!("WebhookService: failed to queue deliveries: {error}"),
         }
     }
 
@@ -112,7 +113,7 @@ impl WebhookService {
         pool: &crate::state::DbPool,
         delivery_id: &str,
     ) -> Result<(), String> {
-        let mut conn = pool.get().map_err(|error| error.to_string())?;
+        let mut conn = pool.clone();
         let delivery = wd::webhook_deliveries
             .filter(wd::id.eq(delivery_id))
             .first::<WebhookDelivery>(&mut conn)
@@ -466,22 +467,19 @@ async fn update_delivery(
     response_body: Option<&str>,
     success: bool,
 ) {
-    match pool.get() {
-        Ok(mut conn) => {
-            let now = Utc::now().to_rfc3339();
-            let _ = diesel::update(wd::webhook_deliveries.filter(wd::id.eq(delivery_id)))
-                .set((
-                    wd::response_status.eq(response_status),
-                    wd::response_body.eq(response_body),
-                    wd::success.eq(success),
-                    wd::delivered_at.eq(&now),
-                ))
-                .execute(&mut conn)
-                .await;
-        }
-        Err(e) => {
-            tracing::error!("WebhookService: failed to update delivery {delivery_id}: {e}");
-        }
+    let mut conn = pool.clone();
+    let now = Utc::now().to_rfc3339();
+    if let Err(error) = diesel::update(wd::webhook_deliveries.filter(wd::id.eq(delivery_id)))
+        .set((
+            wd::response_status.eq(response_status),
+            wd::response_body.eq(response_body),
+            wd::success.eq(success),
+            wd::delivered_at.eq(&now),
+        ))
+        .execute(&mut conn)
+        .await
+    {
+        tracing::error!(delivery_id, %error, "Failed to update webhook delivery status");
     }
 }
 
@@ -531,6 +529,19 @@ mod tests {
                 .unwrap_err()
                 .starts_with("Failed to read response body:")
         );
+    }
+
+    #[test]
+    fn subscriptions_match_complete_api_event_names() {
+        assert!(super::subscribes(
+            "file.added, document.updated",
+            "document.updated"
+        ));
+        assert!(super::subscribes("*", "document.updated"));
+        assert!(!super::subscribes(
+            "document.updated.extra,other.document.updated",
+            "document.updated"
+        ));
     }
 
     #[test]

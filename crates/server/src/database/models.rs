@@ -44,6 +44,25 @@ pub struct NewUser {
     pub last_login_at: Option<String>,
 }
 
+impl NewUser {
+    /// Only the account insert maps uniqueness to a signup conflict. A
+    /// session failure must still abort the transaction as a database error.
+    pub(crate) fn insert(&self, conn: &mut SqliteConnection) -> Result<(), crate::error::AppError> {
+        use crate::database::schema::users;
+        use diesel::result::{DatabaseErrorKind, Error};
+        match diesel::insert_into(users::table).values(self).execute(conn) {
+            Ok(1) => Ok(()),
+            Err(Error::DatabaseError(DatabaseErrorKind::UniqueViolation, _)) => Err(
+                crate::error::AppError::Conflict("Username or email already registered".into()),
+            ),
+            Err(err) => Err(err.into()),
+            Ok(_) => Err(crate::error::AppError::Internal(
+                "Account was not inserted".into(),
+            )),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // File
 // ---------------------------------------------------------------------------
@@ -994,6 +1013,8 @@ pub struct ConversionJob {
     pub sheet_id: Option<String>,
     pub status: String,
     pub output_path: Option<String>,
+    #[serde(skip)]
+    pub diagnostics_json: Option<String>,
     pub error_message: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,

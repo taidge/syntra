@@ -2,9 +2,8 @@
 //!
 //! Role hierarchy: admin > editor > viewer.
 
+use crate::database::RunQueryDsl;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 
 use crate::database::models::File;
 use crate::database::schema::files::dsl as f;
@@ -13,7 +12,7 @@ use crate::error::AppError;
 
 /// Check if user has at least `required_role` access to a room.
 pub async fn check_room_access(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     user_id: &str,
     room_id: &str,
     required_role: &str,
@@ -42,7 +41,7 @@ pub async fn check_room_access(
 /// Native owner/room rights are required when delegating access or operating
 /// on the surrounding namespace. An individual file grant cannot confer them.
 pub(crate) async fn authorize_namespace(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     row: &File,
     user_id: &str,
     required_role: &str,
@@ -64,7 +63,7 @@ pub(crate) async fn authorize_namespace(
 }
 
 pub async fn authorize_file_access(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     row: &File,
     user_id: &str,
     required_role: &str,
@@ -77,7 +76,7 @@ pub async fn authorize_file_access(
 /// A successful native grant also permits namespace-level operations under
 /// the existing room or owner role. A directed grant is limited to this file.
 pub(crate) async fn file_access_is_native(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     row: &File,
     user_id: &str,
     required_role: &str,
@@ -94,7 +93,7 @@ pub(crate) async fn file_access_is_native(
 
 /// Load a file by id and authorize the user for `required_role`.
 pub async fn load_accessible_file(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     file_id: &str,
     user_id: &str,
     required_role: &str,
@@ -119,7 +118,7 @@ pub async fn load_accessible_file(
 /// `required_role`. Returns a validation error if the id refers to a
 /// non-folder file.
 pub async fn load_accessible_folder(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     folder_id: &str,
     user_id: &str,
     required_role: &str,
@@ -137,7 +136,7 @@ pub async fn load_accessible_folder(
 /// that access mirrors the underlying file's room/owner permissions instead of
 /// being open to any authenticated user.
 pub async fn load_accessible_document(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     document_id: &str,
     user_id: &str,
     required_role: &str,
@@ -165,7 +164,7 @@ pub async fn load_accessible_document(
 /// Creating a child requires rights in the destination namespace. A direct
 /// grant on a private folder lets its recipient access that folder's metadata.
 pub async fn load_accessible_target_folder(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     folder_id: &str,
     user_id: &str,
     required_role: &str,

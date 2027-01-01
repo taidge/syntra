@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::{Duration, Utc};
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -146,13 +145,7 @@ pub async fn create_invitation(req: &mut Request, depot: &mut Depot, res: &mut R
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let invitation_id = Uuid::new_v4();
     let now = Utc::now();
@@ -244,13 +237,7 @@ pub async fn list_invitations(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Admins see all invitations; regular users see only their own.
     let is_admin = get_user_role(depot) == Some("admin".to_string());
@@ -304,13 +291,7 @@ pub async fn get_invitation(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let invitation_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let is_admin = get_user_role(depot).as_deref() == Some("admin");
     let mut query = inv::invitations
@@ -357,13 +338,7 @@ pub async fn cancel_invitation(req: &mut Request, depot: &mut Depot, res: &mut R
 
     let invitation_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Allow the inviter or an admin to cancel.
     let is_admin = get_user_role(depot) == Some("admin".to_string());
@@ -433,13 +408,7 @@ pub async fn accept_invitation_with_depot(
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Find the invitation by token.
     let invitation = match inv::invitations
@@ -553,7 +522,7 @@ pub async fn accept_invitation_with_depot(
         // the invitation is consumed, with the same atomic checks as signup.
         let accepted = state
             .db
-            .run(move |conn| {
+            .run_write(move |conn| {
                 conn.immediate_transaction::<_, AppError, _>(|conn| {
                     consume_invitation(conn, &invitation, Some(&existing_user))?;
                     Ok(())
@@ -573,27 +542,6 @@ pub async fn accept_invitation_with_depot(
         res.render(Json(ApiResponse::ok(serde_json::json!({
             "message": "Invitation accepted, existing user linked",
         }))));
-        return;
-    }
-
-    let existing_username_count: i64 = match u_dsl::users
-        .filter(u_dsl::username.eq(&body.username))
-        .count()
-        .get_result(&mut conn)
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
-
-    if existing_username_count > 0 {
-        res.status_code(StatusCode::CONFLICT);
-        res.render(Json(ApiResponse::<()>::err(
-            AppError::Conflict("Username already taken".into()).to_response(),
-        )));
         return;
     }
 
@@ -630,13 +578,10 @@ pub async fn accept_invitation_with_depot(
 
     let accepted = state
         .db
-        .run(move |conn| {
+        .run_write(move |conn| {
             conn.immediate_transaction::<_, AppError, _>(|conn| {
                 let tenant = consume_invitation(conn, &invitation, None)?;
-                diesel::RunQueryDsl::execute(
-                    diesel::insert_into(u_dsl::users).values(&new_user),
-                    conn,
-                )?;
+                new_user.insert(conn)?;
                 diesel::RunQueryDsl::execute(
                     diesel::sql_query("UPDATE users SET tenant_id = ? WHERE id = ?")
                         .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(tenant)

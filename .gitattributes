@@ -1,0 +1,3 @@
+# Verification archives bind the exact bytes of their capture scripts.
+e2e/tests/*.py text eol=lf
+tests/office/**/*.py text eol=lf

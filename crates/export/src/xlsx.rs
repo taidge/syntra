@@ -9,15 +9,35 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
 
 use crate::package::PackageWriter;
-use calamine::{Data, Reader, Xlsx};
 use serde::Serialize;
 use syntra_doc_engine::calc::{
-    Cell, CellRef, CellValue, ConditionalRule, MergedRange, Sheet, SheetChart, SheetChartType,
-    ValidationRule, Workbook,
+    ArrayFormula, AutoFilter, Cell, CellRef, CellValue, Comparison, ConditionalRule, FilterRule,
+    Sheet, SheetChart, SheetChartType, SheetVisibility, ValidationRule, Workbook, excel_formula,
+    is_sequence_formula,
 };
 
+// One XLDAPR record is shared by all dynamic anchors. cm and t are
+// one-based, whereas rc.v indexes the zero-based futureMetadata blocks.
+const DYNAMIC_METADATA: &str = r#"<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">
+<metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" cellMeta="1" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1"/></metadataTypes>
+<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>
+<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#;
+
+fn dynamic_anchor(cell: &Cell) -> bool {
+    match cell.array {
+        Some(ArrayFormula::Dynamic { .. }) => true,
+        Some(_) => false,
+        None => cell.formula.as_deref().is_some_and(is_sequence_formula),
+    }
+}
+
+#[path = "xlsx_comments.rs"]
+mod comments;
 #[path = "xlsx_import.rs"]
 mod external_import;
+#[path = "xlsx_threads.rs"]
+mod threads;
+use external_import::ChartReferences;
 #[path = "xlsx_pivots.rs"]
 mod pivots;
 #[path = "xlsx_styles.rs"]
@@ -42,6 +62,10 @@ pub struct XlsxExportStats {
     /// Number of actual worksheet `<c>` elements emitted, including explicitly
     /// stored empty cells. Absent coordinates emit no element.
     pub emitted_cells: usize,
+    /// Rows with two causes of hiding but only one SpreadsheetML hidden flag.
+    pub overlapping_hidden_rows: usize,
+    /// First affected worksheet and row, both one-based.
+    pub first_hidden_overlap: Option<(usize, u32)>,
 }
 
 impl XlsxExportStats {
@@ -79,58 +103,58 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     {
         return Err("Workbook exceeds the drawing-count budget".into());
     }
-    wb.validate_sheet_names()?;
+    let first_visible = wb.validate_sheets()?;
+    if wb.metadata.normal_font.as_ref().is_some_and(|font| {
+        font.family.trim().is_empty() || !(1.0..=10000.0).contains(&font.points)
+    }) {
+        return Err("Invalid Normal style font".into());
+    }
     crate::ooxml_import::model_budget(wb)?;
     let mut zip = PackageWriter::new();
+    let mut dynamic = false;
     let mut stats = XlsxExportStats {
         model_budget_cell_visits: wb.sheets.iter().map(|s| s.cells.len()).sum(),
         ..Default::default()
     };
-    if wb
-        .sheets
-        .iter()
-        .flat_map(|sheet| sheet.cells.keys())
-        .inspect(|_| stats.coordinate_cell_visits += 1)
-        .any(|reference| reference.row >= 1_048_576 || reference.col >= 16_384)
-    {
-        return Err("Cell coordinates exceed XLSX worksheet dimensions".into());
-    }
-    let mut points_remaining = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200;
-    for chart in wb.sheets.iter().flat_map(|s| &s.charts) {
-        let range_points = |start: &CellRef, end: &CellRef| -> usize {
-            if start.row > end.row
-                || start.col > end.col
-                || end.row >= 1_048_576
-                || end.col >= 16_384
+    let mut threads = threads::Registry::default();
+    let mut notes = Vec::with_capacity(wb.sheets.len());
+    for sheet in &wb.sheets {
+        let mut sheet_notes = Vec::new();
+        let mut threaded = false;
+        for (reference, cell) in &sheet.cells {
+            stats.coordinate_cell_visits += 1;
+            if reference.row >= CellRef::WORKSHEET_ROWS
+                || reference.col >= CellRef::WORKSHEET_COLUMNS
             {
-                return usize::MAX;
+                return Err("Cell coordinates exceed XLSX worksheet dimensions".into());
             }
-            (u64::from(end.row - start.row + 1) * u64::from(end.col - start.col + 1))
-                .try_into()
-                .unwrap_or(usize::MAX)
-        };
-        let count = if !chart.series_sources.is_empty() {
-            chart.series_sources.iter().fold(0usize, |sum, s| {
-                sum.saturating_add(range_points(&s.value_start, &s.value_end))
-                    .saturating_add(
-                        s.label_start
-                            .as_ref()
-                            .zip(s.label_end.as_ref())
-                            .map(|(a, b)| range_points(a, b))
-                            .unwrap_or(0),
-                    )
-            })
-        } else if let Some(data) = &chart.cached_data {
-            data.datasets.iter().fold(data.labels.len(), |sum, s| {
-                sum.saturating_add(s.values.len())
-            })
-        } else {
-            range_points(&chart.data_start, &chart.data_end).saturating_mul(2)
-        };
-        points_remaining = points_remaining
-            .checked_sub(count)
-            .ok_or("Chart point expansion budget exceeded")?;
+            dynamic |= dynamic_anchor(cell);
+            if !cell.valid_text_runs() {
+                return Err("Invalid cell text runs".into());
+            }
+            if let Some(note) = cell.comment.as_deref() {
+                if let syntra_doc_engine::calc::CellComment::Thread { messages } = note {
+                    threads.validate(&wb.metadata.comment_people, messages)?;
+                    threaded = true;
+                }
+                sheet_notes.push((reference, note));
+            }
+        }
+        sheet_notes.sort_unstable_by_key(|(address, _)| (address.row, address.col));
+        notes.push((sheet_notes, threaded));
+        sheet.validate_arrays()?;
     }
+    let mut names = HashMap::new();
+    for range in &wb.named_ranges {
+        if names
+            .insert((range.scope_sheet_id, range.name.to_lowercase()), range)
+            .is_some()
+        {
+            return Err("Duplicate defined name in one scope".into());
+        }
+    }
+    let lookup = |scope, name: &str| names.get(&(scope, name.to_lowercase())).copied().cloned();
+    let mut points_remaining = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES / 200;
     let pivot_parts = pivots::build(wb, &mut stats)?;
     let chart_count: usize = wb.sheets.iter().map(|sheet| sheet.charts.len()).sum();
 
@@ -138,18 +162,27 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
     let (string_count, ss_index) = build_shared_strings(wb, &mut stats);
     let styles = styles::Styles::new(wb, &mut stats);
 
-    // [Content_Types].xml
-    zip.start_file("[Content_Types].xml")?;
     let mut ct = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
   <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#,
     );
-    for (i, _) in wb.sheets.iter().enumerate() {
+    if styles.required {
+        ct.push_str(r#"  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>"#);
+    }
+    if threads.has_threads() {
+        ct.push_str(threads::PERSON_TYPE);
+    }
+    for (i, (sheet_notes, threaded)) in notes.iter().enumerate() {
+        if *threaded {
+            ct.push_str(&threads::content_type(i + 1));
+        }
+        if !sheet_notes.is_empty() {
+            ct.push_str(&comments::types(i + 1));
+        }
         ct.push_str(&format!(
             "\n  <Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>",
             i + 1
@@ -167,57 +200,105 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
         ));
     }
     ct.push_str("<Default Extension=\"png\" ContentType=\"image/png\"/>");
+    if dynamic {
+        ct.push_str(r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#);
+    }
     ct.push_str(&pivots::content_types(&pivot_parts));
-    ct.push_str("\n</Types>");
-    write!(zip, "{}", ct).map_err(|e| e.to_string())?;
-
-    // _rels/.rels
-    zip.start_file("_rels/.rels")?;
-    write!(
-        zip,
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>"#
-    )
-    .map_err(|e| e.to_string())?;
+    zip.manifest(&ct, crate::package::Document::Calc(wb))?;
 
     // xl/workbook.xml
     zip.start_file("xl/workbook.xml")?;
     let mut wbxml = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<workbookPr date1904="{}"/><sheets>"#,
+<workbookPr date1904="{}"/><bookViews><workbookView activeTab="{first_visible}"/></bookViews><sheets>"#,
         u8::from(wb.metadata.date1904),
     );
     for (i, sheet) in wb.sheets.iter().enumerate() {
+        let state = match sheet.visibility {
+            SheetVisibility::Visible => "",
+            SheetVisibility::Hidden => r#" state="hidden""#,
+            SheetVisibility::VeryHidden => r#" state="veryHidden""#,
+        };
         wbxml.push_str(&format!(
-            "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+            "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"{state}/>",
             escape_xml(&sheet.name),
             i + 1,
             i + 1
         ));
     }
     wbxml.push_str("</sheets>");
-    if !wb.named_ranges.is_empty() {
+    if !wb.named_ranges.is_empty()
+        || wb.sheets.iter().any(|s| {
+            s.auto_filter.is_some()
+                || !s.print_areas.is_empty()
+                || s.print_title_rows.is_some()
+                || s.print_title_columns.is_some()
+        })
+    {
         wbxml.push_str("<definedNames>");
+        let positions: HashMap<_, _> = wb
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id, i))
+            .collect();
         for range in &wb.named_ranges {
-            if let Some(sheet) = wb.sheets.iter().find(|sheet| sheet.id == range.sheet_id) {
-                let reference = if range.invalid_reference {
-                    "#REF!".to_owned()
-                } else {
-                    format!(
-                        "{}:{}",
-                        range.start.to_a1_with_anchors(true, true),
-                        range.end.to_a1_with_anchors(true, true)
-                    )
-                };
-                wbxml.push_str(&format!(
-                    "<definedName name=\"{}\">'{}'!{reference}</definedName>",
-                    escape_xml(&range.name),
-                    escape_xml(&sheet.name.replace('\'', "''"))
+            let scope = if let Some(id) = range.scope_sheet_id {
+                let index = positions.get(&id).ok_or("Missing defined name scope")?;
+                format!(" localSheetId=\"{index}\"")
+            } else {
+                String::new()
+            };
+            let reference = range.definition(|id| {
+                positions
+                    .get(&id)
+                    .map(|&index| wb.sheets[index].name.as_str())
+            })?;
+            wbxml.push_str(&format!(
+                "<definedName name=\"{}\"{scope}>{}</definedName>",
+                escape_xml(&range.name),
+                escape_xml(&reference)
+            ));
+        }
+        for (index, sheet) in wb.sheets.iter().enumerate() {
+            let prefix = format!("'{}'!", escape_xml(&sheet.name.replace('\'', "''")));
+            if let Some(filter) = &sheet.auto_filter {
+                wbxml.push_str(&format!(r#"<definedName name="_xlnm._FilterDatabase" localSheetId="{index}" hidden="1">{prefix}{}:{}</definedName>"#,
+                    filter.range.start.to_a1_with_anchors(true,true),filter.range.end.to_a1_with_anchors(true,true)));
+            }
+            let mut write_name = |key: &str, spans: Vec<String>| {
+                if !spans.is_empty() {
+                    wbxml.push_str(&format!("<definedName name=\"_xlnm.{key}\" localSheetId=\"{index}\">{}</definedName>",spans.join(",")));
+                }
+            };
+            write_name(
+                "Print_Area",
+                sheet
+                    .print_areas
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{prefix}{}:{}",
+                            r.start.to_a1_with_anchors(true, true),
+                            r.end.to_a1_with_anchors(true, true)
+                        )
+                    })
+                    .collect(),
+            );
+            let mut titles = Vec::new();
+            if let Some([a, b]) = sheet.print_title_columns {
+                let label = |c| CellRef::new(0, c).to_a1().trim_end_matches('1').to_string();
+                titles.push(format!("{prefix}${}:${}", label(a), label(b)));
+            }
+            if let Some([a, b]) = sheet.print_title_rows {
+                titles.push(format!(
+                    "{prefix}${}:${}",
+                    u64::from(a) + 1,
+                    u64::from(b) + 1
                 ));
             }
+            write_name("Print_Titles", titles);
         }
         wbxml.push_str("</definedNames>");
     }
@@ -238,22 +319,42 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
             i + 1
         ));
     }
-    let styles_rid = wb.sheets.len() + 1;
     let ss_rid = wb.sheets.len() + 2;
-    wbrels.push_str(&format!(
+    if styles.required {
+        let styles_rid = wb.sheets.len() + 1;
+        wbrels.push_str(&format!(
         "\n  <Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>",
         styles_rid
     ));
+    }
     wbrels.push_str(&format!(
         "\n  <Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>",
         ss_rid
     ));
+    if dynamic {
+        wbrels.push_str(r#"<Relationship Id="rIdDynamic" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>"#);
+    }
+    if threads.has_threads() {
+        wbrels.push_str(threads::PERSON_LINK);
+    }
     wbrels.push_str(&pivots::workbook_rels(&pivot_parts));
     wbrels.push_str("\n</Relationships>");
     write!(zip, "{}", wbrels).map_err(|e| e.to_string())?;
 
-    zip.start_file("xl/styles.xml")?;
-    write!(zip, "{}", styles.xml(wb)).map_err(|e| e.to_string())?;
+    if threads.has_threads() {
+        threads
+            .write_people(&mut zip, &wb.metadata.comment_people)
+            .map_err(|err| err.to_string())?;
+    }
+    if dynamic {
+        zip.start_file("xl/metadata.xml")?;
+        zip.write_all(DYNAMIC_METADATA.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    if styles.required {
+        zip.start_file("xl/styles.xml")?;
+        write!(zip, "{}", styles.xml(wb)).map_err(|e| e.to_string())?;
+    }
 
     // xl/sharedStrings.xml
     zip.start_file("xl/sharedStrings.xml")?;
@@ -269,45 +370,50 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
         } else {
             ""
         };
-        ssxml.push_str(&format!("<si><t{preserve}>{}</t></si>", escape_xml(s)));
+        ssxml.push_str(&format!(
+            "<si><t{preserve}>{}</t></si>",
+            escape_xml(&external_import::encode(s))
+        ));
     }
     ssxml.push_str("</sst>");
     write!(zip, "{}", ssxml).map_err(|e| e.to_string())?;
 
     // xl/worksheets/sheetN.xml — one per sheet
-    let mut differential_offset = 0usize;
     let mut chart_offset = 0usize;
     for (i, sheet) in wb.sheets.iter().enumerate() {
         zip.start_file(format!("xl/worksheets/sheet{}.xml", i + 1))?;
-        let mut sheet_xml = sheet_to_xml(
+        let (sheet_notes, threaded) = &notes[i];
+        let sheet_xml = sheet_to_xml(
             sheet,
             &ss_index,
             &styles,
-            differential_offset,
-            (!sheet.charts.is_empty() || !sheet.images.is_empty()).then_some(i + 1),
+            i + 1,
+            wb.metadata.date1904,
+            !sheet_notes.is_empty(),
             &mut stats,
         );
-        sheet_xml = sheet_xml.replace(
-            "</worksheet>",
-            &format!("{}</worksheet>", pivots::sheet_refs(&pivot_parts, i)),
-        );
         write!(zip, "{}", sheet_xml).map_err(|e| e.to_string())?;
-        differential_offset += sheet.conditional_formats.len();
 
-        let pivot_rels = pivots::sheet_rels(&pivot_parts, i);
-        if !sheet.charts.is_empty() || !sheet.images.is_empty() || !pivot_rels.is_empty() {
-            zip.start_file(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1))?;
-            let drawing = if !sheet.charts.is_empty() || !sheet.images.is_empty() {
-                format!(
-                    "<Relationship Id=\"rIdDrawing\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{}.xml\"/>",
-                    i + 1
-                )
-            } else {
-                String::new()
-            };
-            write!(zip,"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{drawing}{pivot_rels}</Relationships>").map_err(|e|e.to_string())?;
+        let mut relationships = pivots::sheet_rels(&pivot_parts, i);
+        if !sheet_notes.is_empty() {
+            comments::write_parts(&mut zip, i + 1, sheet_notes).map_err(|err| err.to_string())?;
+            relationships.push_str(&comments::links(i + 1));
+            if *threaded {
+                relationships.push_str(&threads::link(i + 1));
+            }
         }
-        if !sheet.charts.is_empty() || !sheet.images.is_empty() {
+        let has_drawing = !sheet.charts.is_empty() || !sheet.images.is_empty();
+        if has_drawing {
+            relationships.push_str(&format!(
+                r#"<Relationship Id="rIdDrawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing{}.xml"/>"#,
+                i+1
+            ));
+        }
+        if !relationships.is_empty() {
+            zip.start_file(format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1))?;
+            write!(zip,r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{relationships}</Relationships>"#).map_err(|e| e.to_string())?;
+        }
+        if has_drawing {
             zip.start_file(format!("xl/drawings/drawing{}.xml", i + 1))?;
             write!(zip, "{}", drawing_xml(sheet, chart_offset)).map_err(|e| e.to_string())?;
 
@@ -322,8 +428,12 @@ pub fn workbook_to_xlsx_with_stats(wb: &Workbook) -> Result<(Vec<u8>, XlsxExport
             for chart in &sheet.charts {
                 chart_offset += 1;
                 zip.start_file(format!("xl/charts/chart{chart_offset}.xml"))?;
-                write!(zip, "{}", sheet_chart_xml(chart, sheet, &mut stats)?)
-                    .map_err(|e| e.to_string())?;
+                write!(
+                    zip,
+                    "{}",
+                    sheet_chart_xml(chart, sheet, wb, lookup, &mut stats, &mut points_remaining)?
+                )
+                .map_err(|e| e.to_string())?;
             }
             for (image_index, image) in sheet.images.iter().enumerate() {
                 use base64::Engine;
@@ -419,6 +529,7 @@ fn build_shared_strings<'a>(
         stats.shared_string_cell_visits += 1;
         if let CellValue::Text(s) = &cell.value
             && cell.formula.is_none()
+            && cell.text_runs.is_empty()
         {
             count += 1;
             strings.insert(s.as_str(), 0);
@@ -430,13 +541,109 @@ fn build_shared_strings<'a>(
     (count, strings)
 }
 
-/// Generate the XML content for a single worksheet.
+const DATE_FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+
+fn append_filter(
+    xml: &mut String,
+    filter: &AutoFilter,
+    mask: &syntra_doc_engine::calc::FilterMask,
+    styles: &styles::Styles,
+) {
+    use std::fmt::Write;
+    let range = &filter.range;
+    write!(
+        xml,
+        r#"<autoFilter ref="{}:{}">"#,
+        range.start.to_a1(),
+        range.end.to_a1()
+    )
+    .unwrap();
+    for (&col, rule) in &filter.columns {
+        write!(xml, r#"<filterColumn colId="{}">"#, col - range.start.col).unwrap();
+        match rule {
+            FilterRule::Color(color) => {
+                write!(
+                    xml,
+                    r#"<colorFilter cellColor="{}" dxfId="{}"/>"#,
+                    u8::from(!color.font),
+                    styles.color_id(*color)
+                )
+                .unwrap();
+            }
+            FilterRule::Rank {
+                top,
+                percent,
+                amount,
+            } => {
+                write!(
+                    xml,
+                    r#"<top10 top="{}" percent="{}" val="{amount}""#,
+                    u8::from(*top),
+                    u8::from(*percent)
+                )
+                .unwrap();
+                if let Some(value) = mask.rank_threshold(col) {
+                    write!(xml, r#" filterVal="{value}""#).unwrap();
+                }
+                xml.push_str("/>");
+            }
+            FilterRule::Values {
+                values,
+                dates,
+                blank,
+            } => {
+                write!(xml, r#"<filters blank="{}">"#, u8::from(*blank)).unwrap();
+                for value in values {
+                    write!(xml, r#"<filter val="{}"/>"#, escape_xml(value)).unwrap();
+                }
+                for group in dates {
+                    let parts = group.components();
+                    write!(
+                        xml,
+                        r#"<dateGroupItem dateTimeGrouping="{}""#,
+                        DATE_FIELDS[parts.len() - 1]
+                    )
+                    .unwrap();
+                    for (key, number) in DATE_FIELDS.iter().zip(parts) {
+                        write!(xml, r#" {key}="{number}""#).unwrap();
+                    }
+                    xml.push_str("/>");
+                }
+                xml.push_str("</filters>");
+            }
+            FilterRule::Custom { and, predicates } => {
+                write!(xml, r#"<customFilters and="{}">"#, u8::from(*and)).unwrap();
+                for predicate in predicates {
+                    let op = match predicate.operator {
+                        Comparison::Equal => "equal",
+                        Comparison::NotEqual => "notEqual",
+                        Comparison::LessThan => "lessThan",
+                        Comparison::LessThanOrEqual => "lessThanOrEqual",
+                        Comparison::GreaterThan => "greaterThan",
+                        Comparison::GreaterThanOrEqual => "greaterThanOrEqual",
+                    };
+                    write!(
+                        xml,
+                        r#"<customFilter operator="{op}" val="{}"/>"#,
+                        escape_xml(&predicate.value)
+                    )
+                    .unwrap();
+                }
+                xml.push_str("</customFilters>");
+            }
+        }
+        xml.push_str("</filterColumn>");
+    }
+    xml.push_str("</autoFilter>");
+}
+
 fn sheet_to_xml(
     sheet: &Sheet,
     ss_index: &BTreeMap<&str, usize>,
     styles: &styles::Styles,
-    differential_offset: usize,
-    drawing_number: Option<usize>,
+    sheet_number: usize,
+    date1904: bool,
+    has_notes: bool,
     stats: &mut XlsxExportStats,
 ) -> String {
     let mut xml = String::from(
@@ -444,6 +651,13 @@ fn sheet_to_xml(
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
 "#,
     );
+    if sheet
+        .auto_filter
+        .as_ref()
+        .is_some_and(|filter| !filter.columns.is_empty())
+    {
+        xml.push_str(r#"<sheetPr filterMode="1"/>"#);
+    }
     xml.push_str("<sheetViews><sheetView workbookViewId=\"0\">");
     if sheet.frozen_rows > 0 || sheet.frozen_cols > 0 {
         let top_left = CellRef::new(sheet.frozen_rows, sheet.frozen_cols).to_a1();
@@ -460,36 +674,79 @@ fn sheet_to_xml(
         ));
     }
     xml.push_str("</sheetView></sheetViews>");
-    if let Some(width) = sheet
+    let width = sheet
         .default_column_width
-        .filter(|w| w.is_finite() && *w >= 0.)
-    {
-        xml.push_str(&format!(
-            "<sheetFormatPr defaultRowHeight=\"15\" defaultColWidth=\"{}\"/>",
-            width / 7.
-        ));
+        .filter(|v| v.is_finite() && *v >= 0.);
+    let height = sheet
+        .default_row_height
+        .filter(|v| v.is_finite() && *v >= 0.);
+    if width.is_some() || height.is_some() {
+        let w = width
+            .map(|w| format!(" defaultColWidth=\"{}\"", f64::from(w) / styles.digit_width))
+            .unwrap_or_default();
+        let h = height.unwrap_or(24.) * 0.75;
+        xml.push_str(&format!("<sheetFormatPr defaultRowHeight=\"{h}\"{w}/>"));
     }
-    if !sheet.column_widths.is_empty() {
+    if !sheet.column_widths.is_empty() || !sheet.hidden_columns.is_empty() {
         xml.push_str("<cols>");
-        let mut widths: Vec<_> = sheet.column_widths.iter().collect();
-        widths.sort_by_key(|(col, _)| **col);
-        for (col, width) in widths {
-            if width.is_finite() && *col < 16_384 {
-                xml.push_str(&format!(
-                    "<col min=\"{}\" max=\"{}\" width=\"{}\" customWidth=\"1\"/>",
-                    col + 1,
-                    col + 1,
-                    (width / 7.0).max(0.0)
-                ));
+        let columns: std::collections::BTreeSet<_> = sheet
+            .column_widths
+            .keys()
+            .chain(&sheet.hidden_columns)
+            .copied()
+            .collect();
+        for col in columns {
+            if col >= 16_384 {
+                continue;
+            }
+            let hidden = sheet.hidden_columns.contains(&col);
+            let width = sheet.column_widths.get(&col).filter(|w| w.is_finite());
+            if hidden || width.is_some() {
+                let n = col + 1;
+                xml.push_str(&format!("<col min=\"{n}\" max=\"{n}\""));
+                if let Some(w) = width {
+                    xml.push_str(&format!(
+                        " width=\"{}\" customWidth=\"1\"",
+                        (f64::from(*w) / styles.digit_width).max(0.)
+                    ));
+                }
+                if hidden {
+                    xml.push_str(" hidden=\"1\"");
+                }
+                xml.push_str("/>");
             }
         }
         xml.push_str("</cols>");
     }
     xml.push_str("<sheetData>");
 
-    if !sheet.cells.is_empty() || !sheet.row_heights.is_empty() {
-        // Only stored cells and explicitly sized rows need worksheet elements.
+    let mask = sheet.filter_mask(date1904);
+    if sheet.auto_filter.is_some()
+        || !sheet.cells.is_empty()
+        || !sheet.row_heights.is_empty()
+        || !sheet.hidden_rows.is_empty()
+    {
+        if sheet
+            .auto_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.columns.is_empty())
+        {
+            stats.worksheet_grouping_cell_visits += sheet.cells.len();
+        }
+        let mut excluded = mask.hidden_rows().peekable();
+        // Stream filtered blank rows separately from stored rows.
         let mut rows: BTreeMap<u32, Vec<(u32, &Cell)>> = BTreeMap::new();
+        for &row in &sheet.hidden_rows {
+            if mask.hidden(row) {
+                stats.overlapping_hidden_rows += 1;
+                stats
+                    .first_hidden_overlap
+                    .get_or_insert((sheet_number, row + 1));
+            }
+            if row < CellRef::WORKSHEET_ROWS {
+                rows.entry(row).or_default();
+            }
+        }
         for (&row, &height) in &sheet.row_heights {
             if row < CellRef::WORKSHEET_ROWS && height.is_finite() && height >= 0.0 {
                 rows.entry(row).or_default();
@@ -501,7 +758,15 @@ fn sheet_to_xml(
                 .or_default()
                 .push((reference.col, cell));
         }
+        let mut emit_blanks = |xml: &mut String, until: u32| {
+            use std::fmt::Write;
+            while let Some(row) = excluded.next_if(|r| *r < until) {
+                write!(xml, r#"<row r="{}" hidden="1"/>"#, row + 1).unwrap();
+            }
+            excluded.next_if(|r| *r == until);
+        };
         for (row, mut row_cells) in rows {
+            emit_blanks(&mut xml, row);
             row_cells.sort_by_key(|(col, _)| *col);
             let height = sheet
                 .row_heights
@@ -509,7 +774,12 @@ fn sheet_to_xml(
                 .filter(|height| height.is_finite() && **height >= 0.0)
                 .map(|height| format!(" ht=\"{}\" customHeight=\"1\"", height * 0.75))
                 .unwrap_or_default();
-            xml.push_str(&format!("<row r=\"{}\"{height}>", row + 1)); // 1-based row number
+            let hidden = if sheet.hidden_rows.contains(&row) || mask.hidden(row) {
+                " hidden=\"1\""
+            } else {
+                ""
+            };
+            xml.push_str(&format!("<row r=\"{}\"{height}{hidden}>", row + 1)); // 1-based row number
 
             for (col, cell) in &row_cells {
                 stats.worksheet_cell_visits += 1;
@@ -525,11 +795,27 @@ fn sheet_to_xml(
                             CellValue::Error(_) => " t=\"e\"",
                             _ => "",
                         };
-                        xml.push_str(&format!("<c r=\"{}\"{value_type}>", cell_ref));
-                        xml.push_str(&format!(
-                            "<f>{}</f>",
-                            escape_xml(formula.trim_start_matches('='))
-                        ));
+                        let dynamic = dynamic_anchor(cell);
+                        let metadata = if dynamic { r#" cm="1""# } else { "" };
+                        xml.push_str(&format!(r#"<c r="{cell_ref}"{value_type}{metadata}>"#));
+                        if let Some(array) = cell.array.or_else(|| {
+                            dynamic.then_some(ArrayFormula::Dynamic { rows: 1, cols: 1 })
+                        }) {
+                            let end = array
+                                .end(&CellRef::new(row, *col))
+                                .expect("validated array dimensions")
+                                .to_a1();
+                            let range = if end == cell_ref {
+                                cell_ref.clone()
+                            } else {
+                                format!("{cell_ref}:{end}")
+                            };
+                            xml.push_str(&format!(r#"<f t="array" ref="{range}">"#));
+                        } else {
+                            xml.push_str("<f>");
+                        }
+                        xml.push_str(&escape_xml(&excel_formula(formula.trim_start_matches('='))));
+                        xml.push_str("</f>");
                         // If there is a cached value, emit it.
                         match &cell.value {
                             CellValue::Number(n) => {
@@ -538,7 +824,10 @@ fn sheet_to_xml(
                             CellValue::Text(s) | CellValue::Date(s) => {
                                 // For formula cells with text results, inline the
                                 // string rather than using the shared strings table.
-                                xml.push_str(&format!("<v>{}</v>", escape_xml(s)));
+                                xml.push_str(&format!(
+                                    "<v>{}</v>",
+                                    escape_xml(&external_import::encode(s))
+                                ));
                             }
                             CellValue::Error(error) => {
                                 xml.push_str(&format!("<v>{}</v>", xlsx_error_value(error)));
@@ -555,6 +844,27 @@ fn sheet_to_xml(
                         xml.push_str(&format!("<c r=\"{}\" t=\"n\"><v>{}</v></c>", cell_ref, n));
                     }
                     // Text — reference shared string
+                    (CellValue::Text(s), None) if !cell.text_runs.is_empty() => {
+                        use syntra_doc_engine::calc::{RunColor, TextRun};
+                        xml.push_str(&format!("<c r=\"{cell_ref}\" t=\"inlineStr\"><is>"));
+                        for (part, color) in TextRun::parts(s, &cell.text_runs) {
+                            xml.push_str("<r>");
+                            match color {
+                                RunColor::Inherit => (),
+                                RunColor::Automatic => {
+                                    xml.push_str("<rPr><color auto=\"1\"/></rPr>")
+                                }
+                                RunColor::Rgb([r, g, b]) => xml.push_str(&format!(
+                                    "<rPr><color rgb=\"FF{r:02X}{g:02X}{b:02X}\"/></rPr>"
+                                )),
+                            }
+                            xml.push_str(&format!(
+                                "<t xml:space=\"preserve\">{}</t></r>",
+                                escape_xml(&external_import::encode(part))
+                            ));
+                        }
+                        xml.push_str("</is></c>");
+                    }
                     (CellValue::Text(s), None) => {
                         if let Some(idx) = ss_index.get(s.as_str()) {
                             xml.push_str(&format!(
@@ -592,16 +902,21 @@ fn sheet_to_xml(
                 }
                 if xml.len() > cell_start {
                     stats.emitted_cells += 1;
-                    let style = styles.index(&cell.format);
-                    xml.insert_str(cell_start + 2, &format!(" s=\"{style}\""));
+                    if let Some(style) = styles.index(&cell.format) {
+                        xml.insert_str(cell_start + 2, &format!(" s=\"{style}\""));
+                    }
                 }
             }
 
             xml.push_str("</row>");
         }
+        emit_blanks(&mut xml, CellRef::WORKSHEET_ROWS);
     }
 
     xml.push_str("</sheetData>");
+    if let Some(filter) = &sheet.auto_filter {
+        append_filter(&mut xml, filter, &mask, styles);
+    }
     if !sheet.merged_cells.is_empty() {
         xml.push_str(&format!(
             "<mergeCells count=\"{}\">",
@@ -634,7 +949,7 @@ fn sheet_to_xml(
             let (rule_type, operator, formulas) = conditional_rule_xml(rule);
             xml.push_str(&format!(
                 r#"<cfRule type="{rule_type}" dxfId="{}" priority="{}"{operator}>{formulas}</cfRule>"#,
-                differential_offset + index,
+                styles.conditional_id(&sheet.conditional_formats[index].format),
                 sheet.conditional_formats.len() - index
             ));
         }
@@ -650,8 +965,11 @@ fn sheet_to_xml(
         }
         xml.push_str("</dataValidations>");
     }
-    if drawing_number.is_some() {
+    if !sheet.charts.is_empty() || !sheet.images.is_empty() {
         xml.push_str("<drawing r:id=\"rIdDrawing\"/>");
+    }
+    if has_notes {
+        xml.push_str(r#"<legacyDrawing r:id="rIdNotes"/>"#);
     }
     xml.push_str("</worksheet>");
     xml
@@ -874,67 +1192,23 @@ fn drawing_relationships_xml(sheet: &Sheet, chart_offset: usize, sheet_number: u
 fn sheet_chart_xml(
     chart: &SheetChart,
     sheet: &Sheet,
+    workbook: &Workbook,
+    lookup: impl Fn(Option<uuid::Uuid>, &str) -> Option<syntra_doc_engine::calc::NamedRange>,
     stats: &mut XlsxExportStats,
+    remaining: &mut usize,
 ) -> Result<String, String> {
-    use syntra_doc_engine::slides::{ChartData, ChartType, Dataset, SlideChart};
-    fn values(
-        sheet: &Sheet,
-        start: &CellRef,
-        end: &CellRef,
-        stats: &mut XlsxExportStats,
-    ) -> Vec<CellValue> {
-        let mut values = Vec::new();
-        for row in start.row..=end.row {
-            for col in start.col..=end.col {
-                if values.len() >= 100_000 {
-                    return values;
-                }
-                stats.chart_cell_lookups += 1;
-                values.push(
-                    sheet
-                        .get_cell(row, col)
-                        .map(|c| c.value.clone())
-                        .unwrap_or(CellValue::Empty),
-                );
-            }
-        }
-        values
-    }
-    let mut data = chart.cached_data.clone().unwrap_or_else(|| ChartData {
-        presentation: None,
-        labels: Vec::new(),
-        datasets: vec![Dataset {
-            name: chart.title.clone(),
-            values: Vec::new(),
-            color: None,
-        }],
+    use syntra_doc_engine::slides::ChartType;
+    let resolved = workbook.chart_data_by_name(sheet, chart, (*remaining).min(100_000), lookup)?;
+    let cached = chart.cached_data.as_ref().map_or(0, |data| {
+        data.datasets.iter().fold(data.labels.len(), |sum, s| {
+            sum.saturating_add(s.values.len())
+                .saturating_add(s.x_values.as_ref().map_or(0, Vec::len))
+        })
     });
-    if chart.cached_data.is_none() {
-        data.datasets[0].values = values(sheet, &chart.data_start, &chart.data_end, stats)
-            .into_iter()
-            .map(|v| if let CellValue::Number(n) = v { n } else { 0.0 })
-            .collect();
-        data.labels = (1..=data.datasets[0].values.len())
-            .map(|i| i.to_string())
-            .collect();
-    }
-    for (dataset, source) in data.datasets.iter_mut().zip(&chart.series_sources) {
-        dataset.values = values(sheet, &source.value_start, &source.value_end, stats)
-            .into_iter()
-            .map(|v| if let CellValue::Number(n) = v { n } else { 0.0 })
-            .collect();
-        if let (Some(start), Some(end)) = (&source.label_start, &source.label_end) {
-            data.labels = values(sheet, start, end, stats)
-                .into_iter()
-                .map(|v| match v {
-                    CellValue::Text(v) | CellValue::Date(v) | CellValue::Error(v) => v,
-                    CellValue::Number(v) => v.to_string(),
-                    CellValue::Boolean(v) => if v { "TRUE" } else { "FALSE" }.into(),
-                    CellValue::Empty => String::new(),
-                })
-                .collect();
-        }
-    }
+    *remaining = remaining
+        .checked_sub(resolved.lookups.max(cached))
+        .ok_or("Chart point expansion budget exceeded")?;
+    stats.chart_cell_lookups += resolved.lookups;
     let kind = match chart.chart_type {
         SheetChartType::Bar => ChartType::Bar,
         SheetChartType::Line => ChartType::Line,
@@ -943,90 +1217,25 @@ fn sheet_chart_xml(
         SheetChartType::Doughnut => ChartType::Doughnut,
         SheetChartType::Scatter => ChartType::Scatter,
     };
-    data.presentation = Some(chart.resolved_presentation());
-    let has_title = data
-        .presentation
-        .as_ref()
-        .is_some_and(|p| p.title.is_some());
-    let slide = SlideChart {
-        id: chart.id,
-        x: 0.0,
-        y: 0.0,
-        width: 1.0,
-        height: 1.0,
-        chart_type: kind,
-        data,
-    };
-    let mut xml = crate::pptx::chart_part_xml(&slide)?;
-    // Keep the worksheet title in a standard DrawingML chart title.
-    let title = format!(
-        "<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx></c:title>",
-        escape_xml(&chart.title)
-    );
-    if !has_title {
-        xml = xml
-            .replacen("<c:chart>", &format!("<c:chart>{title}"), 1)
-            .replace("<c:autoTitleDeleted val=\"1\"/>", "");
-    }
-    fn reference(sheet: &Sheet, start: &CellRef, end: &CellRef) -> String {
-        escape_xml(&format!(
-            "'{}'!{}:{}",
-            sheet.name.replace('\'', "''"),
-            start.to_a1(),
-            end.to_a1()
-        ))
-    }
-    // Keep standard range bindings as well as cached values, so Office refreshes
-    // an imported chart after the user changes cells outside syntra.
-    let mut offset = 0;
-    for source in &chart.series_sources {
-        let Some(start) = xml[offset..].find("<c:ser>").map(|i| i + offset) else {
-            break;
-        };
-        let Some(end) = xml[start..].find("</c:ser>").map(|i| i + start + 8) else {
-            break;
-        };
-        let mut series = xml[start..end].to_string();
-        let value_ref = reference(sheet, &source.value_start, &source.value_end);
-        // Last numeric literal is the Y/value cache (scatter X is earlier).
-        if let Some(begin) = series.rfind("<c:numLit>")
-            && let Some(close) = series[begin..].find("</c:numLit>").map(|i| i + begin)
-        {
-            series.replace_range(close..close + 11, "</c:numCache></c:numRef>");
-            series.replace_range(
-                begin..begin + 10,
-                &format!("<c:numRef><c:f>{value_ref}</c:f><c:numCache>"),
-            );
-        }
-        if let (Some(a), Some(b)) = (&source.label_start, &source.label_end) {
-            let range = reference(sheet, a, b);
-            if series.contains("<c:strLit>") {
-                series = series
-                    .replacen(
-                        "<c:strLit>",
-                        &format!("<c:strRef><c:f>{range}</c:f><c:strCache>"),
-                        1,
-                    )
-                    .replacen("</c:strLit>", "</c:strCache></c:strRef>", 1);
-            }
-        }
-        let length = series.len();
-        xml.replace_range(start..end, &series);
-        offset = start + length;
-    }
-    if xml.len() as u64 > crate::ooxml::MAX_PART_BYTES {
-        return Err("Native chart XML exceeds the Office part expansion budget".into());
-    }
-    Ok(xml)
+    crate::pptx::chart::chart_xml(
+        kind,
+        &resolved.data,
+        crate::pptx::chart::Source::Worksheet {
+            owner: Some(&sheet.name),
+            workbook,
+            bindings: &chart.sources(),
+            categories: &resolved.categories,
+        },
+    )
 }
 
 /// SpreadsheetML has no circular-reference error token. Keep the diagnostic
 /// in the native workbook and use a portable error for the worksheet cache.
-fn xlsx_error_value(error: &str) -> String {
-    if error == "Circular reference" {
-        "#VALUE!".into()
-    } else {
-        escape_xml(error)
+fn xlsx_error_value(error: &str) -> &str {
+    // Diagnostics such as parser messages cannot be written as SpreadsheetML error codes.
+    match error {
+        "#DIV/0!" | "#N/A" | "#NAME?" | "#NULL!" | "#NUM!" | "#REF!" | "#GETTING_DATA" => error,
+        _ => "#VALUE!",
     }
 }
 
@@ -1044,91 +1253,106 @@ fn escape_xml(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Parse a `.xlsx` byte vector into a [`Workbook`].
-pub fn xlsx_to_workbook(bytes: &[u8]) -> Result<Workbook, String> {
-    crate::ooxml::validate(bytes)?;
-    external_import::preflight_shared_strings(bytes)?;
-    let cursor = Cursor::new(bytes.to_vec());
-    let mut xlsx: Xlsx<_> = Xlsx::new(cursor).map_err(|e| e.to_string())?;
-    let sheet_names = xlsx.sheet_names().to_vec();
-    let mut merged_by_sheet: HashMap<String, Vec<calamine::Dimensions>> = HashMap::new();
-    for name in &sheet_names {
-        let regions = xlsx
-            .merge_cells_by_sheet_name(name)
-            .map_err(|e| e.to_string())?;
-        merged_by_sheet.insert(name.clone(), regions);
+pub fn xlsx_to_workbook(
+    bytes: &[u8],
+) -> Result<Workbook, syntra_doc_engine::diagnostic::Diagnostic> {
+    read_with_chart_references(bytes).map(|(book, _)| book)
+}
+
+pub(crate) fn read_with_chart_references(
+    bytes: &[u8],
+) -> Result<(Workbook, ChartReferences), syntra_doc_engine::diagnostic::Diagnostic> {
+    use syntra_doc_engine::diagnostic::{Category, Diagnostic};
+    let mut package = crate::ooxml::validate(bytes, crate::ExportFormat::Xlsx)?;
+    let (root, links) = package.read_main()?;
+    let crate::ooxml::Package {
+        mut archive,
+        main,
+        strict,
+        extended_properties,
+        ..
+    } = package;
+    let invalid =
+        |location: &str, msg: String| Diagnostic::new(Category::InvalidModel, &main, location, msg);
+    if root.name != "workbook" {
+        return Err(invalid("/", "Expected workbook root".into()));
     }
-
-    let title = sheet_names
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "Workbook".to_string());
-
+    let sheets = root
+        .child("sheets")
+        .map_or(&[][..], |s| s.children.as_slice());
+    if sheets.is_empty() {
+        return Err(Diagnostic::new(
+            Category::MissingSheet,
+            &main,
+            "sheets",
+            "Workbook contains no worksheets",
+        ));
+    }
     let mut wb = Workbook {
         id: uuid::Uuid::new_v4(),
-        title,
-        sheets: Vec::new(),
+        title: String::new(),
+        sheets: Vec::with_capacity(sheets.len()),
         named_ranges: Vec::new(),
         pivot_tables: Vec::new(),
         metadata: Default::default(),
     };
 
-    for name in &sheet_names {
-        let range = xlsx.worksheet_range(name).map_err(|e| e.to_string())?;
-        let formulas = xlsx.worksheet_formula(name).map_err(|e| e.to_string())?;
-        let mut sheet = Sheet::new(name.clone());
-        let start = range.start().unwrap_or((0, 0));
-        for (row, col, value) in range.cells() {
-            let abs_row = start.0 + row as u32;
-            let abs_col = start.1 + col as u32;
-            if let Some(cv) = data_to_cell_value(value) {
-                sheet.set_cell(abs_row, abs_col, cv);
+    wb.metadata.extended_properties = extended_properties;
+    if strict {
+        wb.metadata
+            .import_warnings
+            .push(crate::ooxml::STRICT_CONVERSION.into());
+    }
+    let mut paths = Vec::with_capacity(sheets.len());
+    let mut seen = std::collections::HashSet::new();
+    for entry in sheets {
+        let name = entry
+            .attr("name")
+            .filter(|_| entry.name == "sheet")
+            .ok_or_else(|| invalid("sheets", "Missing worksheet name".into()))?;
+        let mut sheet = Sheet::new(name.into());
+        sheet.visibility = match entry.attr("state").unwrap_or("visible") {
+            "visible" => SheetVisibility::Visible,
+            "hidden" => SheetVisibility::Hidden,
+            "veryHidden" => SheetVisibility::VeryHidden,
+            state => {
+                return Err(invalid(
+                    name,
+                    format!("Invalid worksheet visibility {state}"),
+                ));
             }
+        };
+        let path = entry
+            .attr("r:id")
+            .and_then(|id| links.get(id))
+            .filter(|r| !r.external && r.kind.ends_with("/worksheet") && seen.insert(&r.target))
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    Category::InvalidRelationship,
+                    &main,
+                    name,
+                    "Unresolved or duplicate worksheet relationship",
+                )
+            })?;
+        if archive.index_for_name(&path.target).is_none() {
+            return Err(Diagnostic::new(
+                Category::MissingPart,
+                &path.target,
+                name,
+                "Missing worksheet part",
+            ));
         }
-        let start = formulas.start().unwrap_or((0, 0));
-        for (row, col, formula) in formulas.cells() {
-            if !formula.is_empty() {
-                sheet.import_formula(
-                    start.0 + row as u32,
-                    start.1 + col as u32,
-                    format!("={}", formula.trim_start_matches('=')),
-                );
-            }
-        }
-        if let Some(regions) = merged_by_sheet.get(name) {
-            sheet.merged_cells = regions
-                .iter()
-                .map(|dimensions| MergedRange {
-                    start: CellRef::new(dimensions.start.0, dimensions.start.1),
-                    end: CellRef::new(dimensions.end.0, dimensions.end.1),
-                })
-                .collect();
-        }
+        paths.push(path.target.as_str());
         wb.sheets.push(sheet);
     }
-
-    if wb.sheets.is_empty() {
-        wb.sheets.push(Sheet::new("Sheet1".to_string()));
-    }
-
-    wb.validate_sheet_names()?;
-    external_import::enrich(bytes, &mut wb)?;
-    wb.metadata.xlsx_import_revision = 2;
-    crate::ooxml_import::model_budget(&wb)?;
-    Ok(wb)
-}
-
-fn data_to_cell_value(data: &Data) -> Option<CellValue> {
-    match data {
-        Data::Empty => None,
-        Data::String(s) => Some(CellValue::Text(s.clone())),
-        Data::Float(f) => Some(CellValue::Number(*f)),
-        Data::Int(i) => Some(CellValue::Number(*i as f64)),
-        Data::Bool(b) => Some(CellValue::Boolean(*b)),
-        Data::DateTime(dt) => Some(CellValue::Number(dt.as_f64())),
-        Data::DateTimeIso(s) => Some(CellValue::Date(s.clone())),
-        Data::DurationIso(s) => Some(CellValue::Text(s.clone())),
-        Data::Error(e) => Some(CellValue::Error(e.to_string())),
-    }
+    let first_visible = wb.validate_sheets().map_err(|msg| invalid("sheets", msg))?;
+    wb.title = wb.sheets[first_visible].name.clone();
+    let strings = external_import::shared_strings(&mut archive, &main, &links)?;
+    let references = external_import::read(&mut archive, &root, &links, &paths, strings, &mut wb)
+        .map_err(|msg| invalid("sheets", msg))?;
+    crate::ooxml_import::model_budget(&wb)
+        .map_err(|msg| Diagnostic::new(Category::ResourceLimit, &main, "workbook", msg))?;
+    Ok((wb, references))
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,7 +1457,6 @@ mod tests {
             "_rels/.rels",
             "xl/workbook.xml",
             "xl/_rels/workbook.xml.rels",
-            "xl/styles.xml",
             "xl/sharedStrings.xml",
             "xl/worksheets/sheet1.xml",
         ];
@@ -1398,20 +1621,20 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             title: "Values".into(),
             chart_type: SheetChartType::Bar,
-            data_start: CellRef::new(0, 0),
-            data_end: CellRef::new(9, 0),
+            source: syntra_doc_engine::calc::ChartSource::Selection {
+                start: CellRef::new(0, 0),
+                end: CellRef::new(9, 0),
+            },
             anchor_start: CellRef::new(1, 3),
             anchor_end: CellRef::new(12, 10),
             cached_data: None,
-            series_sources: Vec::new(),
         });
-        wb.named_ranges.push(NamedRange {
-            name: "Values".into(),
+        wb.named_ranges.push(NamedRange::rectangle(
+            "Values",
             sheet_id,
-            start: CellRef::new(0, 0),
-            end: CellRef::new(9, 0),
-            invalid_reference: false,
-        });
+            CellRef::new(0, 0),
+            CellRef::new(9, 0),
+        ));
 
         let bytes = workbook_to_xlsx(&wb).unwrap();
         let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();

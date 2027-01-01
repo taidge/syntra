@@ -13,6 +13,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
+use syntra_core::types::DocumentType;
 
 // Editor links and menu actions perform full navigations. The same native
 // confirmation protects those actions, reload, Back, and closing a tab.
@@ -138,6 +139,11 @@ impl EditorSession {
         session.reload();
         session.connect();
         session
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn saved_writer_version(&self) -> i32 {
+        let version = self.version.get();
+        if self.dirty.get() { 0 } else { version }
     }
     pub fn token(&self) -> String {
         self.auth.get().token.unwrap_or_default()
@@ -330,6 +336,15 @@ impl EditorSession {
                     .pointer("/professional/revisions")
                     .and_then(Value::as_array)
                     .is_none_or(Vec::is_empty)
+                // Endpoints must be rebased by track_text_changes even
+                // with revision tracking off. Unrelated runs can coalesce.
+                && ["bookmarks", "comments"].iter().all(|&key| {
+                    value["professional"][key].as_array().is_none_or(|ranges| {
+                        ranges.iter().all(|range| {
+                            range["start"]["block_id"] != id && range["end"]["block_id"] != id
+                        })
+                    })
+                })
         });
         if !allowed {
             return false;
@@ -528,8 +543,7 @@ impl EditorSession {
 }
 pub(super) fn editor_header(
     session: &EditorSession,
-    kind: &'static str,
-    formats: &'static [&'static str],
+    kind: DocumentType,
     commands: Rc<dyn Fn(&str)>,
 ) -> impl Widget {
     let undo = session.clone();
@@ -555,17 +569,17 @@ pub(super) fn editor_header(
             }
         });
         col()
-            .class(format!(
-                "editor-header editor-header-{}",
-                kind.to_lowercase()
-            ))
+            .class(format!("editor-header editor-header-{}", kind.as_str()))
             .fill((
                 crate::components::navbar::Navbar(scope.clone(), session.auth),
                 row().class("doc-title-bar editor-topbar").fill((
                     link().target("/dashboard").class("editor-back").label("←"),
-                    text()
-                        .class("document-type-badge")
-                        .content(kind.to_string()),
+                    text().class("document-type-badge").content(match kind {
+                        DocumentType::Writer => "Writer",
+                        DocumentType::Slides => "Slides",
+                        DocumentType::Whiteboard => "Whiteboard",
+                        DocumentType::Calc => "Calc",
+                    }),
                     text()
                         .class("doc-title-input editor-title")
                         .content(session.name),
@@ -582,7 +596,7 @@ pub(super) fn editor_header(
                                 .join(", ")
                         })),
                     )),
-                    when(kind == "Slides", move || {
+                    when(kind == DocumentType::Slides, move || {
                         let present = present.clone();
                         sapid::button()
                             .theme(crate::components::ui::theme())
@@ -592,7 +606,7 @@ pub(super) fn editor_header(
                     }),
                 )),
                 row().class("editor-commandbar").fill((
-                    editor_menus(&session, kind, formats, commands.clone()),
+                    editor_menus(&session, kind, commands.clone()),
                     row().class("editor-history-actions").fill((
                         sapid::button()
                             .theme(crate::components::ui::theme())
@@ -664,8 +678,7 @@ pub(super) fn editor_header(
 
 fn editor_menus(
     session: &EditorSession,
-    kind: &'static str,
-    formats: &'static [&'static str],
+    kind: DocumentType,
     commands: Rc<dyn Fn(&str)>,
 ) -> impl Widget {
     let save = session.clone();
@@ -679,7 +692,7 @@ fn editor_menus(
     };
     let unavailable = |key: &str, label: &str| sapid::menu_item(key).label(label).enabled(false);
     let mut exports = sapid::menu_submenu("exports").label("Export");
-    for format in formats {
+    for format in kind.exports().server {
         let session = session.clone();
         let format = *format;
         exports = exports.item(
@@ -735,8 +748,11 @@ fn editor_menus(
         .item(unavailable("cut", "Cut"))
         .item(unavailable("copy", "Copy"))
         .item(unavailable("paste", "Paste"))
-        .item(action("find", &crate::i18n::t("find.menu"), "find").enabled(kind == "Writer"));
-    let edit = if kind == "Slides" {
+        .item(
+            action("find", &crate::i18n::t("find.menu"), "find")
+                .enabled(kind == DocumentType::Writer),
+        );
+    let edit = if kind == DocumentType::Slides {
         edit.separator("slide-actions")
             .item(action(
                 "duplicate-slide",
@@ -751,10 +767,13 @@ fn editor_menus(
     };
     let view_menu = sapid::menubar_menu("view")
         .label(crate::i18n::t("menubar.view"))
-        .item(action("sidebar", "Toggle sidebar", "toggle-sidebar").enabled(kind == "Writer"))
-        .item(action("zoom-in", "Zoom in", "zoom-in").enabled(kind == "Whiteboard"))
-        .item(action("zoom-out", "Zoom out", "zoom-out").enabled(kind == "Whiteboard"))
-        .item(action("present", "Present / exit", "present").enabled(kind == "Slides"))
+        .item(
+            action("sidebar", "Toggle sidebar", "toggle-sidebar")
+                .enabled(kind == DocumentType::Writer),
+        )
+        .item(action("zoom-in", "Zoom in", "zoom-in").enabled(kind == DocumentType::Whiteboard))
+        .item(action("zoom-out", "Zoom out", "zoom-out").enabled(kind == DocumentType::Whiteboard))
+        .item(action("present", "Present / exit", "present").enabled(kind == DocumentType::Slides))
         .item(
             sapid::menu_item("theme")
                 .label("Toggle dark mode")
@@ -771,7 +790,7 @@ fn editor_menus(
                 }),
         );
     let insert = match kind {
-        "Writer" => sapid::menubar_menu("insert")
+        DocumentType::Writer => sapid::menubar_menu("insert")
             .label(crate::i18n::t("menubar.insert"))
             .items([
                 action("image", "Image…", "insert-image"),
@@ -782,7 +801,7 @@ fn editor_menus(
                 action("page-break", "Page break", "insert-page-break"),
                 action("insert-controls", "More insert options…", "insert-controls"),
             ]),
-        "Slides" => sapid::menubar_menu("insert")
+        DocumentType::Slides => sapid::menubar_menu("insert")
             .label(crate::i18n::t("menubar.insert"))
             .items([
                 action("new-slide", "New slide", "new-slide"),
@@ -797,7 +816,7 @@ fn editor_menus(
                 action("text", "Text", "tool-text"),
             ]),
     };
-    let format = if kind == "Writer" {
+    let format = if kind == DocumentType::Writer {
         sapid::menubar_menu("format")
             .label(crate::i18n::t("menubar.format"))
             .items([
@@ -813,7 +832,7 @@ fn editor_menus(
             .item(action(
                 "properties",
                 "Properties…",
-                if kind == "Slides" {
+                if kind == DocumentType::Slides {
                     "properties"
                 } else {
                     "objects"
@@ -824,9 +843,13 @@ fn editor_menus(
         .label(crate::i18n::t("menubar.tools"))
         .item(action("comments", "Comments", "comments"))
         .item(action("versions", "Version history", "versions"))
-        .item(action("tracking", "Toggle track changes", "tracking").enabled(kind == "Writer"))
         .item(
-            action("settings", "Page & document settings…", "settings").enabled(kind == "Writer"),
+            action("tracking", "Toggle track changes", "tracking")
+                .enabled(kind == DocumentType::Writer),
+        )
+        .item(
+            action("settings", "Page & document settings…", "settings")
+                .enabled(kind == DocumentType::Writer),
         );
     let help = sapid::menubar_menu("help")
         .label(crate::i18n::t("menubar.help"))
@@ -835,7 +858,7 @@ fn editor_menus(
                 .label("Syntra Office on GitHub")
                 .on_activate(|| crate::components::ui::go("https://github.com/taidge/syntra")),
         );
-    sapid::menubar(format!("{}-document-menu", kind.to_lowercase()))
+    sapid::menubar(format!("{}-document-menu", kind.as_str()))
         .name("Document menu")
         .theme(crate::components::ui::theme())
         .class("menubar syntra-menubar")
@@ -851,14 +874,28 @@ pub(super) fn diagram_objects(
     width: f64,
     height: f64,
 ) -> impl Widget {
+    fn direct_bitmap(value: &Value) -> bool {
+        value["type"] == "Image"
+            && syntra_doc_engine::slides::Flip::from_element(value).is_none()
+            && value["crop"].is_null()
+            && value["alpha_modifiers"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && value["rotation"].as_f64().unwrap_or(0.) == 0.
+    }
     let items: Vary<Vec<(String, Value)>> = items.into();
     each(items)
-        .key(|item| format!("{}:{}", item.0, item.1["type"].as_str().unwrap_or_default()))
+        .key(|item| {
+            format!(
+                "{}:{}:{}",
+                item.0,
+                item.1["type"].as_str().unwrap_or_default(),
+                direct_bitmap(&item.1)
+            )
+        })
         .children(move |item_row| {
             let item = item_row.value;
-            let external = item.get().1["type"] == "Image"
-                && item.get().1["crop"].is_null()
-                && item.get().1["rotation"].as_f64().unwrap_or(0.0) == 0.0;
+            let external = direct_bitmap(&item.get().1);
             image()
                 .class(if external {
                     "diagram-object diagram-image"
@@ -983,6 +1020,17 @@ mod snapshot_regressions {
                 text: text.to_owned(),
                 timestamp,
             };
+            for key in ["bookmarks", "comments"] {
+                for edge in ["start", "end"] {
+                    session.content.revise(|value| {
+                        value["professional"][key] = json!([{(edge):{"block_id":"a","offset":1}}]);
+                    });
+                    assert!(!session.edit_writer_run(patch("Hit", 1.)));
+                    assert_eq!(session.content.get()["body"][0]["runs"][0]["text"], "Hi");
+                    assert!(session.undo.borrow().entries.is_empty());
+                    session.content.revise(|value| *value = initial.clone());
+                }
+            }
             assert!(session.edit_writer_run(patch("Hit", 1.)));
             assert!(session.edit_writer_run(patch("Hits", 100.)));
             assert_eq!(session.writer_generation.get(), generation);

@@ -7,7 +7,7 @@ use salvo::prelude::*;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use syntra_server::error::AppError;
-use syntra_server::handlers::{documents, files, upload};
+use syntra_server::handlers::{convert, documents, files, upload};
 use syntra_server::middleware::auth::jwt_auth_middleware;
 use syntra_server::state::AppState;
 use tokio::sync::Notify;
@@ -81,6 +81,7 @@ async fn authenticated_get_post_put_handlers_return_503_when_real_admission_is_f
                 .get(documents::get_document)
                 .put(documents::update_document),
         )
+        .push(Router::with_path("api/v1/convert").post(convert::create_conversion))
         .push(Router::with_path("api/v1/files").get(files::list_files))
         .push(Router::with_path("api/v1/files/{id}").get(files::get_file))
         .push(Router::with_path("api/v1/upload/sessions").post(upload::create_upload_session));
@@ -110,6 +111,11 @@ async fn authenticated_get_post_put_handlers_return_503_when_real_admission_is_f
             reqwest::Method::POST,
             "/api/v1/documents".into(),
             json!({"name":"blocked","document_type":"writer"}),
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/v1/convert".into(),
+            json!({"file_id":file,"target_format":"html"}),
         ),
         (
             reqwest::Method::POST,
@@ -161,6 +167,68 @@ async fn authenticated_get_post_put_handlers_return_503_when_real_admission_is_f
 }
 
 #[tokio::test]
+async fn simultaneous_signups_commit_one_account_and_one_session_per_identity() {
+    use diesel::RunQueryDsl;
+    let server = TestServer::new().await;
+    let register = |name: &str, email: &str| {
+        server
+            .client
+            .post(server.url("/api/v1/auth/register"))
+            .json(&json!({"username":name, "email":email, "password":"Password123!"}))
+            .send()
+    };
+    for (name, email, other_name, other_email) in [
+        ("same", "first@test.invalid", "same", "second@test.invalid"),
+        ("alice", "same@test.invalid", "bob", "same@test.invalid"),
+    ] {
+        let (a, b) = tokio::join!(register(name, email), register(other_name, other_email));
+        let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+        statuses.sort();
+        assert_eq!(statuses, [201, 409]);
+    }
+    server
+        .db
+        .run(|conn| {
+            use diesel::QueryDsl;
+            use syntra_server::database::schema::{sessions, users};
+            assert_eq!(users::table.count().get_result::<i64>(conn)?, 2);
+            assert_eq!(sessions::table.count().get_result::<i64>(conn)?, 2);
+            Ok::<_, AppError>(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_session_insert_failure_rolls_back_signup_without_masking_the_error() {
+    use diesel::RunQueryDsl;
+    let server = TestServer::new().await;
+    server
+        .db
+        .run(|conn| {
+            diesel::sql_query(
+                "CREATE TRIGGER reject_session BEFORE INSERT ON sessions
+              BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+            )
+            .execute(conn)
+        })
+        .await
+        .unwrap();
+    let register = || {
+        server.client.post(server.url("/api/v1/auth/register"))
+            .json(&json!({"username":"retry", "email":"retry@test.invalid", "password":"Password123!"}))
+            .send()
+    };
+    assert_eq!(register().await.unwrap().status(), 500);
+    server
+        .db
+        .run(|conn| diesel::sql_query("DROP TRIGGER reject_session").execute(conn))
+        .await
+        .unwrap();
+    assert_eq!(register().await.unwrap().status(), 201);
+}
+
+#[tokio::test]
 async fn a_real_sqlite_write_lock_is_503_but_a_real_sql_error_stays_500() {
     use diesel::{Connection, RunQueryDsl};
     let server = TestServer::new().await;
@@ -175,21 +243,29 @@ async fn a_real_sqlite_write_lock_is_503_but_a_real_sql_error_stays_500() {
     diesel::sql_query("BEGIN IMMEDIATE")
         .execute(&mut external)
         .unwrap();
-    for request in [
+    let upload = || {
         server
             .client
             .post(server.url("/api/v1/upload/sessions"))
-            .json(&json!({"file_name":"locked.txt","total_size":4})),
+            .json(&json!({"file_name":"locked.txt","total_size":4}))
+    };
+    let register = || {
+        server.client.post(server.url("/api/v1/auth/register"))
+        .json(&json!({"username":"write_lock", "email":"write_lock@test.invalid", "password":"Password123!"}))
+    };
+    for request in [
+        register(),
+        upload().bearer_auth(&jwt),
         server
             .client
             .put(server.url(&format!("/api/v1/documents/{document}")))
+            .bearer_auth(&jwt)
             .json(&json!({"content":created["data"]["content"],"expected_version":1})),
     ] {
-        let response =
-            tokio::time::timeout(Duration::from_secs(20), request.bearer_auth(&jwt).send())
-                .await
-                .unwrap()
-                .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(20), request.send())
+            .await
+            .unwrap()
+            .unwrap();
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert_eq!(status, 503, "{body}");
@@ -205,6 +281,26 @@ async fn a_real_sqlite_write_lock_is_503_but_a_real_sql_error_stays_500() {
     diesel::sql_query("ROLLBACK")
         .execute(&mut external)
         .unwrap();
+    // The rejected write must not consume the username or create a partial account.
+    assert_eq!(register().send().await.unwrap().status(), 201);
+    assert_eq!(register().send().await.unwrap().status(), 409);
+    diesel::sql_query(
+        "CREATE TRIGGER reject_upload BEFORE INSERT ON upload_sessions
+                       BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+    )
+    .execute(&mut external)
+    .unwrap();
+    let rejected = upload().bearer_auth(&jwt).send().await.unwrap();
+    let status = rejected.status();
+    let body: Value = rejected.json().await.unwrap();
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["error"]["code"], 500, "{body}");
+    diesel::sql_query("DROP TRIGGER reject_upload")
+        .execute(&mut external)
+        .unwrap();
+    let retry = upload().bearer_auth(&jwt).send().await.unwrap();
+    assert_eq!(retry.status(), 201);
+
     let error = server
         .db
         .run(|conn| {

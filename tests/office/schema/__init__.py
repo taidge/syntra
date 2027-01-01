@@ -1,0 +1,1 @@
+"""Standard Office package validation."""

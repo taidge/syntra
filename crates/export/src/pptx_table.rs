@@ -4,11 +4,9 @@ use super::*;
 /// callers can construct sparse grids much larger than the JSON byte budget.
 pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
     const MAX_GRID: usize = 100_000;
-    const MAX_WORK: usize = 5_000_000;
     const MAX_XML: usize = 48 * 1024 * 1024;
     struct Budget {
         grid: usize,
-        work: usize,
         xml: usize,
         nodes: usize,
     }
@@ -18,11 +16,6 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
             .filter(|n| *n <= limit)
             .ok_or_else(|| message.to_string())?;
         Ok(())
-    }
-    fn rgb(value: &str) -> bool {
-        value.len() == 7
-            && value.starts_with('#')
-            && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
     }
     fn visit(elements: &[SlideElement], depth: usize, budget: &mut Budget) -> Result<(), String> {
         if depth > 64 {
@@ -36,7 +29,19 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
         )?;
         for element in elements {
             match element {
-                SlideElement::Group(group) => visit(&group.elements, depth + 1, budget)?,
+                SlideElement::TextBox(tb) => tb.validate_text_sources()?,
+                SlideElement::Group(group) => {
+                    if let Some(transform) = group.transform {
+                        transform.validate()?;
+                    }
+                    visit(&group.elements, depth + 1, budget)?;
+                }
+                SlideElement::Video(video) => {
+                    syntra_doc_engine::slides::check_alpha_steps(&video.alpha_modifiers)?
+                }
+                SlideElement::Image(image) => {
+                    syntra_doc_engine::slides::check_alpha_steps(&image.alpha_modifiers)?
+                }
                 SlideElement::Table(table) => {
                     let columns = table.column_widths.len();
                     let rows = table.row_heights.len();
@@ -52,15 +57,6 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
                         MAX_GRID,
                         "Native table grid budget exceeded",
                     )?;
-                    let work = grid
-                        .checked_mul(table.cells.len().max(1))
-                        .ok_or("Native table dense-work budget exceeded")?;
-                    add(
-                        &mut budget.work,
-                        work,
-                        MAX_WORK,
-                        "Native table dense-work budget exceeded",
-                    )?;
                     // Each expanded cell emits bounded geometry, margins and
                     // border markup. Text/font strings occur at owner cells.
                     add(
@@ -70,7 +66,9 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
                         MAX_XML,
                         "Native table XML expansion budget exceeded",
                     )?;
-                    table.validate_grid()?;
+                    if table.cells.len() > syntra_doc_engine::slides::MAX_TABLE_CELLS {
+                        return Err("Native table cell budget exceeded".into());
+                    }
                     for cell in &table.cells {
                         let l = &cell.text_layout;
                         if [l.inset_left, l.inset_right, l.inset_top, l.inset_bottom]
@@ -81,8 +79,8 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
                                 "Native table cell margins must be finite and nonnegative".into()
                             );
                         }
-                        if cell.background_color.as_deref().is_some_and(|s| !rgb(s)) {
-                            return Err("Native table cell fill requires an RGB color".into());
+                        if cell.background_color.as_ref().is_some_and(|s| !s.valid()) {
+                            return Err("Invalid table cell fill color".into());
                         }
                         for border in [
                             &cell.borders.top,
@@ -93,7 +91,7 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
                         .into_iter()
                         .flatten()
                         {
-                            if !rgb(&border.color)
+                            if !border.color.valid()
                                 || !border.width.is_finite()
                                 || border.width < 0.
                                 || border.width > 1000.
@@ -143,12 +141,14 @@ pub(super) fn validate_tables(pres: &Presentation) -> Result<(), String> {
     }
     let mut budget = Budget {
         grid: 0,
-        work: 0,
         xml: 0,
         nodes: 0,
     };
-    for slide in &pres.slides {
-        visit(&slide.elements, 0, &mut budget)?;
+    for tree in pres
+        .template_trees()
+        .chain(pres.slides.iter().map(|s| s.elements.as_slice()))
+    {
+        visit(tree, 0, &mut budget)?;
     }
     Ok(())
 }
@@ -158,24 +158,50 @@ pub(super) fn text_body_to_xml(
     layout: Option<&SlideTextLayout>,
     padding: f32,
     tag: &str,
+    styles: Option<(Option<&syntra_doc_engine::slides::Placeholder>, &TextLevels)>,
     resources: &SlideResources,
     xml: &mut String,
 ) {
-    let inset = |name: fn(&SlideTextLayout) -> f32| {
-        (layout.map(name).unwrap_or(padding).max(0.) * 9525.) as i64
-    };
+    let inset =
+        |name: fn(&SlideTextLayout) -> f32| emu(layout.map(name).unwrap_or(padding).max(0.));
     let anchor = match layout.map(|l| l.vertical_alignment.as_str()) {
         Some("center") => "ctr",
         Some("bottom") => "b",
         _ => "t",
     };
-    xml.push_str(&format!("<{tag}><a:bodyPr wrap=\"{}\" anchor=\"{anchor}\" lIns=\"{}\" rIns=\"{}\" tIns=\"{}\" bIns=\"{}\"/><a:lstStyle/>",if layout.is_some_and(|l|!l.wrap){"none"}else{"square"},inset(|l|l.inset_left),inset(|l|l.inset_right),inset(|l|l.inset_top),inset(|l|l.inset_bottom)));
+    use syntra_doc_engine::slides::VerticalOverflow;
+    let vertical = match layout.map(|l| l.vertical_overflow).unwrap_or_default() {
+        VerticalOverflow::Clip => "clip",
+        VerticalOverflow::Ellipsis => "ellipsis",
+        VerticalOverflow::Overflow => "overflow",
+    };
+    let horizontal = if layout.is_some_and(|l| l.clip_horizontal) {
+        "clip"
+    } else {
+        "overflow"
+    };
+    let wrap = if layout.is_some_and(|l| !l.wrap) {
+        "none"
+    } else {
+        "square"
+    };
+    xml.push_str(&format!(r#"<{tag}><a:bodyPr wrap="{wrap}" anchor="{anchor}" horzOverflow="{horizontal}" vertOverflow="{vertical}" lIns="{}" rIns="{}" tIns="{}" bIns="{}"/>"#,inset(|l|l.inset_left),inset(|l|l.inset_right),inset(|l|l.inset_top),inset(|l|l.inset_bottom)));
+    xml.push_str(&levels_xml(styles.map(|(_, levels)| levels), "a:lstStyle"));
     let mut opened = false;
     let mut index = None;
     for run in runs {
         if run.paragraph_break {
             continue;
         }
+        let source = styles.and_then(|(slot, levels)| {
+            let cascade = resources.cascade?;
+            let cascade = if tag == "a:txBody" {
+                cascade.local_only()
+            } else {
+                cascade
+            };
+            cascade.source_for(slot, levels, run)
+        });
         let current = run.paragraph.as_ref().map(|p| p.index);
         if !opened || (current.is_some() && current != index) {
             if opened {
@@ -183,37 +209,28 @@ pub(super) fn text_body_to_xml(
             }
             xml.push_str("<a:p>");
             opened = true;
-            if let Some(p) = &run.paragraph {
-                let alignment = match p.alignment.as_str() {
-                    "center" => "ctr",
-                    "right" => "r",
-                    "justify" => "just",
-                    _ => "l",
-                };
-                xml.push_str(&format!("<a:pPr algn=\"{alignment}\">"));
-                if let Some(points) = p.line_height_points {
-                    xml.push_str(&format!(
-                        "<a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc>",
-                        (points * 100.) as i64
-                    ));
-                } else if let Some(factor) = p.line_height {
-                    xml.push_str(&format!(
-                        "<a:lnSpc><a:spcPct val=\"{}\"/></a:lnSpc>",
-                        (factor * 100000.).round() as i64
-                    ));
-                }
-                for (tag, points) in [
-                    ("spcBef", p.space_before_points),
-                    ("spcAft", p.space_after_points),
-                ] {
-                    if let Some(v) = points {
-                        xml.push_str(&format!(
-                            "<a:{tag}><a:spcPts val=\"{}\"/></a:{tag}>",
-                            (v * 100.) as i64
-                        ));
-                    }
-                }
-                xml.push_str("</a:pPr>");
+            if let Some(source) = source.as_deref() {
+                paragraph_xml(
+                    xml,
+                    "pPr",
+                    Some(source.level),
+                    source.paragraph.as_deref().unwrap_or(&TextStyle::default()),
+                );
+            } else if let Some(p) = &run.paragraph {
+                paragraph_xml(
+                    xml,
+                    "pPr",
+                    None,
+                    &TextStyle {
+                        alignment: Some(p.alignment.clone()),
+                        rtl: Some(p.rtl),
+                        line_height: p.line_height,
+                        line_height_points: p.line_height_points,
+                        space_before_points: p.space_before_points,
+                        space_after_points: p.space_after_points,
+                        ..Default::default()
+                    },
+                );
             }
         }
         index = current;
@@ -222,9 +239,7 @@ pub(super) fn text_body_to_xml(
                 xml.push_str("<a:br/>");
             }
             if !part.is_empty() {
-                let mut value = run.clone();
-                value.text = part.into();
-                run_to_xml(&value, resources, xml);
+                run_to_xml(run, part, source.as_deref(), resources, xml);
             }
         }
     }
@@ -236,59 +251,94 @@ pub(super) fn text_body_to_xml(
 
 fn table_borders_to_xml(borders: &TableCellBorders, xml: &mut String) {
     for (tag, border) in [
-        ("lnT", &borders.top),
-        ("lnR", &borders.right),
-        ("lnB", &borders.bottom),
         ("lnL", &borders.left),
+        ("lnR", &borders.right),
+        ("lnT", &borders.top),
+        ("lnB", &borders.bottom),
     ] {
         if let Some(b) = border {
-            xml.push_str(&format!("<a:{tag} w=\"{}\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:prstDash val=\"solid\"/></a:{tag}>",(b.width.max(0.)*9525.) as i64,escape_xml(b.color.trim_start_matches('#'))));
+            xml.push_str(&format!(
+                "<a:{tag} w=\"{}\">{}<a:prstDash val=\"solid\"/></a:{tag}>",
+                emu(b.width.max(0.)),
+                solid_fill_xml(&b.color)
+            ));
         } else {
             xml.push_str(&format!("<a:{tag}><a:noFill/></a:{tag}>"));
         }
     }
 }
+/// DrawingML declares the column span on the left edge of each row of
+/// the rectangle, and the row span on the top edge of each column.
+#[derive(PartialEq)]
+pub(super) struct Merge {
+    pub(super) rows: usize,
+    pub(super) columns: usize,
+    pub(super) horizontal: bool,
+    pub(super) vertical: bool,
+}
+
+impl Merge {
+    pub(super) fn at(
+        cell: &syntra_doc_engine::slides::SlideTableCell,
+        row: usize,
+        column: usize,
+    ) -> Self {
+        Self {
+            rows: if row == cell.row { cell.row_span } else { 1 },
+            columns: if column == cell.column {
+                cell.column_span
+            } else {
+                1
+            },
+            horizontal: column > cell.column,
+            vertical: row > cell.row,
+        }
+    }
+
+    fn start_cell(&self, xml: &mut String) {
+        use std::fmt::Write;
+        xml.push_str("<a:tc");
+        if self.columns > 1 {
+            write!(xml, r#" gridSpan="{}""#, self.columns).unwrap();
+        }
+        if self.rows > 1 {
+            write!(xml, r#" rowSpan="{}""#, self.rows).unwrap();
+        }
+        if self.horizontal {
+            xml.push_str(r#" hMerge="1""#);
+        }
+        if self.vertical {
+            xml.push_str(r#" vMerge="1""#);
+        }
+        xml.push('>');
+    }
+}
+
 pub(super) fn table_to_xml(
     table: &SlideTable,
     sp_id: u32,
     resources: &SlideResources,
     xml: &mut String,
-) {
-    xml.push_str(&format!("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{sp_id}\" name=\"Table {sp_id}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm rot=\"{}\"><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid>",(table.rotation*60000.) as i64,(table.x*9525.) as i64,(table.y*9525.) as i64,(table.width*9525.) as i64,(table.height*9525.) as i64));
+) -> Result<(), String> {
+    let owners = table.grid_owners()?;
+    xml.push_str(&format!("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{sp_id}\" name=\"Table {sp_id}\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm rot=\"{}\"><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid>",(table.rotation*60000.) as i64,emu(table.x),emu(table.y),emu(table.width),emu(table.height)));
     for width in &table.column_widths {
-        xml.push_str(&format!("<a:gridCol w=\"{}\"/>", (*width * 9525.) as i64));
+        xml.push_str(&format!("<a:gridCol w=\"{}\"/>", emu(*width)));
     }
     xml.push_str("</a:tblGrid>");
     for (row, height) in table.row_heights.iter().enumerate() {
-        xml.push_str(&format!("<a:tr h=\"{}\">", (*height * 9525.) as i64));
+        xml.push_str(&format!("<a:tr h=\"{}\">", emu(*height)));
         for column in 0..table.column_widths.len() {
-            let owner = table.cells.iter().find(|c| {
-                row >= c.row
-                    && row < c.row.saturating_add(c.row_span.max(1))
-                    && column >= c.column
-                    && column < c.column.saturating_add(c.column_span.max(1))
-            });
-            if let Some(cell) = owner {
-                let anchor = row == cell.row && column == cell.column;
-                let attrs = if anchor {
-                    format!(
-                        " gridSpan=\"{}\" rowSpan=\"{}\"",
-                        cell.column_span.max(1),
-                        cell.row_span.max(1)
-                    )
-                } else {
-                    format!(
-                        " hMerge=\"{}\" vMerge=\"{}\"",
-                        u8::from(column > cell.column),
-                        u8::from(row > cell.row)
-                    )
-                };
-                xml.push_str(&format!("<a:tc{attrs}>"));
+            if let Some(cell) = owners[row * table.column_widths.len() + column] {
+                let merge = Merge::at(cell, row, column);
+                merge.start_cell(xml);
+                let anchor = !merge.horizontal && !merge.vertical;
                 text_body_to_xml(
                     if anchor { &cell.content } else { &[] },
                     Some(&cell.text_layout),
                     0.,
                     "a:txBody",
+                    Some((None, &cell.text_levels)),
                     resources,
                     xml,
                 );
@@ -300,17 +350,14 @@ pub(super) fn table_to_xml(
                 };
                 xml.push_str(&format!(
                     "<a:tcPr anchor=\"{anchor}\" marL=\"{}\" marR=\"{}\" marT=\"{}\" marB=\"{}\">",
-                    (l.inset_left * 9525.) as i64,
-                    (l.inset_right * 9525.) as i64,
-                    (l.inset_top * 9525.) as i64,
-                    (l.inset_bottom * 9525.) as i64
+                    emu(l.inset_left),
+                    emu(l.inset_right),
+                    emu(l.inset_top),
+                    emu(l.inset_bottom)
                 ));
                 table_borders_to_xml(&cell.borders, xml);
                 if let Some(fill) = &cell.background_color {
-                    xml.push_str(&format!(
-                        "<a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill>",
-                        escape_xml(fill.trim_start_matches('#'))
-                    ));
+                    xml.push_str(&solid_fill_xml(fill));
                 }
                 xml.push_str("</a:tcPr></a:tc>");
             } else {
@@ -322,4 +369,5 @@ pub(super) fn table_to_xml(
         xml.push_str("</a:tr>");
     }
     xml.push_str("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>");
+    Ok(())
 }

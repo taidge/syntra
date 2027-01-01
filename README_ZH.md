@@ -57,6 +57,7 @@
 
 - 基于 WebSocket 的实时协作编辑
 - 持久化版本快照与操作变换；冲突会保留本地修改并要求显式处理
+- Calc 出现冲突时，可用 **Download both versions** 保存包含共同基线、本地修改和服务器版本的 JSON 文件。在 Calc 中选择 **Import recovery**，再用 **Copy base**、**Copy local** 或 **Copy server** 创建独立文档。只有选中的工作簿会上传。点击 **Open recovered copy** 打开副本前，请先处理当前文档中未保存的编辑。
 - 实时光标显示——查看其他用户的编辑位置
 - 用户感知（谁在查看/编辑）
 - 评论和批注，支持 @提及
@@ -91,10 +92,12 @@
 | DOCX     | 导入/导出 | — | — | — |
 | XLSX     | — | 导入/导出 | — | — |
 | PPTX     | — | — | 元素导入/导出（部分能力） | — |
-| PNG      | —      | —    | —      | 导出       |
-| SVG      | —      | —    | —      | 导出       |
+| PNG      | —      | —    | —      | 浏览器导出 |
+| SVG      | —      | —    | —      | 浏览器导出 |
 
-Calc 的 CSV 按钮导出当前工作表。直接导出时可调用 `POST /api/v1/documents/{id}/export/csv?sheet_id={uuid}`，后台转换在 `POST /api/v1/convert` 的 JSON 中传入 `file_id`、`target_format: "csv"` 和 `sheet_id`。省略工作表 ID 时仅导出第一张表，下载响应带 `X-Syntra-Warning`，任务详情带 `warning`。指定的工作表不存在时导出失败。CSV 只包含重算后的显示值，保留公式和多表结构请用 XLSX。
+`GET /api/v1/capabilities` 在 `data.features.exports` 中按编辑器列出支持的导出扩展名。文档导出请求使用 `server` 列表，工具栏在本地执行的操作见 `browser` 列表。
+
+Calc 的 CSV 按钮导出当前工作表。直接导出时可调用 `POST /api/v1/documents/{id}/export/csv?sheet_id={uuid}`，后台转换在 `POST /api/v1/convert` 的 JSON 中传入 `file_id`、`target_format: "csv"` 和 `sheet_id`。省略工作表 ID 时仅导出第一张可见工作表，下载响应带 `X-Syntra-Warning`，任务详情带 `warning`。指定的工作表不存在时导出失败。CSV 只包含重算后的显示值，保留公式和多表结构请用 XLSX。
 
 ### PDF 支持
 
@@ -132,7 +135,7 @@ Calc 的 CSV 按钮导出当前工作表。直接导出时可调用 `POST /api/v
 |------|------|------|
 | 后端 | [Salvo](https://salvo.rs) | 高性能 Rust Web 框架 |
 | 前端 | [Glory](https://glory.rs) + [Sapid](https://github.com/sapid-ui/sapid) | Rust 语义控件与 WebAssembly 浏览器前端 |
-| 数据库 | Diesel + Horme + SQLite | 短时异步查询租约与事务 |
+| 数据库 | Diesel + diesel-async + SQLite | 短时异步查询租约与事务 |
 | 认证 | JWT + Argon2 | 无状态认证 + 安全哈希 |
 | 实时协作 | WebSocket + 持久化版本与条件提交 | 在线同步与显式冲突恢复 |
 | 搜索 | SQLite | 与事务一致的名称/正文搜索 |
@@ -150,6 +153,7 @@ syntra/
 │   ├── frontend/               # Glory + Sapid Web 前端
 │   ├── doc-engine/             # 文档模型（Writer、Calc、Slides、Whiteboard）
 │   ├── collab/                 # 实时协作引擎（CRDT/OT）
+│   ├── print/                  # 浏览器打印与 PDF 共用的布局
 │   └── export/                 # 导出/导入（HTML、Markdown、CSV 等）
 ├── config/                     # 配置文件（default.toml、production.toml）
 ├── static/                     # 静态资源
@@ -180,17 +184,23 @@ pwsh ./scripts/dev.ps1
 
 打开 `http://localhost:3000`，前端和 API 使用同一源。
 构建遵循调用者环境和 Cargo 正常配置，不改写 CARGO_HOME、target 或 TEMP/TMP。
-脚本在当前 workspace 运行 cargo metadata，使用返回的 target_directory 定位产物，前端资源默认在其中的 syntra-web 子目录。
+脚本在当前工作区运行 cargo metadata，使用返回的 `target_directory` 定位产物。前端调试版和发布版资源分别写入 `syntra-web` 和 `syntra-web-release` 子目录。运行 `node crates/frontend/web-manifest.mjs <前端目录>` 可按构建清单核对相对路径和 SHA-256 摘要。
 单独构建前端可运行 pwsh ./scripts/build-frontend.ps1，然后运行 pwsh ./scripts/dev.ps1 -SkipFrontendBuild。
 前端资源目录可用 -OutputDirectory 指定；这不改变编译缓存或临时目录。
 运行脚本前请安装与 Cargo.lock 相同版本的 wasm-bindgen-cli。打包会使用 Cargo 解析到的 Sapid 样式表。
 
 Office 导入导出使用标准 OOXML 部件，原生文档快照独立保存为 JSON。
+
+编辑 Strict DOCX、XLSX 或 PPTX 后会导出 Transitional 文件。Syntra 会保留公司、经理、模板名、演示格式和超链接基址，分享文件前请检查这些信息。对于带扩展属性的文件，导出时会根据当前内容生成工作表名称、幻灯片和备注数量。需要签名、原应用信息或其他统计值时，请保留原件。跨应用另存的差异见 [LibreOffice 读回对照](tests/office/README.md#strict-扩展属性)。
+
+上传 DOCX、XLSX 或 PPTX 后，检查 `data.document_id` 确认可编辑副本是否已创建。导入失败或上传[仅保留原件的格式](tests/office/README.md)时，可通过 `data.original_download_url` 下载原始字节。`data.diagnostics` 记录错误、近似和省略的位置。导出成功但有提示时，响应头 `X-Syntra-Diagnostics` 包含用 Base64 编码的 UTF-8 JSON 数组。
 外部 DOCX 可保留显式分页、表格底色/列宽/单元格边距/垂直对齐/横向及纵向合并、行内图片所在段落的对齐、页眉页脚文字及页码，以及分开的西文/中文字体。主题字体按文档主题语言解析并优先于显式备用名称，默认文字语言可在标准导出中保留。导入段落和列表的间距在编辑器及 PDF 中结合可用字体度量绘制，未知字体沿用既有布局。标准 DOCX 导出写入这些已支持属性，不依赖原生自定义部件。
 
 外部 PPTX 可读取真实页序和页面尺寸、继承的占位符坐标与母版/版式装饰、文本运行段样式和安全超链接，以及带坐标的形状、组合、嵌入图片及其裁剪/旋转、原生表格的合并/边框/底色/对齐、支持的图表数据及标题/图例/坐标轴/数据标签、备注、转场和基础动画时序。编辑器与 PDF 导出共用图表绘制，模型可表达的内容写入标准 Office 部件。嵌入视频的媒体与位置会保留供导出；编辑画布显示视频占位符，不完整播放 PowerPoint 动画时间线。复杂段落排版、自定义路径、镜像、SmartArt/OLE 和不支持的视觉效果可能被近似或省略；导入时会显示具体警告，并保留原件下载。
 
-外部 XLSX 可读取单元格样式与主题颜色、ISO 与序列日期、行列尺寸、冻结窗格、矩形命名范围、支持的数据验证/条件格式规则、带锚点的位图图片/图表和简单透视表。Calc 网格可显示常见 Office 数字格式（金额、百分比、日期、负数分节等）、换行、垂直对齐、完整边框与绘图覆盖层；PDF 打印使用相同的像素尺寸和绘图锚点。图表可从同一工作表的矩形范围刷新绑定，其余绑定保留缓存系列并告警。透视表支持一个行字段、一个值字段及求和/计数/平均值，并写入标准缓存和表定义部件；复杂或带筛选的透视表保留工作表中的缓存值并告警。标准透视表导出要求源数据前有表头行、目标数据前有标题行。自定义验证公式会保留供 Office 导出，但编辑器不执行这些验证公式。遇到不支持的矢量绘图/结构化表/筛选/隐藏状态/打印/单元格富文本功能时会提示警告。
+Calc 支持以 `SEQUENCE` 为根的动态数组和 `SUM(C2#)` 等溢出引用。修改锚点或前驱后重算，每轮全簿最多展开 100,000 格。遇到非空单元格或合并区域时显示 `#SPILL!`，清除障碍后自动恢复。XLSX 写入动态数组元数据及结果缓存，`#SPILL!` 和 `#CALC!` 在外部应用重算前缓存为 `#VALUE!`。其他动态数组函数尚不支持自动扩展。
+
+外部 XLSX 可读取单元格样式与主题颜色、ISO 与序列日期、行列尺寸、冻结窗格、矩形命名范围、支持的数据验证/条件格式规则、带锚点的位图图片/图表和简单透视表。Calc 网格可显示常见 Office 数字格式（金额、百分比、日期、负数分节等）、换行、垂直对齐、完整边框与绘图覆盖层；PDF 打印使用相同的像素尺寸和绘图锚点。图表可从同一工作表的矩形范围刷新绑定，其余绑定保留缓存系列并告警。透视表支持一个行字段、一个值字段、求和、计数、平均值和多个单选或多选的报表筛选字段。在汇总表中使用 Tools → Data tools → Refresh pivot 刷新，或在数据表选中含表头和新增行的完整源区域，一次刷新关联报表。不支持的多轴透视和计算筛选会保留工作表缓存值并告警。标准透视表导出要求源数据前有表头行、目标数据前有标题行。Calc 在写入前用候选值计算自定义验证公式，支持相对、绝对和跨表引用。公式计算出错会阻止整批写入。遇到不支持的矢量绘图/结构化表/筛选/隐藏状态/打印/单元格富文本功能时会提示警告。
 
 外部媒体不会自动加载。嵌入媒体在 base64 编码前限制为每项 2 MiB、每份导入演示文稿合计 8 MiB；文档 JSON 上限为 20 MiB。ZIP/XML 展开、图表点展开和数值几何也有明确预算。超出当前支持范围的内容仍保留在上传原件中。
 保存与版本恢复必须携带 expected_version；冲突返回 409。分块上传必须携带从 1 开始的 chunk_index。
@@ -199,6 +209,8 @@ Office 导入导出使用标准 OOXML 部件，原生文档快照独立保存为
 使用 pwsh ./scripts/package.ps1 生成包含服务器、配置示例与浏览器资源的完整 ZIP 分发包，路径位于 metadata 返回的 target_directory/dist。
 使用 pwsh ./scripts/test-package.ps1 -BrowserTests 从无源码目录验证 ZIP，包括登录、保存及进程重启后的恢复。
 安装 e2e 依赖与 Playwright Chromium 后，使用 pwsh ./scripts/test-e2e.ps1 运行完整 HTTP 和浏览器套件。每次运行在 workspace 的 target 目录下使用独立数据库、存储与回环端口。
+
+用 `pwsh ./scripts/test-e2e.ps1 -Project ui-tests -Grep "two browser sessions" -Seed 2718` 在同一服务实例上按打乱后的顺序逐个运行双会话测试。相同的用例列表和种子可复现顺序，产物目录中的 `order-2718.txt` 记录实际计划。省略种子保留默认并行行为。
 
 
 ### 存储维护
@@ -474,5 +486,5 @@ Writer 富文本编辑支持粗体、斜体、代码和链接；其他原生格�
 
 - [Salvo](https://salvo.rs) — 快速灵活的 Rust Web 框架
 - [Glory](https://glory.rs) + [Sapid](https://github.com/sapid-ui/sapid) — Rust 跨平台 UI 框架
-- [Diesel](https://diesel.rs/) — Rust 类型化 SQL；Horme 提供异步查询租约
+- [Diesel](https://diesel.rs/) — Rust 类型化 SQL
 - 灵感来源于 [Collabora Online](https://www.collaboraoffice.com/) 和 [ONLYOFFICE](https://www.onlyoffice.com/)

@@ -8,7 +8,9 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $metadata = Get-SyntraWorkspaceMetadata
-    if (-not $OutputDirectory) { $OutputDirectory = Join-Path $metadata.target_directory 'syntra-web' }
+    if (-not $OutputDirectory) {
+        $OutputDirectory = Get-SyntraWebDirectory $metadata.target_directory -Release:$Release
+    }
     $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
     if ($OutputDirectory.Replace('\', '/') -match '(?i)^(D:/BuildCache|/mnt/d/BuildCache)(/|$)|(^|/)\.codex/build-targets(/|$)') {
         throw 'OutputDirectory must not use a prohibited legacy build/cache path.'
@@ -29,8 +31,6 @@ try {
     New-Item -ItemType Directory -Force -Path $assets | Out-Null
     & $Bindgen $wasm --target web --out-dir $assets --out-name syntra_frontend
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen failed' }
-    Copy-Item -Path static/* -Destination $OutputDirectory -Recurse -Force
-    Copy-Item -Path crates/frontend/assets/* -Destination $assets -Recurse -Force
     $resolved = & cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown
     if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Sapid stylesheet from Cargo metadata.' }
     $sapid = ($resolved | ConvertFrom-Json).packages | Where-Object name -eq 'sapid'
@@ -43,10 +43,10 @@ try {
     }
     & $npmExecutable ci --prefix crates/frontend --ignore-scripts --no-audit --no-fund
     if ($LASTEXITCODE -ne 0) { throw 'PDF browser dependency installation failed' }
-    & node crates/frontend/bundle-wasm-glue.mjs $assets
-    if ($LASTEXITCODE -ne 0) { throw 'WASM glue bundling failed' }
     & node crates/frontend/build-pdf-assets.mjs $assets
     if ($LASTEXITCODE -ne 0) { throw 'PDF browser asset packaging failed' }
+    & node crates/frontend/build-web.mjs $assets
+    if ($LASTEXITCODE -ne 0) { throw 'Web asset assembly failed' }
     Write-Host "Browser assets: $OutputDirectory"
 }
 finally { Pop-Location }

@@ -2,7 +2,7 @@
 mod common;
 
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use common::{OccupiedPool, TestServer};
 use diesel::RunQueryDsl;
@@ -23,17 +23,22 @@ impl Write for LogCapture {
     }
 }
 
-impl LogCapture {
-    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
-        let writer = self.clone();
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_env_filter("off,syntra_server::middleware::request_observability=trace")
-            .with_writer(move || writer.clone())
-            .finish()
-    }
+// One dispatcher for this integration-test binary. Requests can outlive the
+// thread that started them. Correlate each event by the server's request ID.
+static LOGS: LazyLock<LogCapture> = LazyLock::new(|| {
+    let logs = LogCapture::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_env_filter("off,syntra_server::middleware::request_observability=trace")
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    logs
+});
 
+impl LogCapture {
     fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
@@ -54,6 +59,23 @@ async fn api_key(server: &TestServer, jwt: &str) -> String {
     body["data"]["key"].as_str().unwrap().to_owned()
 }
 
+fn request_event<'a>(output: &'a str, id: &str) -> &'a str {
+    let field = format!("request_id={id}");
+    output
+        .lines()
+        .find(|line| {
+            // A write interval may precede the response for the same request.
+            line.contains("request_observability: HTTP ")
+                && line.split_ascii_whitespace().any(|item| item == field)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "No request telemetry for {id} among {} events",
+                output.lines().count()
+            )
+        })
+}
+
 fn request_id(response: &reqwest::Response) -> String {
     let id = response.headers()["x-request-id"].to_str().unwrap();
     uuid::Uuid::parse_str(id).expect("server request ID must be a UUID");
@@ -62,8 +84,7 @@ fn request_id(response: &reqwest::Response) -> String {
 
 #[tokio::test(flavor = "current_thread")]
 async fn owned_document_reads_use_five_leases_and_report_exact_sql_counts() {
-    let logs = LogCapture::default();
-    let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+    let logs = LazyLock::force(&LOGS);
     let server = TestServer::new().await;
     let (jwt, _) = server
         .register("doc_read", "doc_read@test.invalid", "Password123!")
@@ -106,7 +127,7 @@ async fn owned_document_reads_use_five_leases_and_report_exact_sql_counts() {
             );
             assert_eq!(server.db.state().checkouts - before, 5, "{kind}");
             let output = logs.text();
-            let line = output.lines().find(|line| line.contains(&id)).unwrap();
+            let line = request_event(&output, &id);
             assert!(line.contains("checkout_attempts=5"), "{line}");
             assert!(line.contains("checkouts_acquired=5"), "{line}");
             assert!(line.contains("statements_started=5"), "{line}");
@@ -219,8 +240,7 @@ async fn activity_refreshes_are_throttled_without_caching_tenant_or_credential_s
 
 #[tokio::test(flavor = "current_thread")]
 async fn ip_filter_admission_failure_is_correlated_and_never_bypassed() {
-    let logs = LogCapture::default();
-    let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+    let logs = LazyLock::force(&LOGS);
     let server = TestServer::new().await;
     let occupied = OccupiedPool::hold(&server).await;
     let response = server
@@ -236,7 +256,7 @@ async fn ip_filter_admission_failure_is_correlated_and_never_bypassed() {
     occupied.release().await;
 
     let output = logs.text();
-    let line = output.lines().find(|line| line.contains(&id)).unwrap();
+    let line = request_event(&output, &id);
     assert!(line.contains("HTTP 503 response"), "{line}");
     assert!(line.contains("ip_filter_rules"), "{line}");
     assert!(line.contains("admission_exhausted"), "{line}");
@@ -260,8 +280,7 @@ async fn timed_out_blob_reservation_reports_owned_save_stage_without_publishing(
     use diesel::Connection;
     use std::time::Duration;
 
-    let logs = LogCapture::default();
-    let _subscriber = tracing::subscriber::set_default(logs.subscriber());
+    let logs = LazyLock::force(&LOGS);
     let server = TestServer::new_with_database_deadlines(1_500, 10_000).await;
     let (jwt, _) = server
         .register(
@@ -317,10 +336,8 @@ async fn timed_out_blob_reservation_reports_owned_save_stage_without_publishing(
     lock.batch_execute("ROLLBACK").unwrap();
 
     let output = logs.text();
-    let line = output
-        .lines()
-        .find(|line| line.contains(&id) && line.contains("HTTP 503 response"))
-        .unwrap();
+    let line = request_event(&output, &id);
+    assert!(line.contains("HTTP 503 response"), "{line}");
     assert!(
         line.contains("blob_write_reservation") && line.contains("operation_timeout"),
         "{line}"

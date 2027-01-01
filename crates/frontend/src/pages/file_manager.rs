@@ -1,6 +1,6 @@
 use crate::{
     components::{navbar::Navbar, sidebar::Sidebar, ui::*},
-    state::{self, AuthState, CreateFolderRequest, FileResponse},
+    state::{self, AuthState, CreateFolderRequest, FileResponse, UploadResponse},
 };
 use glory::prelude::*;
 use uuid::Uuid;
@@ -8,14 +8,6 @@ use uuid::Uuid;
 struct Breadcrumb {
     id: Option<Uuid>,
     name: String,
-}
-
-#[derive(Clone)]
-struct ImportNotice {
-    id: Uuid,
-    name: String,
-    warnings: Vec<String>,
-    original_url: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,14 +176,12 @@ fn restore_directory_on_history(
 struct UploadContext {
     weak: glory::ui::WeakScope,
     directory: Directory,
-    import_notices: Cage<Vec<ImportNotice>>,
+    import_notices: Cage<Vec<UploadResponse>>,
 }
 
 fn read_upload(
     controller: sapid::FileController,
     file: glory::render::FileInfo,
-    offset: u64,
-    data: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     context: UploadContext,
 ) {
     let UploadContext {
@@ -205,49 +195,12 @@ fn read_upload(
         feedback,
         ..
     } = directory;
-    let request = glory::render::FileRead {
-        file: file.token,
-        offset,
-        length: (file.size.saturating_sub(offset).min(65_536)) as u32,
-    };
-    let next_controller = controller.clone();
-    let next_weak = weak.clone();
-    let result = controller.read(request, move |result| {
-        let bytes = match result {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                set(feedback, error.to_string());
-                return;
-            }
-        };
-        let end = offset + bytes.len() as u64;
-        if end < file.size && bytes.is_empty() {
-            set(
-                feedback,
-                "File read stopped before its declared size".into(),
-            );
-            return;
-        }
-        data.borrow_mut().extend(bytes);
-        if end < file.size {
-            read_upload(
-                next_controller,
-                file,
-                end,
-                data,
-                UploadContext {
-                    weak: next_weak,
-                    directory,
-                    import_notices,
-                },
-            );
-            return;
-        }
-        let Some(scope) = next_weak.upgrade() else {
+    crate::components::ui::read_selected_file(controller, file, feedback, move |file, data| {
+        let Some(scope) = weak.upgrade() else {
             return;
         };
         let parts = js_sys::Array::new();
-        let bytes = js_sys::Uint8Array::from(data.borrow().as_slice());
+        let bytes = js_sys::Uint8Array::from(data.as_slice());
         parts.push(&bytes);
         let properties = web_sys::FilePropertyBag::new();
         properties.set_type(&file.media_type);
@@ -262,22 +215,15 @@ fn read_upload(
                 return;
             }
         };
-        let token = token(auth);
+        let auth = auth.get();
         let parent_id = parent.get();
         let weak = scope.downgrade();
         let _ = scope.spawn(async move {
-            match state::upload_file(file, parent_id, &token).await {
+            match state::upload_file(file, parent_id, &auth).await {
                 Ok(upload) => {
                     if let Some(scope) = weak.upgrade() {
-                        if !upload.import_warnings.is_empty() {
-                            import_notices.revise(|notices| {
-                                notices.push(ImportNotice {
-                                    id: upload.file.id,
-                                    name: upload.file.name,
-                                    warnings: upload.import_warnings,
-                                    original_url: upload.original_download_url,
-                                })
-                            });
+                        if !upload.diagnostics.is_empty() {
+                            import_notices.revise(|notices| notices.push(upload));
                         }
                         directory.refresh(&scope, false);
                     }
@@ -286,16 +232,13 @@ fn read_upload(
             }
         });
     });
-    if let Err(error) = result {
-        set(feedback, error.to_string());
-    }
 }
 #[allow(non_snake_case)]
 pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
     let parent = scope.cage(folder_from_location());
     let files = scope.cage(Vec::<FileResponse>::new());
     let feedback = scope.cage(crate::i18n::t("common.loading"));
-    let import_notices = scope.cage(Vec::<ImportNotice>::new());
+    let import_notices = scope.cage(Vec::<UploadResponse>::new());
     let query = scope.cage(super::search::location_param("q").unwrap_or_default());
     let directory = Directory {
         auth,
@@ -354,8 +297,6 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                     read_upload(
                         controller.clone(),
                         file,
-                        0,
-                        Default::default(),
                         UploadContext {
                             weak: upload_weak.clone(),
                             directory,
@@ -613,23 +554,31 @@ pub fn FileManager(scope: Scope, auth: Cage<AuthState>) -> impl Widget {
                 )),
                 status(feedback),
                 each(import_notices)
-                    .key(|notice| notice.id)
+                    .key(|notice| notice.file.id)
                     .children(move |row| {
                         let notice = row.value.get();
                         let weak = import_weak.clone();
                         col().class("import-warning").fill((
                             text()
                                 .kind(TextKind::Heading(2))
-                                .content(format!("Import compatibility: {}", notice.name)),
-                            text().content(notice.warnings.join(" ")),
+                                .content(format!("Import compatibility: {}", notice.file.name)),
+                            text().content(
+                                notice
+                                    .diagnostics
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            ),
                             action("Download original", move || {
                                 let Some(scope) = weak.upgrade() else {
                                     return;
                                 };
-                                let url = notice.original_url.clone().unwrap_or_else(|| {
-                                    format!("/api/v1/files/{}/download", notice.id)
-                                });
-                                let name = notice.name.clone();
+                                let url =
+                                    notice.original_download_url.clone().unwrap_or_else(|| {
+                                        format!("/api/v1/files/{}/download", notice.file.id)
+                                    });
+                                let name = notice.file.name.clone();
                                 let token = token(auth);
                                 let _ = scope.spawn(async move {
                                     if let Err(error) =

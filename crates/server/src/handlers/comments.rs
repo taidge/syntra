@@ -1,7 +1,6 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -17,7 +16,7 @@ use crate::middleware::auth::get_user_id;
 /// Authorize the caller for `required_role` on the document, rendering the
 /// appropriate error response and returning `false` when access is denied.
 async fn ensure_document_access(
-    conn: &mut impl horme::GetConnection<Connection = crate::database::DbConnection>,
+    conn: &mut impl crate::database::ConnectionSource,
     document_id: &str,
     user_id: &str,
     required_role: &str,
@@ -65,13 +64,7 @@ pub async fn list_comments(req: &mut Request, depot: &mut Depot, res: &mut Respo
 
     let doc_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(conn_val) => conn_val,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !ensure_document_access(&mut conn, &doc_id_param, &uid, "viewer", res).await {
         return;
@@ -181,13 +174,7 @@ pub async fn create_comment(req: &mut Request, depot: &mut Depot, res: &mut Resp
         .as_ref()
         .map(|p| serde_json::to_string(p).unwrap_or_default());
 
-    let mut conn = match state.db.get() {
-        Ok(conn_val) => conn_val,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     if !ensure_document_access(&mut conn, &doc_id_param, &uid, "viewer", res).await {
         return;
@@ -319,13 +306,7 @@ pub async fn update_comment(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(conn_val) => conn_val,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::update(
         c::comments
@@ -377,13 +358,7 @@ pub async fn delete_comment(req: &mut Request, depot: &mut Depot, res: &mut Resp
 
     let comment_id_param: String = req.param("id").unwrap_or_default();
 
-    let mut conn = match state.db.get() {
-        Ok(conn_val) => conn_val,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match diesel::delete(
         c::comments
@@ -432,13 +407,7 @@ pub async fn resolve_comment(req: &mut Request, depot: &mut Depot, res: &mut Res
     let comment_id_param: String = req.param("id").unwrap_or_default();
     let now = Utc::now();
 
-    let mut conn = match state.db.get() {
-        Ok(conn_val) => conn_val,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Resolve the comment's owning document and authorize the caller, so a
     // user cannot mark comments on documents they cannot access.

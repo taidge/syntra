@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test';
+import { test, postOffice } from './office-inputs';
+import { expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { authHeaders, createDocument, registerUser, uniqueEmail, uniqueUsername } from './helpers';
@@ -7,7 +8,7 @@ test.use({ locale: 'en-US', serviceWorkers: 'block' });
 
 test('Writer imports inherited DOCX fonts, indentation and Chinese numbering @ui', async ({ page, request }, testInfo) => {
   const user = await registerUser(request, uniqueUsername(), uniqueEmail(), 'Fidelity@12345');
-  const upload = await request.post('/api/v1/files/upload', {
+  const upload = await postOffice(request, {
     headers: authHeaders(user.token), multipart: { file: {
       name: 'writer-typography.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       buffer: await readFile(resolve(__dirname, '../../crates/export/tests/fixtures/writer-typography-grid.docx')),
@@ -39,7 +40,8 @@ test('Writer imports inherited DOCX fonts, indentation and Chinese numbering @ui
   await expect(editor.locator('p').filter({ hasText: '排版保真验证' })).toHaveCSS('text-align', 'center');
   await expect(editor.locator('p').filter({ hasText: '中文段落保留原稿' })).toHaveCSS('text-indent', '32px');
   await expect(editor.locator('p').filter({ hasText: '中文段落保留原稿' })).toHaveCSS('line-height', '31.2px');
-  await expect(editor.locator('li')).toHaveCount(0);
+  await expect(editor.locator('li')).toHaveCount(1);
+  await expect(editor.locator('li')).toContainText('特殊说明');
   await expect(page.locator('.writer-page')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   const text = await editor.innerText();
   expect(text.indexOf('特殊说明')).toBeLessThan(text.indexOf('1. 自愿原则'));
@@ -60,7 +62,7 @@ test('Writer preserves paper, typography and inline block order while editing @u
     background_color: null, link: null, superscript: false, subscript: false,
   });
   const paragraph = (blockId: string, text: string, alignment = 'Left', bold = false, fontSize = 12) => ({
-    type: 'Paragraph', id: blockId, alignment, indent_level: 0,
+    type: 'Paragraph', id: blockId, alignment,
     spacing: { before: 0, after: 8, line_height: 1.5 }, runs: [run(text, bold, fontSize)],
   });
   const titleId = 'e9f82622-e285-4df3-ac14-652493e90b52';
@@ -80,7 +82,7 @@ test('Writer preserves paper, typography and inline block order while editing @u
   ];
   content.professional.paragraph_formats = [
     { block_id: bodyId, first_line_indent_chars: 2, first_line_indent_pt: 24,
-      left_indent_pt: null, right_indent_pt: null, line_height_pt: null, numbering_label: null, alignment: null },
+      start_indent_pt: null, end_indent_pt: null, line_height_pt: null, numbering_label: null, alignment: null },
   ];
   const seeded = await request.put(`/api/v1/documents/${id}`, {
     headers: authHeaders(user.token), data: { content, expected_version: body.data.version },

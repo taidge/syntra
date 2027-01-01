@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use chrono::Utc;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -37,13 +37,7 @@ pub async fn get_policy(depot: &mut Depot, res: &mut Response) {
 
     let state = crate::require_app_state!(depot, res);
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let policy = PasswordService::get_policy(&mut conn).await;
 
@@ -93,13 +87,7 @@ pub async fn update_policy(req: &mut Request, depot: &mut Depot, res: &mut Respo
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Fetch existing policy to merge partial updates.
     let existing = PasswordService::get_policy(&mut conn).await;

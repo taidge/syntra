@@ -34,11 +34,17 @@ pub(super) struct Capture {
     insert_depth: usize,
     delete_depth: usize,
     accepted_len: usize,
+    deleted_len: usize,
+    comments: Vec<(u32, super::comments::Edge, usize, usize)>,
     marks: Vec<DocumentRevision>,
     pub(super) separator: Option<DocumentRevision>,
 }
 
 impl Capture {
+    pub(super) fn comment(&mut self, id: u32, edge: super::comments::Edge) {
+        self.comments
+            .push((id, edge, self.accepted_len, self.deleted_len));
+    }
     pub(super) fn open(&mut self, element: &BytesStart<'_>) {
         let mark = mark(element);
         match mark.kind {
@@ -60,6 +66,12 @@ impl Capture {
         self.delete_depth > 0
     }
 
+    pub(super) fn has_run_break(&self) -> bool {
+        self.marks
+            .iter()
+            .any(|m| m.text.contains(['\u{b}', '\u{c}']))
+    }
+
     pub(super) fn has_text_changes(&self) -> bool {
         !self.marks.is_empty()
     }
@@ -79,6 +91,7 @@ impl Capture {
             let piece = self.marks.last_mut().expect("current revision");
             piece.text.push_str(&run.text);
             if current.kind == RevisionKind::Delete {
+                self.deleted_len += run.text.chars().count();
                 piece.deleted_runs.push(run);
                 return;
             }
@@ -105,8 +118,21 @@ pub(super) struct ImportedRevisions {
 }
 
 impl ImportedRevisions {
-    pub(super) fn record(&mut self, blocks: &[Block], capture: Capture, break_before: bool) {
-        if capture.marks.is_empty() && capture.separator.is_none() {
+    pub(super) fn record(
+        &mut self,
+        blocks: &[Block],
+        capture: Capture,
+        break_before: bool,
+        anchors: &mut super::comments::Anchors,
+    ) {
+        let unmarked = capture.marks.is_empty() && capture.separator.is_none();
+        if unmarked
+            && capture.comments.is_empty()
+            && let [block] = blocks
+        {
+            if let Some((id, _)) = block.paragraph() {
+                anchors.paragraph(id, id, capture.accepted_len);
+            }
             return;
         }
         // A physical Word paragraph may be split into model paragraphs by an
@@ -118,45 +144,62 @@ impl ImportedRevisions {
                 let end = start + runs.iter().map(|r| r.text.chars().count()).sum::<usize>();
                 spans.push((id, start, end));
                 start = end;
-            } else if matches!(block, Block::PageBreak) && (i != 0 || !break_before) {
+            } else if matches!(block, Block::PageBreak | Block::ColumnBreak { .. })
+                && (i != 0 || !break_before)
+            {
                 start += 1;
             }
         }
-        let Some(&(last, _, _)) = spans.last() else {
+        let Some(&(last, last_start, last_end)) = spans.last() else {
             self.unsupported_separator |= capture.separator.is_some();
             return;
         };
+        let deleted_before = |start: usize| {
+            if start == 0 {
+                return 0;
+            }
+            capture
+                .marks
+                .iter()
+                .filter(|m| m.kind == RevisionKind::Delete && m.offset.is_some_and(|n| n < start))
+                .map(|m| m.text.chars().count())
+                .sum::<usize>()
+        };
+        let last_len = last_end - last_start + capture.deleted_len - deleted_before(last_start);
+        anchors.paragraph(spans[0].0, last, last_len);
+        for (id, edge, accepted, deleted) in capture.comments {
+            let i = spans
+                .partition_point(|(_, _, end)| *end < accepted)
+                .min(spans.len() - 1);
+            let (block_id, start, end) = spans[i];
+            let earlier = deleted_before(start);
+            anchors.insert(
+                id,
+                edge,
+                syntra_doc_engine::writer::CommentAnchor {
+                    block_id,
+                    offset: accepted.clamp(start, end) - start + deleted.saturating_sub(earlier),
+                },
+            );
+        }
+        if unmarked {
+            return;
+        }
         let last_changes = self.paragraphs.entry(last).or_default();
         last_changes.separator = capture.separator;
         for mut mark in capture.marks {
-            let mut offset = mark.offset.unwrap_or(0);
-            if mark.kind == RevisionKind::Insert && mark.text.contains('\u{000c}') {
-                let text = std::mem::take(&mut mark.text);
-                for piece in text.split('\u{000c}') {
-                    if !piece.is_empty() {
-                        let i = spans
-                            .partition_point(|(_, _, end)| *end < offset)
-                            .min(spans.len() - 1);
-                        let (id, start, end) = spans[i];
-                        let mut part = mark.clone();
-                        part.offset = Some(offset.clamp(start, end) - start);
-                        part.text = piece.to_owned();
-                        self.paragraphs.entry(id).or_default().marks.push(part);
-                    }
-                    offset += piece.chars().count() + 1;
-                }
-            } else {
-                let i = spans
-                    .partition_point(|(_, _, end)| *end < offset)
-                    .min(spans.len() - 1);
-                let (id, start, end) = spans[i];
-                mark.offset = Some(offset.clamp(start, end) - start);
-                self.paragraphs.entry(id).or_default().marks.push(mark);
-            }
+            syntra_doc_engine::writer::join_run_graphemes(&mut mark.deleted_runs);
+            let offset = mark.offset.unwrap_or(0);
+            let i = spans
+                .partition_point(|(_, _, end)| *end < offset)
+                .min(spans.len() - 1);
+            let (id, start, end) = spans[i];
+            mark.offset = Some(offset.clamp(start, end) - start);
+            self.paragraphs.entry(id).or_default().marks.push(mark);
         }
     }
 
-    pub(super) fn apply(mut self, doc: &mut WriterDocument, xml: &str) {
+    pub(super) fn apply(mut self, doc: &mut WriterDocument, xml: &str, part: &str) {
         if !self.paragraphs.is_empty() {
             self.link_blocks(&doc.body);
             self.sequence(&mut doc.body, &|i| (i, Vec::new()));
@@ -173,9 +216,12 @@ impl ImportedRevisions {
             doc.professional.revisions = self.output;
         }
         if self.unsupported_separator {
-            doc.metadata
-                .import_warnings
-                .push("A tracked paragraph separator had no text paragraph to attach to.".into());
+            doc.metadata.record_loss(super::Diagnostic::new(
+                super::Category::Omission,
+                part,
+                "pPr/rPr",
+                "A tracked paragraph separator had no text paragraph to attach to.",
+            ));
         }
     }
 
@@ -272,6 +318,15 @@ impl ImportedRevisions {
         }
     }
 
+    fn notes(&mut self, runs: &mut [TextRun]) {
+        for note in runs.iter_mut().filter_map(|r| r.note.as_mut()) {
+            let (kind, id) = (note.kind, note.id);
+            self.sequence(&mut note.blocks, &|index| {
+                (index, vec![RevisionPathStep::Note { kind, id }])
+            });
+        }
+    }
+
     fn sequence<T: Node>(&mut self, nodes: &mut Vec<T>, address: &dyn Fn(usize) -> Address) {
         if self.paragraphs.is_empty() && self.structures.is_empty() {
             return;
@@ -347,6 +402,8 @@ impl Node for Block {
         path: &[RevisionPathStep],
     ) {
         match self {
+            Block::Paragraph(p) => changes.notes(&mut p.runs),
+            Block::Heading(h) => changes.notes(&mut h.runs),
             Block::Table(table) => {
                 for (row, data) in table.rows.iter_mut().enumerate() {
                     for (cell, data) in data.cells.iter_mut().enumerate() {
@@ -384,6 +441,7 @@ impl Node for ListItem {
         index: usize,
         path: &[RevisionPathStep],
     ) {
+        changes.notes(&mut self.runs);
         changes.sequence(&mut self.children, &|i| {
             child(index, path, RevisionPathStep::ListItem { index: i })
         });

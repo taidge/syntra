@@ -243,13 +243,6 @@ function Wait-SyntraSmokeSocket {
 function Start-SyntraSmokeServer {
     param([int]$Round)
     if ($Image) {
-        if ($Round -eq 1) {
-            $container = Invoke-SyntraSmokeDocker create --pull never --name "syntra-smoke-$taskNonce" `
-                --publish '127.0.0.1::8080' --mount "type=volume,src=$taskVolume,dst=/data" `
-                --env "JWT_SECRET=$taskSecret" $taskImageId
-            Assert-SyntraSmoke ($container -match '^[0-9a-f]{64}$') 'Docker did not return the owned container ID.'
-            $script:taskContainer = $container
-        }
         $null = Invoke-SyntraSmokeDocker start $taskContainer
         $portMapping = Invoke-SyntraSmokeDocker port $taskContainer '8080/tcp'
         Assert-SyntraSmoke ($portMapping -match '^127\.0\.0\.1:(\d+)$') 'Container requires exactly one loopback port mapping.'
@@ -333,19 +326,68 @@ function Stop-SyntraSmokeServer {
     } else { Stop-SyntraSmokeProcess $Record }
 }
 
+function Invoke-SyntraSmokeBrowser {
+    param($Server, [string]$Suite)
+    $cli = Join-Path $taskWorkspace 'e2e/node_modules/@playwright/test/cli.js'
+    $testFile = Join-Path $taskWorkspace "e2e/tests/$Suite.ui.spec.ts"
+    Assert-SyntraSmoke (Test-Path -LiteralPath $cli -PathType Leaf) 'Install existing e2e dependencies before requesting -BrowserTests.'
+    Assert-SyntraSmoke (Test-Path -LiteralPath $testFile -PathType Leaf) 'Dedicated package UI smoke test is missing.'
+    $node = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $browser = Start-SyntraSmokeProcess -Executable $node -Directory (Join-Path $taskWorkspace 'e2e') -Arguments @($cli, 'test', "$Suite.ui.spec.ts", '--grep', '@package', '--project=ui-tests', '--workers=1', '--retries=0') -Environment @{
+        API_URL = $taskBaseUrl; E2E_EXTERNAL_SERVER = '1'; SYNTRA_PACKAGE_OFFLINE = '1'; SYNTRA_E2E_ARTIFACTS = (Join-Path $taskRoot "browser-$Suite")
+    } -Label "browser-$Suite"
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $browser.Process.WaitForExit(1000)) {
+        Assert-SyntraSmoke (Test-SyntraSmokeServerRunning $Server) 'Server exited during the browser smoke test.'
+        Assert-SyntraSmoke ($watch.Elapsed.TotalSeconds -lt 600) 'Browser smoke test exceeded 10 minutes.'
+    }
+    $browserExit = $browser.Process.ExitCode
+    Stop-SyntraSmokeProcess $browser
+    Assert-SyntraSmoke ($browserExit -eq 0) "$Suite browser smoke failed (exit $browserExit); inspect $taskLogs and browser artifacts."
+    $path = Join-Path $taskRoot "browser-$Suite/first-run.json"
+    $run = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -Depth 100
+    $expected = if ($Suite -eq 'package') { 1 } else { 2 }
+    $stats = $run.stats
+    Assert-SyntraSmoke ($run.errors.Count -eq 0 -and $stats.expected -eq $expected -and
+        $stats.unexpected -eq 0 -and $stats.skipped -eq 0 -and $stats.flaky -eq 0) "$Suite browser suite incomplete."
+    $taskBrowserReports[$Suite] = [ordered]@{
+        passed = $stats.expected
+        sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    }
+}
+
+function Test-SyntraSmokeManifest {
+    param([string]$Root)
+    $verifier = Join-Path $taskWorkspace 'crates/frontend/web-manifest.mjs'
+    $manifest = Join-Path $Root 'SHA256SUMS'
+    $relative = 'assets/pdf-vendor/tesseract/langs/chi_sim.traineddata.gz'
+    $model = Join-Path $Root $relative
+    $held = Join-Path $taskRoot 'held-model.gz'
+    # Move a file out of this fresh extraction, never out of a build directory.
+    [IO.File]::Move($model, $held)
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $errorText = (& node $verifier $Root 2>&1) -join [Environment]::NewLine
+        Assert-SyntraSmoke ($LASTEXITCODE -ne 0 -and $errorText.Contains("Web asset inventory mismatch: $relative")) 'Missing OCR model was not diagnosed.'
+    }
+    finally { [IO.File]::Move($held, $model) }
+    & node $verifier $Root | Out-Host
+    Assert-SyntraSmoke ($LASTEXITCODE -eq 0) 'Static files differ from the distribution manifest.'
+    Copy-Item -LiteralPath $manifest -Destination $taskRoot
+    return [ordered]@{
+        files = [IO.File]::ReadAllLines($manifest).Length
+        sha256 = (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash
+        missing_file_detected = $relative
+    }
+}
+
 function Assert-SyntraSmokeAsset {
     param([string]$Path, [string]$Mime)
     Assert-SyntraSmoke (-not $Path.Contains('..') -and -not $Path.Contains('\') -and -not $Path.Contains(':')) "Unsafe asset URL: $Path"
     $relative = if ($Path -eq '/') { 'index.html' } else { $Path.TrimStart('/') }
-    if ($Image) {
-        $digest = Invoke-SyntraSmokeDocker exec $taskContainer sha256sum "/app/static/$relative"
-        Assert-SyntraSmoke ($digest -match '^[0-9a-f]{64}\s') "Image asset hash is missing: $Path"
-        $expectedHash = ($digest -split '\s+')[0]
-    } else {
-        $file = Join-Path (Join-Path $taskPackage 'static') $relative
-        Assert-SyntraSmoke (Test-Path -LiteralPath $file -PathType Leaf) "Asset missing from ZIP: $Path"
-        $expectedHash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-    }
+    $file = Join-Path $taskWeb $relative
+    Assert-SyntraSmoke (Test-Path -LiteralPath $file -PathType Leaf) "Asset missing from distribution: $Path"
+    $expectedHash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
     $result = Invoke-SyntraSmokeRequest 'GET' $Path
     Assert-SyntraSmoke ($result.Status -eq 200 -and $result.ContentType.Contains($Mime) -and $result.Bytes.Length -gt 0) "Packaged asset failed HTTP validation: $Path"
     $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$result.Bytes))
@@ -380,6 +422,7 @@ $taskPackage = Join-Path $taskRoot 'package'
 $taskRuntime = Join-Path $taskRoot 'runtime'
 $taskLogs = Join-Path $taskRoot 'logs'
 $taskOwnedProcesses = [Collections.Generic.List[object]]::new()
+$taskBrowserReports = [ordered]@{}
 $taskOwnedSockets = [Collections.Generic.List[Net.WebSockets.ClientWebSocket]]::new()
 $taskAssets = [Collections.Generic.List[string]]::new()
 $taskClient = $null
@@ -398,6 +441,15 @@ try {
         $volume = Invoke-SyntraSmokeDocker volume create $taskVolume
         Assert-SyntraSmoke ($volume -eq $taskVolume) 'Docker did not create the owned volume.'
         $taskVolumeCreated = $true
+        $container = Invoke-SyntraSmokeDocker create --pull never --name "syntra-smoke-$taskNonce" `
+            --publish '127.0.0.1::8080' --mount "type=volume,src=$taskVolume,dst=/data" `
+            --env "JWT_SECRET=$taskSecret" $taskImageId
+        Assert-SyntraSmoke ($container -match '^[0-9a-f]{64}$') 'Docker did not return the owned container ID.'
+        $taskContainer = $container
+        # Inspect the actual image before booting it. Only the copied assets
+        # are changed for the negative control.
+        [IO.Directory]::CreateDirectory($taskPackage) | Out-Null
+        $null = Invoke-SyntraSmokeDocker cp "${taskContainer}:/app/static" $taskPackage
     } else {
         Expand-SyntraSmokeArchive $taskArchive $taskPackage
         Assert-SyntraSmoke (-not (Test-Path -LiteralPath (Join-Path $taskPackage 'Cargo.toml')) -and -not (Test-Path -LiteralPath (Join-Path $taskPackage 'crates'))) 'Release ZIP unexpectedly contains an application source workspace.'
@@ -408,7 +460,11 @@ try {
         if (-not $IsWindows) {
             [IO.File]::SetUnixFileMode($taskExecutable, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute -bor [IO.UnixFileMode]::GroupRead -bor [IO.UnixFileMode]::GroupExecute -bor [IO.UnixFileMode]::OtherRead -bor [IO.UnixFileMode]::OtherExecute)
         }
-        [IO.File]::WriteAllText((Join-Path (Join-Path $taskPackage 'static') $taskProbeName), $taskNonce)
+    }
+    $taskWeb = Join-Path $taskPackage 'static'
+    $manifestReport = Test-SyntraSmokeManifest $taskWeb
+    if (-not $Image) {
+        [IO.File]::WriteAllText((Join-Path $taskWeb $taskProbeName), $taskNonce)
     }
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.UseProxy = $false
@@ -422,7 +478,7 @@ try {
         $null = Invoke-SyntraSmokeDocker exec $taskContainer sh -ec 'test ! -e /app/Cargo.toml && test ! -d /app/crates && test -x /app/syntra-server && test -f /app/config/production.toml'
     }
     $html = Assert-SyntraSmokeAsset '/' 'text/html'
-    # '/' must match the index.html bytes shipped in this ZIP.
+    # The HTTP root must match the shipped index.html.
     $htmlText = [Text.Encoding]::UTF8.GetString($html.Bytes)
     Assert-SyntraSmoke ($htmlText.Contains('/bootstrap.js')) 'HTML does not reference the frontend bootstrap.'
     Assert-SyntraSmoke ($htmlText.Contains('<title>Syntra Office</title>')) 'HTML does not use the Syntra Office product name.'
@@ -439,8 +495,8 @@ try {
     $wasm = Assert-SyntraSmokeAsset '/assets/syntra_frontend_bg.wasm' 'application/wasm'
     Assert-SyntraSmoke ($wasm.Bytes.Length -ge 8 -and [BitConverter]::ToString($wasm.Bytes, 0, 8) -eq '00-61-73-6D-01-00-00-00') 'Packaged frontend is not a WASM v1 module.'
     $styles = @([regex]::Matches($htmlText, '<link\b[^>]*href="([^"]+\.css)"') | ForEach-Object { $_.Groups[1].Value })
-    Assert-SyntraSmoke ($styles -contains '/assets/main.css' -and $styles -contains '/assets/sapid.css') 'HTML must include syntra and Sapid styles.'
-    foreach ($style in $styles) { $null = Assert-SyntraSmokeAsset $style 'text/css' }
+    Assert-SyntraSmoke ($styles.Count -eq 1 -and $styles[0] -eq '/assets/site.css') 'HTML must include the bundled site stylesheet.'
+    $null = Assert-SyntraSmokeAsset $styles[0] 'text/css'
 
     $email = "package_$taskNonce@example.test"
     $password = "Package!9-$taskNonce"
@@ -552,28 +608,18 @@ try {
     $uploadDownload = Invoke-SyntraSmokeRequest 'GET' "/api/v1/files/$($completedUpload.id)/download" $null $resumedToken
     Assert-SyntraSmoke ($uploadDownload.Status -eq 200 -and [Convert]::ToBase64String([byte[]]$uploadDownload.Bytes) -ceq [Convert]::ToBase64String($uploadBytes)) 'Downloaded upload differs from the ordered pre- and post-restart bytes.'
 
-    if ($BrowserTests) {
-        $cli = Join-Path $taskWorkspace 'e2e/node_modules/@playwright/test/cli.js'
-        $testFile = Join-Path $taskWorkspace 'e2e/tests/package.ui.spec.ts'
-        Assert-SyntraSmoke (Test-Path -LiteralPath $cli -PathType Leaf) 'Install existing e2e dependencies before requesting -BrowserTests.'
-        Assert-SyntraSmoke (Test-Path -LiteralPath $testFile -PathType Leaf) 'Dedicated package UI smoke test is missing.'
-        $node = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-        $browser = Start-SyntraSmokeProcess -Executable $node -Directory (Join-Path $taskWorkspace 'e2e') -Arguments @($cli, 'test', 'package.ui.spec.ts', '--project=ui-tests', '--workers=1', '--retries=0') -Environment @{
-            API_URL = $taskBaseUrl; E2E_EXTERNAL_SERVER = '1'; SYNTRA_E2E_ARTIFACTS = (Join-Path $taskRoot 'browser')
-        } -Label 'browser'
-        $watch = [Diagnostics.Stopwatch]::StartNew()
-        while (-not $browser.Process.WaitForExit(1000)) {
-            Assert-SyntraSmoke (Test-SyntraSmokeServerRunning $second) 'Server exited during the browser smoke test.'
-            Assert-SyntraSmoke ($watch.Elapsed.TotalSeconds -lt 600) 'Browser smoke test exceeded 10 minutes.'
-        }
-        $browserExit = $browser.Process.ExitCode
-        Stop-SyntraSmokeProcess $browser
-        Assert-SyntraSmoke ($browserExit -eq 0) "Browser smoke failed (exit $browserExit); inspect $taskLogs and browser artifacts."
-    }
+    if ($BrowserTests) { Invoke-SyntraSmokeBrowser $second 'package' }
     Stop-SyntraSmokeServer $second
+    if ($BrowserTests) {
+        # Keep both production quotas. The restart/REST workload and the
+        # PDF workflow are independent tests with separate client budgets.
+        $pdfServer = Start-SyntraSmokeServer 3
+        Invoke-SyntraSmokeBrowser $pdfServer 'pdf'
+        Stop-SyntraSmokeServer $pdfServer
+    }
     $report = [ordered]@{
         success = $true; archive = $taskArchive; package_directory = $taskPackage
-        image_id = $taskImageId
+        image_id = $taskImageId; web_manifest = $manifestReport; browser_reports = $taskBrowserReports
         source_free_server_start = $true; restart_persistence = $true; browser_tests = [bool]$BrowserTests
         websocket_ack_restart = $true; websocket_receipt_retry = $true
         upload_chunk_restart = $true; upload_conflicting_chunk_rejected = $true; upload_completion_replay = $true

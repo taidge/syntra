@@ -18,34 +18,21 @@ fn number(value: &Value, fallback: f64) -> f64 {
         .unwrap_or(fallback)
         .clamp(-1e100, 1e100)
 }
-fn color(value: &Value, fallback: &str) -> String {
-    let s = value.as_str().unwrap_or(fallback);
-    if s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
-        s.to_string()
-    } else {
-        fallback.to_string()
-    }
+fn color(value: &Value, fallback: &str, layer: Option<crate::slides::LayerColors<'_>>) -> String {
+    use crate::slides::DrawingColor;
+    let projected = layer.and_then(|c| c.chart_color(value));
+    projected
+        .as_deref()
+        .or_else(|| value.as_str())
+        .and_then(DrawingColor::from_css)
+        .map(DrawingColor::css)
+        .unwrap_or_else(|| fallback.into())
 }
 fn label_number(value: f64, format: Option<&str>) -> String {
-    let format = format.unwrap_or("General");
-    if format.contains('%') {
-        let decimals = format
-            .split('.')
-            .nth(1)
-            .map(|v| v.chars().take_while(|c| *c == '0').count())
-            .unwrap_or(0)
-            .min(8);
-        return format!("{:.*}%", decimals, value * 100.);
-    }
-    if let Some(fraction) = format.split('.').nth(1) {
-        let decimals = fraction
-            .chars()
-            .take_while(|c| *c == '0' || *c == '#')
-            .count()
-            .min(8);
-        if decimals > 0 {
-            return format!("{value:.decimals$}");
-        }
+    if let Some(code) =
+        format.filter(|code| !code.is_empty() && !code.eq_ignore_ascii_case("General"))
+    {
+        return crate::calc::format_display_value(&value.to_string(), code).text;
     }
     if (value - value.round()).abs() < 1e-8 {
         format!("{value:.0}")
@@ -67,8 +54,172 @@ fn nice_step(value: f64) -> f64 {
         * base
 }
 
+fn scatter_x(dataset: &Value, index: usize) -> Option<f64> {
+    match &dataset["x_values"] {
+        Value::Null => Some((index + 1) as f64),
+        xs => xs
+            .get(index)?
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-1e100, 1e100)),
+    }
+}
+
+fn direction(axis: &Value, t: f64) -> f64 {
+    if axis["reversed"] == true { 1. - t } else { t }
+}
+
+struct ScatterScale {
+    min: f64,
+    max: f64,
+    step: f64,
+}
+impl ScatterScale {
+    fn new(axis: &Value, xs: impl Iterator<Item = f64>) -> Self {
+        let (mut lo, mut hi) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        });
+        if !lo.is_finite() {
+            (lo, hi) = (0., 1.);
+        }
+        if lo == hi {
+            let pad = (lo.abs() * 0.1).max(1.);
+            lo -= pad;
+            hi += pad;
+        }
+        let min = number(&axis["minimum"], lo);
+        let max = number(&axis["maximum"], hi);
+        let (min, max) = if min < max { (min, max) } else { (lo, hi) };
+        let step = number(&axis["major_unit"], nice_step((max - min) / 6.));
+        Self {
+            min,
+            max,
+            step: if step > 0. { step } else { max - min },
+        }
+    }
+    fn position(&self, axis: &Value, x: f64) -> f64 {
+        direction(axis, (x - self.min) / (self.max - self.min))
+    }
+}
+
+struct DataLabel<'a> {
+    text: String,
+    ink: Option<String>,
+    position: &'a str,
+}
+
+fn data_label<'a>(
+    element: &'a Value,
+    s: usize,
+    i: usize,
+    value: f64,
+    total: f64,
+    label_budget: &mut usize,
+) -> Option<DataLabel<'a>> {
+    let data = &element["data"];
+    let style = &data["presentation"];
+    let key = i.to_string();
+    let series = &style["series_labels"][s];
+    let chart = &style["labels"];
+    let scopes = [
+        &series["points"][&key],
+        &series["defaults"],
+        &chart["points"][&key],
+        &chart["defaults"],
+    ];
+    let attr = |name: &str| {
+        scopes
+            .iter()
+            .map(|v| &v[name])
+            .find(|v| !v.is_null())
+            .unwrap_or(&Value::Null)
+    };
+    if attr("delete") == true || *label_budget == 0 {
+        return None;
+    }
+    let format = scopes.iter().find(|v| v["number_format"].is_string());
+    let codes = &style["value_formats"][s];
+    let code = if format.is_none_or(|f| f["source_linked"] == true) {
+        codes[i].as_str().or_else(|| codes[0].as_str())
+    } else {
+        format.and_then(|f| f["number_format"].as_str())
+    };
+    *label_budget = label_budget.saturating_sub(code.map_or(0, str::len));
+    if *label_budget == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut ink = None;
+    if attr("show_series") == true {
+        parts.push(
+            data["datasets"][s]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+    }
+    if attr("show_category") == true {
+        if element["chart_type"] == "Scatter" {
+            if let Some(x) = scatter_x(&data["datasets"][s], i) {
+                parts.push(label_number(
+                    x,
+                    style["category_axis"]["number_format"].as_str(),
+                ));
+            }
+        } else if let Some(label) = data["labels"].get(i).and_then(Value::as_str) {
+            parts.push(label.to_owned());
+        }
+    }
+    let mut add_number = |v: f64, pattern: &str| {
+        let display = crate::calc::format_display_in_system(
+            &v.to_string(),
+            pattern,
+            style["date1904"] == true,
+        );
+        if !display.text.is_empty() {
+            parts.push(display.text);
+            ink = display.color;
+        }
+    };
+    if attr("show_value") == true {
+        add_number(value, code.unwrap_or("General"));
+    }
+    if attr("show_percent") == true && total > 0. {
+        let percent = code.filter(|c| c.contains('%')).unwrap_or("0%");
+        add_number(value / total, percent);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let text = parts.join(attr("separator").as_str().unwrap_or(" "));
+    // A single shared title or format can be repeated across many points.
+    *label_budget = label_budget.saturating_sub(text.len() + text.lines().count() * 180);
+    if *label_budget == 0 {
+        return None;
+    }
+    Some(DataLabel {
+        text,
+        ink,
+        position: attr("position").as_str().unwrap_or(""),
+    })
+}
+
 /// Render chart geometry and semantic labels. All user strings are XML escaped.
 pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64) -> String {
+    oriented_chart_svg(element, x, y, width, height, Default::default(), None)
+}
+
+pub fn oriented_chart_svg(
+    element: &Value,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    reflection: crate::slides::Flip,
+    layer: Option<crate::slides::LayerColors<'_>>,
+) -> String {
+    let color = |v: &Value, fallback: &str| color(v, fallback, layer);
+    let upright = reflection.text_style();
     let data = &element["data"];
     let style = &data["presentation"];
     let datasets = data["datasets"]
@@ -173,41 +324,70 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
     }
     let mut out = format!("<g font-family=\"{font}\" font-size=\"{font_size}\" fill=\"#333333\">");
     if !title.is_empty() {
-        out.push_str(&format!("<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"{title_size}\" font-weight=\"bold\">{}</text>",x+width/2.,y+(title_space+title_size)/2.,escape(title)));
+        out.push_str(&format!("<text{upright} x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-size=\"{title_size}\" font-weight=\"bold\">{}</text>",x+width/2.,y+(title_space+title_size)/2.,escape(title)));
     }
-    let label_style = &style["labels"];
-    let label_text = |s: usize, i: usize, value: f64, total: f64| {
-        let mut parts = Vec::new();
-        if label_style["show_series"] == true {
-            parts.push(
-                datasets
-                    .get(s)
-                    .and_then(|v| v["name"].as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            );
+    // Paint labels last. Later segments, area fills and doughnut holes
+    // must not cover text for an earlier point.
+    let mut annotation = String::new();
+    let total = values
+        .first()
+        .filter(|_| pie)
+        .map(|points| points.iter().map(|n| n.max(0.)).sum::<f64>())
+        .unwrap_or(0.);
+    let mut budget = crate::MAX_DOCUMENT_CONTENT_BYTES;
+    let annotations: Vec<Vec<_>> = values
+        .iter()
+        .enumerate()
+        .map(|(s, points)| {
+            points
+                .iter()
+                .enumerate()
+                .map(|(i, v)| data_label(element, s, i, *v, total, &mut budget))
+                .collect()
+        })
+        .collect();
+    let outside = annotations
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|label| label.position == "outEnd");
+    if kind == "Bar" {
+        let max_width = outside
+            .clone()
+            .map(|label| label.text.chars().count())
+            .max()
+            .unwrap_or(0);
+        if max_width > 0 {
+            if style["horizontal"] == true {
+                let space = (font_size * max_width as f64 * 0.65 + 6.).min(plot_w * 0.3);
+                plot_x += space;
+                plot_w -= space * 2.;
+            } else {
+                let space = (font_size * 1.4).min(plot_h * 0.15);
+                plot_y += space;
+                plot_h -= space * 2.;
+            }
         }
-        if label_style["show_category"] == true {
-            parts.push(
-                labels
-                    .get(i)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            );
+    }
+    let mut draw = |DataLabel { text, ink, .. }: &DataLabel<'_>, tx: f64, ty: f64, anchor: &str| {
+        let fill = ink.as_deref().unwrap_or("#111111");
+        let lines = text.lines().count().max(1);
+        let cy = ty - (lines - 1) as f64 * font_size * 0.55;
+        for (j, line) in text.lines().enumerate() {
+            let baseline = (cy + (j as f64 * 1.1 + 0.35) * font_size)
+                .clamp(y + font_size.min(height), y + height);
+            annotation.push_str(&format!(r#"<text{upright} x="{tx}" y="{baseline}" text-anchor="{anchor}" fill="{fill}">{}</text>"#,escape(line)));
         }
-        if label_style["show_value"] == true {
-            parts.push(label_number(value, label_style["number_format"].as_str()));
-        }
-        if label_style["show_percent"] == true && total > 0. {
-            parts.push(format!("{:.0}%", value / total * 100.));
-        }
-        parts.join(" ")
     };
     if pie {
         let points = values.first().map(Vec::as_slice).unwrap_or_default();
-        let total = points.iter().map(|n| n.max(0.)).sum::<f64>();
-        let radius = (plot_w.min(plot_h) * 0.49).max(1.);
+        let hole = if kind == "Doughnut" {
+            number(&style["hole_size"], 50.).clamp(10., 90.) / 100.
+        } else {
+            0.
+        };
+        let outside = outside.count() > 0;
+        let radius = (plot_w.min(plot_h) * if outside { 0.36 } else { 0.49 }).max(1.);
         let (cx, cy) = (plot_x + plot_w / 2., plot_y + plot_h / 2.);
         let mut angle = (-90. + number(&style["first_slice_angle"], 0.)).to_radians();
         for (i, value) in points.iter().enumerate().filter(|(_, n)| **n > 0.) {
@@ -221,18 +401,30 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
             } else {
                 out.push_str(&format!("<path d=\"M{cx},{cy} L{},{} A{radius},{radius} 0 {} 1 {},{} Z\" fill=\"{fill}\"/>",cx+radius*angle.cos(),cy+radius*angle.sin(),u8::from(delta>std::f64::consts::PI),cx+radius*next.cos(),cy+radius*next.sin()));
             }
-            let label = label_text(0, i, *value, total);
-            if !label.is_empty() {
-                let r = radius * 0.75;
+            if let Some(label) = &annotations[0][i] {
                 let a = angle + delta / 2.;
-                out.push_str(&format!("<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"#111111\">{}</text>",cx+r*a.cos(),cy+r*a.sin(),escape(&label)));
+                let r = match label.position {
+                    "outEnd" => radius + font_size,
+                    "inEnd" => (radius - font_size).max(radius * (1. + hole) / 2.),
+                    "ctr" => radius * (1. + hole) / 2.,
+                    "inBase" => (radius * hole + font_size).min(radius * (1. + hole) / 2.),
+                    _ => radius * (0.75_f64.max((1. + hole) / 2.)),
+                };
+                let anchor = if label.position != "outEnd" || a.cos().abs() < 0.2 {
+                    "middle"
+                } else if a.cos() > 0. {
+                    "start"
+                } else {
+                    "end"
+                };
+                draw(label, cx + r * a.cos(), cy + r * a.sin(), anchor);
             }
             angle = next;
         }
         if kind == "Doughnut" {
             out.push_str(&format!(
                 "<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{}\" fill=\"white\"/>",
-                radius * number(&style["hole_size"], 50.).clamp(10., 90.) / 100.
+                radius * hole
             ));
         }
     } else {
@@ -246,38 +438,21 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
             number(&axis["maximum"], ((raw_max * 1.05) / step).ceil() * step).max(minimum + step);
         let horizontal = style["horizontal"] == true;
         let point_count = values.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        let xs = if kind == "Scatter" {
-            labels
-                .iter()
-                .take(point_count)
-                .map(|v| {
-                    v.as_str()?
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .map(|n| n.clamp(-1e100, 1e100))
-                })
-                .collect::<Option<Vec<_>>>()
-        } else {
-            None
-        };
-        let xmin = xs
-            .as_ref()
-            .map(|v| v.iter().copied().fold(f64::INFINITY, f64::min))
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.);
-        let xmax = xs
-            .as_ref()
-            .map(|v| v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
-            .filter(|n| n.is_finite())
-            .unwrap_or(1.);
-        let category_position = |i: usize| {
-            xs.as_ref()
-                .and_then(|v| v.get(i))
-                .map(|v| (*v - xmin) / (xmax - xmin).max(1e-9))
-                .unwrap_or((i as f64 + 0.5) / point_count as f64)
-        };
-        let value_position = |v: f64| (v - minimum) / (maximum - minimum);
+        let scatter = (kind == "Scatter").then(|| {
+            ScatterScale::new(
+                cat_axis,
+                values.iter().enumerate().flat_map(|(s, series)| {
+                    (0..series.len()).filter_map(move |i| scatter_x(&datasets[s], i))
+                }),
+            )
+        });
+        let mode = style["scatter_style"].as_str().unwrap_or("marker");
+        let connect =
+            scatter.is_some() && matches!(mode, "line" | "lineMarker" | "smooth" | "smoothMarker");
+        let markers = scatter.is_none() || !matches!(mode, "line" | "smooth" | "none");
+        let category_position =
+            |i: usize| direction(cat_axis, (i as f64 + 0.5) / point_count as f64);
+        let value_position = |v: f64| direction(axis, (v - minimum) / (maximum - minimum));
         if axis["hidden"] != true {
             let ticks = ((maximum - minimum) / step).ceil().clamp(0., 100.) as usize;
             for i in 0..=ticks {
@@ -295,7 +470,7 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
                     )
                 };
                 out.push_str(&format!(
-                    "<text x=\"{tx}\" y=\"{ty}\" text-anchor=\"{}\">{}</text>",
+                    "<text{upright} x=\"{tx}\" y=\"{ty}\" text-anchor=\"{}\">{}</text>",
                     if horizontal { "middle" } else { "end" },
                     escape(&label_number(v, axis["number_format"].as_str()))
                 ));
@@ -321,13 +496,48 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
             plot_y + plot_h,
             plot_x + plot_w
         ));
+        if let Some(scale) = &scatter
+            && cat_axis["hidden"] != true
+        {
+            for tick in 0..=100 {
+                let value = scale.min + tick as f64 * scale.step;
+                if value > scale.max + scale.step * 0.001 {
+                    break;
+                }
+                let tx = plot_x + scale.position(cat_axis, value) * plot_w;
+                if cat_axis["major_gridlines"] == true {
+                    let stroke = color(&cat_axis["grid_color"], "#D3DAE2");
+                    let width = number(&cat_axis["grid_width"], 1.).clamp(0., 10.);
+                    out.push_str(&format!("<line x1=\"{tx}\" y1=\"{plot_y}\" x2=\"{tx}\" y2=\"{}\" stroke=\"{stroke}\" stroke-width=\"{width}\"/>",plot_y+plot_h));
+                }
+                out.push_str(&format!(
+                    "<text{upright} x=\"{tx}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
+                    plot_y + plot_h + font_size + 7.,
+                    escape(&label_number(value, cat_axis["number_format"].as_str()))
+                ));
+            }
+        }
         let baseline = value_position(0.).clamp(0., 1.);
         for (si, series) in values.iter().enumerate() {
             let fill = series_color(si);
             let mut coordinates = Vec::new();
+            let mut previous = None;
             for (i, value) in series.iter().enumerate() {
-                let category = category_position(i);
                 let fraction = value_position(*value);
+                let category = if let Some(scale) = &scatter {
+                    let Some(x) = scatter_x(&datasets[si], i) else {
+                        previous = None;
+                        continue;
+                    };
+                    let t = scale.position(cat_axis, x);
+                    if !(0.0..=1.0).contains(&t) || !(0.0..=1.0).contains(&fraction) {
+                        previous = None;
+                        continue;
+                    }
+                    t
+                } else {
+                    category_position(i)
+                };
                 let (px, py) = if horizontal {
                     (plot_x + fraction * plot_w, plot_y + category * plot_h)
                 } else {
@@ -355,32 +565,60 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
                         "<rect x=\"{rx}\" y=\"{ry}\" width=\"{rw}\" height=\"{rh}\" fill=\"{}\"/>",
                         point_color(si, i)
                     ));
-                    let label = label_text(si, i, *value, 0.);
-                    if !label.is_empty() {
-                        out.push_str(&format!(
-                            "<text x=\"{}\" y=\"{}\" text-anchor=\"{}\" fill=\"#111111\">{}</text>",
-                            if horizontal { px + 5. } else { px + offset },
-                            if horizontal {
-                                py + offset + font_size * 0.35
+                    if let Some(label) = &annotations[si][i] {
+                        let (base, end) = if horizontal {
+                            (plot_x + baseline * plot_w, px)
+                        } else {
+                            (plot_y + (1. - baseline) * plot_h, py)
+                        };
+                        let forward = if end == base {
+                            horizontal != (axis["reversed"] == true)
+                        } else {
+                            end > base
+                        };
+                        let sign = if forward { 1. } else { -1. };
+                        let pad = if horizontal { 5. } else { font_size * 0.85 };
+                        let (pos, side) = match label.position {
+                            "ctr" => ((base + end) / 2., 0.),
+                            "inBase" => (base + sign * pad, sign),
+                            "inEnd" => (end - sign * pad, -sign),
+                            _ => (end + sign * pad, sign),
+                        };
+                        if horizontal {
+                            let anchor = if side == 0. {
+                                "middle"
+                            } else if side > 0. {
+                                "start"
                             } else {
-                                py - 7.
-                            },
-                            if horizontal { "start" } else { "middle" },
-                            escape(&label)
-                        ));
+                                "end"
+                            };
+                            draw(label, pos, py + offset, anchor);
+                        } else {
+                            draw(label, px + offset, pos, "middle");
+                        }
                     }
                 } else {
-                    coordinates.push((px, py));
-                    out.push_str(&format!(
-                        "<circle cx=\"{px}\" cy=\"{py}\" r=\"3\" fill=\"{fill}\"/>"
-                    ));
-                    let label = label_text(si, i, *value, 0.);
-                    if !label.is_empty() {
+                    if scatter.is_none() {
+                        coordinates.push((px, py));
+                    }
+                    if connect && let Some((prev_x, prev_y)) = previous.replace((px, py)) {
+                        out.push_str(&format!("<line x1=\"{prev_x}\" y1=\"{prev_y}\" x2=\"{px}\" y2=\"{py}\" stroke=\"{fill}\" stroke-width=\"2\"/>"));
+                    }
+                    if markers {
                         out.push_str(&format!(
-                            "<text x=\"{px}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
-                            py - 7.,
-                            escape(&label)
+                            "<circle cx=\"{px}\" cy=\"{py}\" r=\"3\" fill=\"{fill}\"/>"
                         ));
+                    }
+                    if let Some(label) = &annotations[si][i] {
+                        let distance = font_size * 0.55 + 5.;
+                        let (tx, ty, anchor) = match label.position {
+                            "ctr" => (px, py, "middle"),
+                            "b" => (px, py + distance, "middle"),
+                            "r" => (px + 7., py, "start"),
+                            "l" => (px - 7., py, "end"),
+                            _ => (px, py - distance, "middle"),
+                        };
+                        draw(label, tx, ty, anchor);
                     }
                 }
             }
@@ -396,7 +634,7 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
                 out.push_str(&format!("<polyline points=\"{points}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"2\"/>"));
             }
         }
-        if cat_axis["hidden"] != true {
+        if scatter.is_none() && cat_axis["hidden"] != true {
             for (i, label) in labels.iter().take(point_count).enumerate() {
                 let (tx, ty) = if horizontal {
                     (
@@ -410,24 +648,30 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
                     )
                 };
                 out.push_str(&format!(
-                    "<text x=\"{tx}\" y=\"{ty}\" text-anchor=\"{}\">{}</text>",
+                    "<text{upright} x=\"{tx}\" y=\"{ty}\" text-anchor=\"{}\">{}</text>",
                     if horizontal { "end" } else { "middle" },
                     escape(label.as_str().unwrap_or_default())
                 ));
             }
         }
         if let Some(t) = axis["title"].as_str().filter(|v| !v.is_empty()) {
-            out.push_str(&format!("<text transform=\"translate({}, {}) rotate(-90)\" text-anchor=\"middle\">{}</text>",x+font_size,plot_y+plot_h/2.,escape(t)));
+            let axis = crate::slides::Flip {
+                horizontal: reflection.vertical,
+                vertical: reflection.horizontal,
+            }
+            .text_style();
+            out.push_str(&format!("<g transform=\"translate({}, {}) rotate(-90)\"><text{axis} text-anchor=\"middle\">{}</text></g>",x+font_size,plot_y+plot_h/2.,escape(t)));
         }
         if let Some(t) = cat_axis["title"].as_str().filter(|v| !v.is_empty()) {
             out.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
+                "<text{upright} x=\"{}\" y=\"{}\" text-anchor=\"middle\">{}</text>",
                 plot_x + plot_w / 2.,
                 plot_y + plot_h + font_size * 2.5,
                 escape(t)
             ));
         }
     }
+    out.push_str(&annotation);
     if show_legend {
         let items: Vec<(String, String)> = if pie {
             labels
@@ -485,7 +729,7 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
             y + height - 10.
         };
         for ((name, fill), item_width) in items.into_iter().zip(item_widths) {
-            out.push_str(&format!("<rect x=\"{lx}\" y=\"{}\" width=\"9\" height=\"9\" fill=\"{fill}\"/><text x=\"{}\" y=\"{ly}\">{}</text>",ly-9.,lx+14.,escape(&name)));
+            out.push_str(&format!("<rect x=\"{lx}\" y=\"{}\" width=\"9\" height=\"9\" fill=\"{fill}\"/><text{upright} x=\"{}\" y=\"{ly}\">{}</text>",ly-9.,lx+14.,escape(&name)));
             if side_legend {
                 ly += font_size + 10.;
             } else {
@@ -500,6 +744,22 @@ pub fn render_chart_svg(element: &Value, x: f64, y: f64, width: f64, height: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scatter_extent_includes_later_series_and_gaps_break_lines() {
+        let chart = serde_json::json!({"chart_type":"Scatter","data":{"datasets":[
+            {"values":[2,4,6,8],"x_values":[2,null,4,6]},
+            {"values":[3,5],"x_values":[10,-2]}],"presentation":{"scatter_style":"lineMarker"}}});
+        let svg = render_chart_svg(&chart, 0., 0., 500., 300.);
+        let xs: Vec<f64> = svg
+            .split("<circle cx=\"")
+            .skip(1)
+            .map(|s| s.split('"').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(xs.len(), 5);
+        assert!(xs[4] < xs[0] && xs[3] > xs[2]);
+        assert!(((xs[0] - xs[4]) / (xs[3] - xs[4]) - 1. / 3.).abs() < 1e-6);
+        assert_eq!(svg.matches("stroke-width=\"2\"").count(), 2);
+    }
     #[test]
     fn chart_strings_and_color_fallbacks_cannot_inject_svg_markup() {
         let element = serde_json::json!({"chart_type":"Pie","data":{"labels":["<script>category</script>"],"datasets":[{"name":"unsafe","values":[1],"color":"\"/><script>color</script>"}],"presentation":{"title":"<script>title</script>","show_legend":true,"point_colors":[["\" onload=\"alert(1)"]]}}});

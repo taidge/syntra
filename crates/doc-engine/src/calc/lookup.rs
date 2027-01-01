@@ -30,9 +30,6 @@ fn exact_key_matches(key: &CellValue, search: &CellValue) -> bool {
 impl FormulaEvaluator<'_> {
     pub(super) fn fn_vlookup(&self, args: &[Expr]) -> CellValue {
         // VLOOKUP(search_key, range, col_index, [is_sorted])
-        if args.len() < 3 || args.len() > 4 {
-            return CellValue::Error("VLOOKUP requires 3 or 4 arguments".into());
-        }
         let search = self.eval_expr(&args[0]);
         if matches!(search, CellValue::Error(_)) {
             return search;
@@ -49,7 +46,7 @@ impl FormulaEvaluator<'_> {
             Some(n) => {
                 let idx = n as u32;
                 if idx < 1 {
-                    return CellValue::Error("VLOOKUP column index must be >= 1".into());
+                    return CellValue::Error("#VALUE!".into());
                 }
                 idx - 1 // 0-based offset from range start col
             }
@@ -102,7 +99,10 @@ impl FormulaEvaluator<'_> {
         }
         candidate.map_or_else(
             || CellValue::Error("#N/A".into()),
-            |row| sheet.resolve_cell(&CellRef::new(row, target_col)),
+            |row| match sheet.resolve_cell(&CellRef::new(row, target_col)) {
+                CellValue::Empty => CellValue::Number(0.0),
+                value => value,
+            },
         )
     }
 }

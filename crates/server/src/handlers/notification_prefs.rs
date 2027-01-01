@@ -1,5 +1,5 @@
+use crate::database::RunQueryDsl;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -43,13 +43,7 @@ pub async fn list_preferences(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match np::notification_preferences
         .filter(np::user_id.eq(&uid))
@@ -124,13 +118,7 @@ pub async fn set_preference(req: &mut Request, depot: &mut Depot, res: &mut Resp
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let preference = NewNotificationPreference {
         id: Uuid::new_v4().to_string(),

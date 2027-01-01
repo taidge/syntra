@@ -1,12 +1,19 @@
 use super::{
     CalculationStats, CellRef, CellValue, EVALUATION, EvaluationScope, Expr, FormulaReference,
-    Sheet, cached_formula, formula_body,
+    NamedRange, Sheet, cached_formula, formula_body,
 };
 use std::collections::HashMap;
+use uuid::Uuid;
 
 pub(super) type CellKey = (usize, u32, u32);
 
+type Bindings<'a> = HashMap<Option<Uuid>, HashMap<String, &'a NamedRange>>;
+
 pub(super) struct WorkbookView<'a> {
+    day_offset: f64,
+    now: std::cell::OnceCell<f64>,
+    bindings: Bindings<'a>,
+    sheet_ids: HashMap<Uuid, usize>,
     pub(super) sheets: &'a [Sheet],
     names: HashMap<String, usize>,
 }
@@ -15,19 +22,57 @@ pub(super) struct WorkbookView<'a> {
 pub(super) struct FormulaEvaluator<'a> {
     pub(super) view: &'a WorkbookView<'a>,
     pub(super) index: usize,
+    pub(super) position: Option<(u32, u32)>,
 }
 
 impl<'a> WorkbookView<'a> {
     pub(super) fn new(sheets: &'a [Sheet]) -> Self {
+        Self::with_names(sheets, &[], false)
+    }
+
+    pub(super) fn with_names(
+        sheets: &'a [Sheet],
+        ranges: &'a [NamedRange],
+        date1904: bool,
+    ) -> Self {
+        let mut bindings = Bindings::new();
+        let mut sheet_ids = HashMap::new();
+        if !ranges.is_empty() {
+            sheet_ids.extend(sheets.iter().enumerate().map(|(i, s)| (s.id, i)));
+            for range in ranges {
+                bindings
+                    .entry(range.scope_sheet_id)
+                    .or_default()
+                    .insert(range.name.to_lowercase(), range);
+            }
+        }
         let mut names = HashMap::with_capacity(sheets.len());
         for (index, sheet) in sheets.iter().enumerate() {
             names.entry(sheet.name.to_lowercase()).or_insert(index);
         }
-        Self { sheets, names }
+        Self {
+            sheets,
+            names,
+            bindings,
+            sheet_ids,
+            day_offset: if date1904 { 24107.0 } else { 25569.0 },
+            now: Default::default(),
+        }
+    }
+
+    /// One UTC instant per calculation pass, shared by all sheets and volatile calls.
+    pub(super) fn now_serial(&self) -> f64 {
+        *self.now.get_or_init(|| {
+            self.day_offset + chrono::Utc::now().timestamp_millis() as f64 / 86_400_000.
+        })
     }
 
     pub(super) fn at(&self, index: usize) -> FormulaEvaluator<'_> {
-        FormulaEvaluator { view: self, index }
+        FormulaEvaluator {
+            view: self,
+            index,
+            position: None,
+        }
     }
 
     fn evaluate_targets(&self, targets: &[(usize, CellRef)]) -> Vec<CellValue> {
@@ -120,17 +165,100 @@ impl FormulaEvaluator<'_> {
         }
     }
 
-    pub(super) fn range_argument<'b>(
+    pub(super) fn on_id(&self, id: Uuid) -> Result<Self, CellValue> {
+        self.view
+            .sheet_ids
+            .get(&id)
+            .map(|&index| self.view.at(index))
+            .ok_or_else(ref_error)
+    }
+
+    pub(super) fn named(&self, owner: Option<&str>, name: &str) -> Result<&NamedRange, CellValue> {
+        let scope = self.view.sheets[self.on_sheet(owner)?.index].id;
+        let lookup = |key| self.view.bindings.get(&key)?.get(name).copied();
+        let range = lookup(Some(scope))
+            .or_else(|| if owner.is_none() { lookup(None) } else { None })
+            .ok_or_else(|| CellValue::Error("#NAME?".into()))?;
+        if range.invalid_reference {
+            return Err(ref_error());
+        }
+        Ok(range)
+    }
+
+    pub(super) fn name_areas<'b>(
         &self,
-        expr: &'b Expr,
+        range: &'b NamedRange,
+    ) -> Result<impl Iterator<Item = super::NamedArea> + 'b, CellValue> {
+        range
+            .areas(
+                |scope, key| {
+                    self.view
+                        .bindings
+                        .get(&scope)?
+                        .get(&key.to_lowercase())
+                        .copied()
+                        .cloned()
+                },
+                |area, kind| {
+                    let sheet = self
+                        .on_id(area.sheet_id)
+                        .map_err(|_| "Missing name target")?;
+                    let size = area.range.size()?;
+                    if size > super::MAX_RANGE_CELLS as usize || !super::charge_calculation(size) {
+                        return Err("Name expansion budget exceeded".into());
+                    }
+                    area.range
+                        .read_argument(kind, |r, c| Some(sheet.resolve_cell(&CellRef::new(r, c))))
+                },
+            )
+            .map_err(|_| ref_error())
+    }
+
+    pub(super) fn range_argument(
+        &self,
+        expr: &Expr,
         label: &str,
-    ) -> Result<(Self, &'b CellRef, &'b CellRef), CellValue> {
+    ) -> Result<(Self, CellRef, CellRef), CellValue> {
         match expr {
-            Expr::Range(start, end) => Ok((self.range_sheet(start, end)?, &start.cell, &end.cell)),
+            Expr::Name(owner, name) => {
+                let range = self.named(owner.as_deref(), name)?;
+                let mut areas = self.name_areas(range)?;
+                let first = areas.next().ok_or_else(ref_error)?;
+                if areas.next().is_some() {
+                    return Err(CellValue::Error("#VALUE!".into()));
+                }
+                Ok((
+                    self.on_id(first.sheet_id)?,
+                    first.range.start,
+                    first.range.end,
+                ))
+            }
+            Expr::Spill(reference) => {
+                let owner = self.on_sheet(reference.sheet.as_deref())?;
+                let first = &reference.cell;
+                let cells = &owner.view.sheets[owner.index].cells;
+                let cell = cells.get(first).ok_or_else(ref_error)?;
+                let Some(array @ super::ArrayFormula::Dynamic { .. }) = cell.array else {
+                    return Err(ref_error());
+                };
+                if let CellValue::Error(_) = cell.value {
+                    return Err(cell.value.clone());
+                }
+                let end = array.end(first).ok_or_else(ref_error)?;
+                if !cells.contains_key(&end) {
+                    return Err(ref_error());
+                }
+                Ok((owner, first.clone(), end))
+            }
+            Expr::Range(start, end) => Ok((
+                self.range_sheet(start, end)?,
+                start.cell.clone(),
+                end.cell.clone(),
+            )),
             Expr::CellRef(reference) => Ok((
                 self.on_sheet(reference.sheet.as_deref())?,
-                &reference.cell,
-                &reference.cell,
+                reference.cell.clone(),
+                reference.cell.clone(),
             )),
             Expr::RefError => Err(ref_error()),
             _ => Err(CellValue::Error(format!(
@@ -150,7 +278,29 @@ impl FormulaEvaluator<'_> {
     }
 
     fn schedule_dependencies(&self, expr: &Expr, stack: &mut Vec<(CellKey, bool)>) {
+        // Resolving a dynamic bound reads live cells. Defer that work until
+        // evaluation, when the formula's cycle guard is active.
+        let planned = |arg: &Expr| {
+            if let Expr::Name(owner, name) = arg
+                && self
+                    .named(owner.as_deref(), name)
+                    .ok()?
+                    .reference
+                    .area()
+                    .is_none()
+            {
+                return None;
+            }
+            self.range_argument(arg, "dependency").ok()
+        };
         match expr {
+            Expr::Name(..) | Expr::Spill(_) => {
+                if let Some((sheet, start, end)) = planned(expr)
+                    && start == end
+                {
+                    sheet.schedule_formula(&start, stack);
+                }
+            }
             Expr::CellRef(reference) => {
                 if let Ok(sheet) = self.on_sheet(reference.sheet.as_deref()) {
                     sheet.schedule_formula(&reference.cell, stack);
@@ -173,14 +323,11 @@ impl FormulaEvaluator<'_> {
                 // Numeric aggregates read all arguments. Other functions may
                 // skip arguments or select only part of a range. Their selected
                 // dependencies enter this planner through resolve_cell at runtime.
-                if matches!(
-                    name.as_str(),
-                    "SUM" | "AVG" | "AVERAGE" | "COUNT" | "COUNTA" | "MIN" | "MAX"
-                ) {
+                if name.aggregate() {
                     for arg in args {
-                        if let Expr::Range(start, end) = arg {
-                            if let Ok(sheet) = self.range_sheet(start, end) {
-                                for cell in Sheet::expand_range(&start.cell, &end.cell) {
+                        if matches!(arg, Expr::Range(..) | Expr::Name(..) | Expr::Spill(_)) {
+                            if let Some((sheet, start, end)) = planned(arg) {
+                                for cell in Sheet::expand_range(&start, &end) {
                                     sheet.schedule_formula(&cell, stack);
                                 }
                             }
@@ -209,7 +356,16 @@ pub fn evaluate_cells(sheets: &[Sheet], targets: &[(usize, CellRef)]) -> Vec<Cel
 
 /// Update every formula cache with a single workbook-wide calculation pass.
 pub fn recalculate_sheets(sheets: &mut [Sheet]) -> CalculationStats {
+    recalculate_with_names(sheets, &[], false)
+}
+
+pub fn recalculate_with_names(
+    sheets: &mut [Sheet],
+    ranges: &[NamedRange],
+    date1904: bool,
+) -> CalculationStats {
     let _scope = EvaluationScope::enter();
+    super::spill::project(sheets, ranges, date1904);
     let mut targets: Vec<_> = sheets
         .iter()
         .enumerate()
@@ -217,12 +373,12 @@ pub fn recalculate_sheets(sheets: &mut [Sheet]) -> CalculationStats {
             sheet
                 .cells
                 .iter()
-                .filter(|(_, cell)| cell.formula.is_some())
+                .filter(|(_, cell)| cell.formula.is_some() || cell.array.is_some())
                 .map(move |(reference, _)| (index, reference.clone()))
         })
         .collect();
     targets.sort_unstable_by_key(|(index, cell)| (*index, cell.row, cell.col));
-    let results = WorkbookView::new(sheets).evaluate_targets(&targets);
+    let results = WorkbookView::with_names(sheets, ranges, date1904).evaluate_targets(&targets);
     for ((index, cell), result) in targets.into_iter().zip(results) {
         if let Some(cell) = sheets[index].cells.get_mut(&cell) {
             cell.value = result;
@@ -252,6 +408,61 @@ mod tests {
             matches!(value, CellValue::Error(e) if e == expected),
             "expected {expected}, got {value:?}"
         );
+    }
+
+    #[test]
+    fn local_names_resolve_per_owner_in_lookups_custom_rules_and_cycles() {
+        use crate::calc::{DataValidation, ValidationRule, validate_custom_formulas};
+        let mut book = Workbook::new("Scoped".into());
+        let owner = book.sheets[0].id;
+        let data = book.add_sheet("Inputs".into());
+        data.set_cell(0, 0, CellValue::Number(2.));
+        data.set_cell(1, 0, CellValue::Number(7.));
+        data.set_formula(0, 1, "=A1*3".into());
+        data.set_formula(1, 1, "=A2*3".into());
+        let target = data.id;
+        let local = |name: &str, id, start, end| NamedRange {
+            scope_sheet_id: Some(owner),
+            ..NamedRange::rectangle(name, id, start, end)
+        };
+        let a1 = CellRef::new(0, 0);
+        book.named_ranges = vec![
+            local("TableData", target, a1.clone(), CellRef::new(1, 1)),
+            local("XFE1", target, a1.clone(), a1),
+            local("LoopValue", owner, CellRef::new(3, 0), CellRef::new(3, 0)),
+        ];
+        let sheet = &mut book.sheets[0];
+        sheet.set_formula(0, 0, "=VLOOKUP(7,TableData,2,FALSE)".into());
+        sheet.set_formula(1, 0, r#"=COUNTIF(tabledata,">5")"#.into());
+        sheet.set_formula(2, 0, "=XFE1+5".into());
+        sheet.set_formula(3, 0, "=LoopValue".into());
+        book.sheets[1].set_formula(0, 2, "=XFE1".into());
+        book.recalculate();
+        let result = |row| &book.sheets[0].get_cell(row, 0).unwrap().value;
+        number(result(0), 21.);
+        number(result(1), 3.);
+        number(result(2), 7.);
+        error(result(3), "Circular reference");
+        error(&book.sheets[1].get_cell(0, 2).unwrap().value, "#NAME?");
+        let validation = DataValidation {
+            range_start: CellRef::new(0, 0),
+            range_end: CellRef::new(1, 0),
+            rule: ValidationRule::CustomFormula("=XFE1=2".into()),
+            input_message: None,
+            error_message: None,
+        };
+        for (index, valid) in [(0, true), (1, false)] {
+            assert_eq!(
+                validate_custom_formulas(
+                    &book.sheets,
+                    &book.named_ranges,
+                    book.metadata.date1904,
+                    [(index, CellRef::new(1, 0), &validation)]
+                )
+                .is_ok(),
+                valid
+            );
+        }
     }
 
     #[test]

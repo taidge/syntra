@@ -14,10 +14,17 @@ pub struct PositionedCell<'a> {
 
 impl SlideTable {
     pub fn validate_grid(&self) -> Result<(), String> {
+        self.grid_owners().map(drop)
+    }
+
+    /// Row-major index of the owning cell. Sparse native tables can have holes.
+    /// Every occupied slot is visited exactly once, including merged rectangles.
+    pub fn grid_owners(&self) -> Result<Vec<Option<&SlideTableCell>>, String> {
         self.check_grid()
             .map_err(|reason| format!("Slide table {}: {reason}", self.id))
     }
-    fn check_grid(&self) -> Result<(), String> {
+
+    fn check_grid(&self) -> Result<Vec<Option<&SlideTableCell>>, String> {
         let table = self;
         let rows = table.row_heights.len();
         let columns = table.column_widths.len();
@@ -25,7 +32,7 @@ impl SlideTable {
             return Err("cell or axis budget exceeded".into());
         }
         if rows == 0 && columns == 0 && self.cells.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if rows == 0 || columns == 0 {
             return Err("incomplete grid".into());
@@ -53,7 +60,7 @@ impl SlideTable {
         {
             return Err("Native table grid dimensions must be finite and positive".into());
         }
-        let mut owners = vec![false; grid];
+        let mut owners = vec![None; grid];
         for cell in &table.cells {
             let row_end = cell
                 .row
@@ -71,14 +78,13 @@ impl SlideTable {
             for row in cell.row..row_end {
                 for column in cell.column..column_end {
                     let owner = &mut owners[row * columns + column];
-                    if *owner {
+                    if owner.replace(cell).is_some() {
                         return Err("Native table merge owners overlap".into());
                     }
-                    *owner = true;
                 }
             }
         }
-        Ok(())
+        Ok(owners)
     }
 }
 
@@ -127,6 +133,7 @@ pub fn table_render_cells(table: &SlideTable) -> Result<Vec<PositionedCell<'_>>,
 /// before emitting a cell so neither renderer can silently draw a partial table.
 pub fn render_table(
     value: &Value,
+    colors: LayerColors<'_>,
     mut emit: impl FnMut(Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let id = value["id"].as_str().unwrap_or("unknown");
@@ -139,7 +146,8 @@ pub fn render_table(
             return Err(format!("Slide table {id}: cell or axis budget exceeded"));
         }
     }
-    let table = SlideTable::deserialize(value).map_err(|e| format!("Slide table {id}: {e}"))?;
+    let mut table = SlideTable::deserialize(value).map_err(|e| format!("Slide table {id}: {e}"))?;
+    colors.table_text(&mut table.cells);
     for layout in table_render_cells(&table)? {
         let cell = layout.cell;
         emit(
@@ -168,6 +176,7 @@ mod tests {
         assert!(table_render_cells(&t).unwrap().is_empty());
         t.cells = (0..MAX_TABLE_CELLS)
             .map(|i| SlideTableCell {
+                text_levels: Default::default(),
                 row: i / 250,
                 column: i % 250,
                 row_span: 1,
@@ -176,6 +185,8 @@ mod tests {
                 background_color: None,
                 borders: Default::default(),
                 text_layout: SlideTextLayout {
+                    clip_horizontal: false,
+                    vertical_overflow: VerticalOverflow::Overflow,
                     wrap: false,
                     vertical_alignment: "top".into(),
                     inset_left: 0.,

@@ -17,7 +17,7 @@ use syntra_doc_engine::calc::{
     AxisEdit, CellValue, ConditionalRule, MergedRange as ModelMergedRange, SheetAxis,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
 struct MergedRange {
     start: (u32, u32),
     end: (u32, u32),
@@ -145,29 +145,31 @@ fn append_array_entry(object: &mut serde_json::Value, key: &str, entry: serde_js
 }
 
 fn resolve_named_range(
-    content: &impl for<'a> std::ops::Index<&'a str, Output = serde_json::Value>,
+    content: &grid::Native,
+    active: usize,
     name: &str,
 ) -> Option<(usize, MergedRange)> {
-    let range = content["named_ranges"].as_array()?.iter().find(|range| {
-        range["invalid_reference"] != true
-            && range["name"]
-                .as_str()
-                .is_some_and(|stored| stored.eq_ignore_ascii_case(name.trim()))
-    })?;
-    let sheet = content["sheets"]
-        .as_array()?
-        .iter()
-        .position(|sheet| sheet["id"] == range["sheet_id"])?;
-    let coord = |value: &serde_json::Value| {
-        let row = u32::try_from(value["row"].as_u64()?).ok()?;
-        let col = u32::try_from(value["col"].as_u64()?).ok()?;
-        (row < NUM_ROWS && col < NUM_COLS).then_some((row, col))
+    let ids = content.records.ids();
+    let owner = *ids.get(active)?;
+    let name = name.trim().to_lowercase();
+    let range = content
+        .named_ranges()
+        .into_iter()
+        .filter(|r| r.name.to_lowercase() == name && r.scope_sheet_id.is_none_or(|id| id == owner))
+        .max_by_key(|r| r.scope_sheet_id.is_some())?;
+    let area = range.reference.area()?;
+    let sheet = ids.iter().position(|&id| id == area.sheet_id)?;
+    if range.invalid_reference || !content.visibility(sheet).is_visible() {
+        return None;
+    }
+    let coord = |p: syntra_doc_engine::CellRef| {
+        (p.row < NUM_ROWS && p.col < NUM_COLS).then_some((p.row, p.col))
     };
     Some((
         sheet,
         MergedRange {
-            start: coord(&range["start"])?,
-            end: coord(&range["end"])?,
+            start: coord(area.range.start.clone())?,
+            end: coord(area.range.end.clone())?,
         }
         .normalized(),
     ))
@@ -262,7 +264,7 @@ struct CellStyle {
     border_details: serde_json::Value,
     wrap_text: Option<bool>,
     vertical_align: Option<String>,
-    /// Horizontal alignment: "", "left", "center" or "right".
+    /// Blank or general follows the calculated value.
     align: String,
     /// Background colour as a CSS hex string (empty = none).
     fill_color: String,
@@ -369,7 +371,8 @@ fn style_to_value(style: &CellStyle) -> serde_json::Value {
             match style.align.as_str() {
                 "center" => "Center",
                 "right" => "Right",
-                _ => "Left",
+                "left" => "Left",
+                _ => "General",
             }
             .to_string(),
         ),
@@ -718,7 +721,7 @@ mod eval_tests {
     #[test]
     fn avg_range() {
         let cells = make(&[((0, 0, 0), "10"), ((0, 1, 0), "20")]);
-        assert_eq!(evaluate("AVG(A1:A2)", 0, &cells).unwrap(), 15.0);
+        assert_eq!(evaluate("AVERAGE(A1:A2)", 0, &cells).unwrap(), 15.0);
     }
 
     #[test]
@@ -835,14 +838,23 @@ mod eval_tests {
 
     #[test]
     fn name_box_resolves_named_ranges_to_their_sheet_and_selection() {
-        let content = serde_json::json!({"sheets":[{"id":"first"},{"id":"second"}],"named_ranges":[{
-            "name":"Sales","sheet_id":"second","start":{"row":1,"col":2},"end":{"row":5,"col":3}
-        }]});
-        let (sheet, range) = super::resolve_named_range(&content, " sales ").unwrap();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let content = super::grid::Native::from_doc(
+            serde_json::json!({"sheets":[{"id":first},{"id":second}],"named_ranges":[
+                {"name":"Sales","sheet_id":second,"start":{"row":1,"col":2},"end":{"row":5,"col":3}},
+                {"name":"Sales","scope_sheet_id":second,"sheet_id":first,"start":{"row":0,"col":0},"end":{"row":2,"col":0}}
+            ]}),
+        );
+        let (sheet, range) = super::resolve_named_range(&content, 0, " sales ").unwrap();
         assert_eq!(sheet, 1);
         assert_eq!(range.start, (1, 2));
         assert_eq!(range.end, (5, 3));
-        assert!(super::resolve_named_range(&content, "unknown").is_none());
+        assert_eq!(
+            super::resolve_named_range(&content, 1, "Sales").unwrap().0,
+            0
+        );
+        assert!(super::resolve_named_range(&content, 0, "unknown").is_none());
     }
 
     #[test]

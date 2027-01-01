@@ -1,10 +1,9 @@
 use super::render_error;
 use std::io::{Cursor, Write as IoWrite};
 
+use crate::database::RunQueryDsl;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::OptionalExtension;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use uuid::Uuid;
 
@@ -207,13 +206,7 @@ pub async fn batch_move(req: &mut Request, depot: &mut Depot, res: &mut Response
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let target_folder = match load_accessible_target_folder(
         &mut conn,
@@ -335,13 +328,7 @@ pub async fn batch_tag(req: &mut Request, depot: &mut Depot, res: &mut Response)
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // The tag itself must belong to the requesting user.
     match t::tags
@@ -491,13 +478,7 @@ pub async fn batch_download(req: &mut Request, depot: &mut Depot, res: &mut Resp
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let buf = Cursor::new(Vec::new());
     let mut zip_writer = zip::ZipWriter::new(buf);
@@ -514,7 +495,7 @@ pub async fn batch_download(req: &mut Request, depot: &mut Depot, res: &mut Resp
             }
         };
         let data = match super::file_content::download(&mut conn, &state.storage, &file).await {
-            Ok((bytes, _)) => bytes,
+            Ok((output, _)) => output.data,
             Err(AppError::Storage(_) | AppError::NotFound(_)) => continue,
             Err(error) => {
                 render_error(res, error);
@@ -734,13 +715,7 @@ pub async fn batch_duplicate(req: &mut Request, depot: &mut Depot, res: &mut Res
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     let now = Utc::now();
     let owner_uuid: Uuid = uid.parse().unwrap_or_default();

@@ -1,6 +1,6 @@
 use salvo::prelude::*;
 
-use syntra_core::dto::ApiResponse;
+use syntra_core::{dto::ApiResponse, types::DocumentType};
 
 // ---------------------------------------------------------------------------
 // GET /capabilities  (Return server capabilities)
@@ -12,7 +12,8 @@ pub async fn get_capabilities(depot: &mut Depot, res: &mut Response) {
     let capabilities = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "features": {
-            "documents": ["writer", "calc", "slides", "whiteboard"],
+            "documents": DocumentType::ALL,
+            "exports": DocumentType::ALL.into_iter().map(|kind| (kind.as_str(), kind.exports())).collect::<std::collections::BTreeMap<_,_>>(),
             "collaboration": true,
             "comments": true,
             "versioning": true,

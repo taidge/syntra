@@ -4,6 +4,8 @@
 //! selectable text into real Writer paragraphs; it does not pretend to OCR an
 //! image-only page or reproduce arbitrary fixed-layout drawing instructions.
 
+mod anchors;
+pub use anchors::writer_anchor_origins;
 use lopdf::{Document, LoadOptions, Object, ObjectId};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -86,7 +88,7 @@ fn object_filter(id: ObjectId, object: &mut Object) -> Option<(ObjectId, Object)
     })
 }
 
-fn load_pdf(bytes: &[u8]) -> Result<(Document, PdfInfo), String> {
+pub(crate) fn load_pdf(bytes: &[u8]) -> Result<(Document, PdfInfo), String> {
     if bytes.len() > MAX_PDF_SOURCE_BYTES {
         return Err("PDF exceeds the 32 MiB processing limit".into());
     }

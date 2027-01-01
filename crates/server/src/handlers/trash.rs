@@ -1,10 +1,10 @@
+use crate::database::RunQueryDsl;
 use crate::database::models::File;
 use crate::database::schema::files::dsl as f;
 use crate::database::schema::room_members::dsl as rm;
 use crate::error::AppError;
 use chrono::Utc;
 use diesel::prelude::*;
-use horme::RunQueryDsl;
 use salvo::prelude::*;
 use syntra_core::dto::ApiResponse;
 
@@ -298,13 +298,7 @@ pub async fn empty_trash(req: &mut Request, depot: &mut Depot, res: &mut Respons
         return;
     }
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     // Fetch all trashed files to get paths and sizes.
     let trashed_files: Vec<File> = match f::files
@@ -376,13 +370,7 @@ pub async fn trash_count(depot: &mut Depot, res: &mut Response) {
         }
     };
 
-    let mut conn = match state.db.get() {
-        Ok(c) => c,
-        Err(e) => {
-            super::render_error(res, AppError::database(e));
-            return;
-        }
-    };
+    let mut conn = state.db.clone();
 
     match f::files
         .filter(f::owner_id.eq(&uid))
