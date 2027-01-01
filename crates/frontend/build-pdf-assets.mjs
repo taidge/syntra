@@ -3,30 +3,14 @@ import { cp, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
 import subsetFont from 'subset-font';
-import fontkit from '@pdf-lib/fontkit';
+import * as fontkit from 'fontkit';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const output = process.argv[2];
 if (!output) throw new Error('Pass the browser assets output directory.');
 const vendor = join(resolve(output), 'pdf-vendor');
 await mkdir(vendor, { recursive: true });
-for (const [source, target] of [
-  ['pdfjs-dist/legacy/build/pdf.mjs', 'pdf.mjs'],
-  ['pdfjs-dist/legacy/build/pdf.worker.mjs', 'pdf.worker.mjs'],
-  ['pdfjs-dist/web/pdf_viewer.css', 'pdf_viewer.css'],
-  ['pdfjs-dist/LICENSE', 'PDFJS-LICENSE.txt'],
-  ['pdf-lib/dist/pdf-lib.esm.min.js', 'pdf-lib.esm.min.js'],
-  ['pdf-lib/LICENSE.md', 'PDF-LIB-LICENSE.txt'],
-  ['@pdf-lib/fontkit/README.md', 'FONTKIT-README.txt'],
-]) await copyFile(join(root, 'node_modules', source), join(vendor, target));
-// fontkit's published ESM leaves pako external. Bundle it for native browser
-// modules, which cannot resolve npm bare specifiers without a runtime CDN.
-await build({ entryPoints: [join(root, 'node_modules/@pdf-lib/fontkit/dist/fontkit.es.js')], bundle: true, format: 'esm', platform: 'browser', target: 'es2022', minify: true, outfile: join(vendor, 'fontkit.es.min.js'), legalComments: 'eof' });
-for (const directory of ['cmaps', 'standard_fonts', 'wasm']) {
-  await cp(join(root, 'node_modules/pdfjs-dist', directory), join(vendor, directory), { recursive: true });
-}
 const ocr = join(vendor, 'tesseract');
 await mkdir(join(ocr, 'langs'), { recursive: true });
 for (const file of ['tesseract.esm.min.js', 'worker.min.js']) {
@@ -50,7 +34,7 @@ if (!await readFile(fontOutput).then(bytes => digest(bytes) === staticHash, () =
   if (!response.ok) throw new Error(`Unable to fetch bundled PDF font: HTTP ${response.status}`);
   const raw = Buffer.from(await response.arrayBuffer());
   if (digest(raw) !== 'd68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964') throw new Error('Bundled PDF font source checksum mismatch');
-  // pdf-lib's fontkit cannot reliably subset variable/composite CJK outlines.
+  // The annotation renderer cannot reliably subset variable/composite CJK outlines.
   // Pin the font to a regular, static TrueType instance using HarfBuzz WASM.
   // Shared glyphs must not advertise lower-codepoint radical/compatibility
   // aliases: Chrome may choose those aliases in an exported PDF's ToUnicode map.

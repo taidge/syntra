@@ -12,7 +12,7 @@ assert(web && installations.length, 'Pass the release web directory and one or m
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const assets = new Map([
   ['/', 'text/html'], ['/bootstrap.js', 'text/javascript'], ['/assets/site.css', 'text/css'],
-  ['/assets/pdf-editor.js', 'text/javascript'],
+  ['/assets/pdf-editor.js', 'text/javascript'], ['/assets/pdf-layer.js', 'text/javascript'], ['/assets/pdf-bridge.js', 'text/javascript'],
   ['/assets/syntra_frontend.js', 'text/javascript'], ['/assets/syntra_frontend_bg.wasm', 'application/wasm'],
 ].map(([url, contentType]) => [url, {contentType, body:readFileSync(resolve(web,
   url === '/' ? 'index.html' : url.slice(1)))}]));

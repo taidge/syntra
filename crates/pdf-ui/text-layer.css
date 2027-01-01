@@ -1,0 +1,8 @@
+.pdf-text-page .textLayer { position: absolute; inset: 0; overflow: hidden; user-select: text; }
+.pdf-text-page .pdf-text-box { position: absolute; display: block; overflow: visible; pointer-events: none; }
+.pdf-text-page .pdf-text-run {
+  position: absolute; display: block; left: 0; top: 0; font: 16px/1 sans-serif;
+  white-space: pre; transform-origin: 0 0; color: transparent; user-select: text;
+  cursor: text; pointer-events: auto; width: max-content; max-width: none;
+}
+.pdf-text-page .pdf-text-run::selection { background: #147df659; color: transparent; }

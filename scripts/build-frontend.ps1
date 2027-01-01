@@ -31,6 +31,10 @@ try {
     New-Item -ItemType Directory -Force -Path $assets | Out-Null
     & $Bindgen $wasm --target web --out-dir $assets --out-name syntra_frontend
     if ($LASTEXITCODE -ne 0) { throw 'wasm-bindgen failed' }
+    & cargo build --locked --release -p syntra-pdf-core --lib --target wasm32-unknown-unknown
+    if ($LASTEXITCODE -ne 0) { throw 'PDF worker build failed' }
+    & $Bindgen (Join-Path $metadata.target_directory 'wasm32-unknown-unknown/release/syntra_pdf_core.wasm') --target web --out-dir $assets
+    if ($LASTEXITCODE -ne 0) { throw 'PDF worker binding generation failed' }
     $resolved = & cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown
     if ($LASTEXITCODE -ne 0) { throw 'Could not locate the Sapid stylesheet from Cargo metadata.' }
     $sapid = ($resolved | ConvertFrom-Json).packages | Where-Object name -eq 'sapid'

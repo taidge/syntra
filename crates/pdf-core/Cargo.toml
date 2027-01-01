@@ -1,0 +1,21 @@
+[package]
+name = "syntra-pdf-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hayro = "0.9"
+lopdf = { version = "=0.47.0", default-features = false }
+ttf-parser = "0.25"
+serde.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[lib]
+crate-type = ["rlib", "cdylib"]
