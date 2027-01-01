@@ -31,7 +31,8 @@
 .pdf-page-option canvas { display: block; max-width: 100%; height: auto; background: white; border: 1px solid var(--border); }
 .pdf-stage { flex: 1 1 0; min-width: 0; min-height: 0; overflow: auto; padding: 24px; text-align: center; background: var(--syntra-workspace, #e5e7eb); }
 .pdf-page-wrap { --scale-round-x: 1px; --scale-round-y: 1px; display: inline-block; position: relative; text-align: initial; flex: 0 0 auto; background: white; box-shadow: 0 3px 14px #0003; vertical-align: top; }
-.pdf-page-wrap > canvas { display: block; }
+.pdf-controls { display: contents; }
+.pdf-canvas > canvas { display: block; }
 .pdf-page-wrap .textLayer .pdf-search-match { background: #fde047b3; outline: 1px solid #eab308; }
 .pdf-input-layer { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
 .pdf-page-wrap[data-tool="text"] .pdf-input-layer { pointer-events: auto; cursor: text; }

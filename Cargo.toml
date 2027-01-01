@@ -8,6 +8,8 @@ members = [
     "crates/collab",
     "crates/export",
     "crates/print",
+    "crates/pdf-core",
+    "crates/pdf-ui",
 ]
 
 [workspace.package]

@@ -90,6 +90,14 @@ test.describe('PDF workflows @ui', () => {
     await page.getByRole('link', { name: 'PDF workflow.pdf', exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/pdf/${file.id}$`));
     await expect(page.locator('.textLayer')).toContainText('PDF source first page');
+    const run = page.locator('.pdf-text-run').filter({ hasText: 'PDF source first page' }).first();
+    await expect(run).toBeVisible();
+    await expect.poll(() => run.evaluate(el => getComputedStyle(el).transform)).not.toBe('none');
+    expect(await run.evaluate(el => {
+      const selection = getSelection()!;
+      selection.selectAllChildren(el);
+      return selection.toString();
+    })).toContain('PDF source first page');
     await expect(page.locator('.pdf-page-count')).toHaveText('/ 2');
     expect((await opened).ok()).toBe(true);
     const initial = await request.get(`/api/v1/files/${file.id}/pdf`, { headers: auth.headers });
@@ -204,7 +212,7 @@ test.describe('PDF workflows @ui', () => {
   test('PDF history reuses the reader and saves the restored page order', async ({ page, request }) => {
     const workers: string[] = [];
     page.on('worker', worker => {
-      if (worker.url().endsWith('/pdf.worker.mjs')) workers.push(worker.url());
+      if (worker.url().endsWith('/pdf-worker.js')) workers.push(worker.url());
     });
     const { original, button, read, save } = await openHistory(page, request, 'page-history.pdf');
     const check = async (count: number, text: string) => {
@@ -252,15 +260,17 @@ test.describe('PDF workflows @ui', () => {
     await button('Undo').click();
     await expect(text).toContainText('first page');
     await expect(button('Redo')).toBeEnabled();
-    // Make exactly one serialization unreadable. The real PDF.js worker rejects it.
-    await page.evaluate(async path => {
-      const { PDFDocument } = await import(path);
-      const save = PDFDocument.prototype.save;
-      PDFDocument.prototype.save = async () => {
-        PDFDocument.prototype.save = save;
-        return new Uint8Array([1, 2, 3]);
+    // Corrupt one edit response before the worker validates the candidate.
+    await page.evaluate(() => {
+      const original = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (message, ...args: any[]) {
+        if (message.op === 'open') {
+          Worker.prototype.postMessage = original;
+          message.bytes = new Uint8Array([1, 2, 3]);
+        }
+        return Reflect.apply(original, this, [message, ...args]);
       };
-    }, '/assets/pdf-vendor/pdf-lib.esm.min.js');
+    });
     await button('Rotate right').click();
     await expect(page.locator('.pdf-message.error')).toBeVisible();
     await expect(page.locator('.pdf-page-count')).toHaveText('/ 2');

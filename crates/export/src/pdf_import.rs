@@ -125,7 +125,7 @@ pub(crate) fn load_pdf(bytes: &[u8]) -> Result<(Document, PdfInfo), String> {
     // `is_encrypted()` only recognizes an indirect encryption dictionary.
     // Some valid producers (including MuPDF) store /Encrypt directly in the
     // trailer; lopdf then leaves the body unloaded while that method is false.
-    // Keep either form readable as original bytes for PDF.js password entry.
+    // Keep either form readable as original bytes for the reader password prompt.
     // Also keep automatically unlocked, originally encrypted files read-only.
     if document.trailer.has(b"Encrypt") || document.was_encrypted() {
         return Ok((

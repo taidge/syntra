@@ -20,6 +20,11 @@ await cp(join(source, 'assets'), assets, {
   filter: path => !styles.includes(basename(path)),
 });
 
+const ui = join(source, '../pdf-ui');
+await writeFile(join(assets, 'pdf-layer.js'), 'export ' + await readFile(join(ui, 'text-layer.js'), 'utf8'));
+await writeFile(join(assets, 'pdf-editor.css'), (await readFile(join(ui, 'text-layer.css'), 'utf8')) +
+  (await readFile(join(source, 'assets/pdf-editor.css'), 'utf8')));
+
 // Each navigation and Calc worker loads the same wasm-bindgen module graph.
 // Bundle its relative snippets once to keep cold loads within the asset budget.
 // Keep the ESM entry next to its WASM so import.meta.url works in both contexts.

@@ -16,6 +16,7 @@ default = []
 ssr = ["glory/ssr"]
 
 [dependencies]
+syntra-pdf-ui = { path = "../pdf-ui" }
 syntra-print = { path = "../print" }
 form_urlencoded = "1"
 syntra-core = { path = "../core", default-features = false }

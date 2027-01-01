@@ -51,7 +51,7 @@ function maskText(ctx, viewport, content) {
 }
 
 // Only the part of the page occupied by raster images is eligible for OCR.
-// PDF.js records three normalized corners per image, after clipping.
+// The renderer records three normalized corners per image, after clipping.
 function isolateImages(ctx, coords) {
   if (!coords?.length) return;
   const { width, height } = ctx.canvas;
@@ -168,8 +168,9 @@ export async function collectPdfPages(pdf, recognize, { signal, ops, report = ()
     const page = await withAbort(pdf.getPage(index), signal);
     try {
       const content = await withAbort(page.getTextContent(), signal);
+      if (content.truncated) throw new Error("PDF page exceeds the conversion limit.");
       let text = pageText(content);
-      const mixed = !!(text && ops && await withAbort(hasRaster(page, ops), signal));
+      const mixed = !!(text && (content.raster ?? (ops && await withAbort(hasRaster(page, ops), signal))));
       if (signal?.aborted) throw aborted();
       if (!text || mixed) {
         scanned++;

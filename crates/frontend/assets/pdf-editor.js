@@ -1,19 +1,7 @@
-// PDF.js reads the original pages. pdf-lib changes only requested objects/pages.
-// Dependencies and fonts are packaged locally; opening a PDF makes no CDN call.
-const VENDOR = '/assets/pdf-vendor/';
+import { fitPdfText } from './pdf-layer.js';
+import { PdfWorker } from './pdf-bridge.js';
 const MAX_BYTES = 32 * 1024 * 1024;
 const HISTORY_BYTES = 64 * 1024 * 1024;
-let libraries;
-let cjkBytes;
-
-function loadLibraries() {
-  return libraries ||= Promise.all([
-    import(`${VENDOR}pdf.mjs`), import(`${VENDOR}pdf-lib.esm.min.js`), import(`${VENDOR}fontkit.es.min.js`),
-  ]).then(([reader, writer, fontkit]) => {
-    reader.GlobalWorkerOptions.workerSrc = `${VENDOR}pdf.worker.mjs`;
-    return { reader, writer, fontkit: fontkit.default };
-  });
-}
 function stylesheet(href) {
   if (document.querySelector(`link[href="${href}"]`)) return;
   const link = document.createElement('link');
@@ -21,98 +9,6 @@ function stylesheet(href) {
 }
 function equalBytes(left, right) {
   return left === right || (left?.length === right?.length && left.every((value, index) => value === right[index]));
-}
-async function matchesFontStream(stream, expected, writer) {
-  const encoded = stream.getContents?.();
-  if (!encoded) return false;
-  const filter = stream.dict.get(writer.PDFName.of('Filter'))?.toString();
-  if (!filter) return equalBytes(encoded, expected);
-  if (filter !== '/FlateDecode') return false;
-  // Fonts come from an untrusted PDF. Compare incrementally and stop at the
-  // known font length, rather than inflating an arbitrary stream without bounds.
-  const reader = new Blob([encoded]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
-  let offset = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return offset === expected.length;
-      if (offset + value.length > expected.length) return false;
-      for (let index = 0; index < value.length; index++) if (value[index] !== expected[offset + index]) return false;
-      offset += value.length;
-    }
-  } catch { return false; }
-  finally { await reader.cancel().catch(() => {}); }
-}
-async function annotationFont(editor, document) {
-  cjkBytes ||= fetch(`${VENDOR}syntra-cjk.ttf`).then(response => {
-    if (!response.ok) throw new Error('The annotation font is unavailable. Rebuild the browser PDF assets.');
-    return response.arrayBuffer();
-  }).catch(error => { cjkBytes = null; throw error; });
-  const bytes = new Uint8Array(await cjkBytes), writer = editor.libs.writer;
-  const embedder = await writer.CustomFontEmbedder.for(editor.libs.fontkit, bytes, 'SyntraAnnotationCJK');
-  const name = writer.PDFName.of('BaseFont');
-  for (const [ref, object] of document.context.enumerateIndirectObjects()) {
-    if (!(object instanceof writer.PDFDict) || object.get(name)?.toString() !== '/SyntraAnnotationCJK') continue;
-    try {
-      const descendant = object.lookup(writer.PDFName.of('DescendantFonts'), writer.PDFArray).lookup(0, writer.PDFDict);
-      const descriptor = descendant.lookup(writer.PDFName.of('FontDescriptor'), writer.PDFDict);
-      const stream = descriptor.lookup(writer.PDFName.of('FontFile2'));
-      if (!await matchesFontStream(stream, bytes, writer)) continue;
-      // The complete font and ToUnicode map already exist. A public PDFFont
-      // wrapper reuses that reference without adding another 6 MB font stream.
-      return { font: writer.PDFFont.of(ref, document, embedder), embedder, fresh: false };
-    } catch { /* An unrelated font with a similar name is never trusted. */ }
-  }
-  return { font: writer.PDFFont.of(document.context.nextRef(), document, embedder), embedder, fresh: true };
-}
-async function readCmap(stream, writer) {
-  const encoded = stream.getContents?.();
-  if (!encoded || encoded.length > 2 * 1024 * 1024) return '';
-  const filter = stream.dict.get(writer.PDFName.of('Filter'))?.toString();
-  if (!filter) return new TextDecoder().decode(encoded);
-  if (filter !== '/FlateDecode') return '';
-  const reader = new Blob([encoded]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
-  const chunks = []; let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.length;
-      if (total > 2 * 1024 * 1024) return '';
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(total); let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-    return new TextDecoder().decode(bytes);
-  } catch { return ''; }
-  finally { await reader.cancel().catch(() => {}); }
-}
-async function finishAnnotationFont(editor, document, annotation, text) {
-  const { font, embedder, fresh } = annotation, writer = editor.libs.writer;
-  // A full CJK font includes GSUB alternate glyphs which fontkit's default
-  // ToUnicode map omits. Capture the Unicode sequences actually laid out before
-  // creating its broad font cache, then retain them across later annotations.
-  const actual = text.split(/\r\n|\r|\n/).flatMap(line => embedder.font.layout(line, embedder.fontFeatures).glyphs.map(glyph => [glyph.id, [...glyph.codePoints], glyph.advanceWidth * embedder.scale]));
-  if (fresh) await font.embed();
-  const dictionary = document.context.lookup(font.ref, writer.PDFDict);
-  const descendant = dictionary.lookup(writer.PDFName.of('DescendantFonts'), writer.PDFArray).lookup(0, writer.PDFDict);
-  const widths = descendant.lookup(writer.PDFName.of('W'), writer.PDFArray);
-  for (const [id, , width] of actual) { widths.push(document.context.obj(id)); widths.push(document.context.obj([width])); }
-  const reference = dictionary.get(writer.PDFName.of('ToUnicode'));
-  const previous = await readCmap(document.context.lookup(reference), writer);
-  const mapping = new Map();
-  for (const match of previous.matchAll(/^<([0-9A-Fa-f]{4})>\s+<([0-9A-Fa-f]{1,64})>$/gm)) mapping.set(Number.parseInt(match[1], 16), match[2]);
-  for (const [id, points] of actual) {
-    const value = String.fromCodePoint(...points);
-    mapping.set(id, Array.from({ length: value.length }, (_, index) => value.charCodeAt(index).toString(16).padStart(4, '0')).join(''));
-  }
-  const pairs = [...mapping].sort((left, right) => left[0] - right[0]).map(([id, unicode]) => `<${id.toString(16).padStart(4, '0')}> <${unicode}>`);
-  const chunks = [];
-  for (let index = 0; index < pairs.length; index += 100) {
-    const group = pairs.slice(index, index + 100); chunks.push(`${group.length} beginbfchar\n${group.join('\n')}\nendbfchar`);
-  }
-  const cmap = `/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Syntra-Annotation-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000><ffff>\nendcodespacerange\n${chunks.join('\n')}\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend`;
-  document.context.assign(reference, document.context.flateStream(cmap));
 }
 function download(bytes, name) {
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
@@ -126,10 +22,10 @@ async function errorMessage(response) {
   catch { return `Request failed (${response.status}).`; }
 }
 
-export function mountPdfEditor(selector, fileId, token) {
+export function mountPdfEditor(selector, fileId, token, update) {
   const editor = {
-    selector, fileId, token, root: null, destroyed: false, abort: new AbortController(),
-    pdf: null, loading: null, renderTask: null, textLayer: null, renderSerial: 0,
+    selector, fileId, token, update, root: null, destroyed: false, abort: new AbortController(),
+    pdf: null, loading: null, renderTask: null, renderSerial: 0,
     bytes: null, savedBytes: null, etag: null, canEdit: false, protected: false,
     current: 0, zoom: 1, fit: true, busy: false, dirty: false, tool: 'select',
     undo: [], redo: [], matches: [], matchIndex: -1, query: '', searchSerial: 0,
@@ -199,8 +95,8 @@ function updateControls(editor) {
 }
 
 async function initialize(editor) {
-  stylesheet(`${VENDOR}pdf_viewer.css`); stylesheet('/assets/pdf-editor.css');
-  editor.root.innerHTML = `
+  stylesheet('/assets/pdf-editor.css');
+  editor.root.querySelector(".pdf-controls").innerHTML = `
     <header class="pdf-header"><a href="/files" class="pdf-back">Files</a><h1 class="pdf-title">PDF</h1><span class="pdf-save-status" role="status">Loading PDF…</span>
       <button type="button" data-action="original">Download original</button><button type="button" data-action="download" data-loaded>Download PDF</button>
       <button type="button" data-action="convert" data-loaded>Convert to Writer</button><button type="button" data-action="cancel-ocr" hidden>Cancel OCR</button><button type="button" class="pdf-primary" data-action="save" data-edit>Save PDF</button></header>
@@ -215,10 +111,8 @@ async function initialize(editor) {
     </div>
     <p class="pdf-message" role="status" aria-live="polite" hidden></p><p class="pdf-readonly" hidden></p>
     <form class="pdf-password-form" hidden><label>PDF password <input class="pdf-password" type="password" autocomplete="off" aria-label="PDF password"></label><button type="submit">Unlock PDF</button><span class="pdf-password-status" role="alert"></span></form>
-    <div class="pdf-workspace">
-      <nav class="pdf-page-list" aria-label="PDF pages"></nav>
-      <div class="pdf-stage" aria-label="PDF reading area"><div class="pdf-page-wrap" data-tool="select"></div></div>
-      <aside class="pdf-edit-panel" aria-label="PDF editing tools">
+    `;
+  editor.root.querySelector('.pdf-edit-panel').innerHTML = `
         <h2>Edit PDF</h2><p>Add text and highlights, or arrange pages. To rewrite the body, convert to Writer.</p>
         <div class="pdf-tool-buttons"><button type="button" data-tool="select" data-loaded aria-pressed="true">Select text</button><button type="button" data-tool="text" data-edit aria-pressed="false">Add text</button><button type="button" data-tool="highlight" data-edit aria-pressed="false">Highlight</button></div>
         <label>Text to add<textarea class="pdf-new-text" aria-label="Text to add" rows="3" maxlength="2000" data-edit></textarea></label>
@@ -227,8 +121,7 @@ async function initialize(editor) {
         <h2>Pages</h2><div class="pdf-page-tools"><button type="button" data-action="rotate-left" data-edit>Rotate left</button><button type="button" data-action="rotate-right" data-edit>Rotate right</button><button type="button" data-action="earlier" data-edit>Move page earlier</button><button type="button" data-action="later" data-edit>Move page later</button><button type="button" class="pdf-danger" data-action="delete" data-edit>Delete page</button></div>
         <div class="pdf-history"><button type="button" data-action="undo" data-edit>Undo</button><button type="button" data-action="redo" data-edit>Redo</button></div>
         <p class="pdf-edit-note">Saving creates a new version. The original PDF remains available. Writer conversion extracts editable text; check OCR results, formulas and table layouts.</p>
-      </aside>
-    </div>`;
+    `;
   const signal = editor.abort.signal;
   editor.root.addEventListener('click', event => onClick(editor, event).catch(error => showMessage(editor, error.message, true)), { signal });
   editor.root.querySelector('.pdf-find-form').addEventListener('submit', event => { event.preventDefault(); find(editor).catch(error => showMessage(editor, error.message, true)); }, { signal });
@@ -244,7 +137,7 @@ async function initialize(editor) {
   }, { signal });
   window.addEventListener('beforeunload', event => { if (editor.dirty) { event.preventDefault(); event.returnValue = ''; } }, { signal });
   updateControls(editor);
-  editor.libs = await loadLibraries();
+  editor.worker = new PdfWorker();
   if (editor.destroyed) return;
   const metadata = await (await api(editor, `/files/${editor.fileId}`)).json();
   editor.name = metadata.data.name;
@@ -282,35 +175,22 @@ async function loadCurrent(editor) {
 }
 async function loadDocument(editor, { bytes, page }, source) {
   if (editor.destroyed) return;
-  // The editor owns a single worker. Loading tasks own only their document.
-  editor.worker ??= new editor.libs.reader.PDFWorker();
-  const task = editor.libs.reader.getDocument({
-    worker: editor.worker,
-    data: bytes.slice(), isEvalSupported: false, enableScripting: false, enableXfa: false,
-    cMapUrl: `${VENDOR}cmaps/`, cMapPacked: true,
-    standardFontDataUrl: `${VENDOR}standard_fonts/`, wasmUrl: `${VENDOR}wasm/`,
-    disableAutoFetch: true, canvasMaxAreaInBytes: 64 * 1024 * 1024,
-  });
-  editor.pendingLoading = task;
   let protectedFile = editor.encrypted;
-  task.onPassword = (updatePassword, reason) => {
-    if (editor.destroyed) return;
-    protectedFile = true; editor.unlock = updatePassword;
-    editor.root.querySelector('.pdf-password-form').hidden = false;
-    editor.root.querySelector('.pdf-password-status').textContent = reason === 2 ? 'Incorrect password. Try again.' : '';
-    editor.root.querySelector('.pdf-password').focus();
-  };
-  let next;
-  try {
-    next = await task.promise;
-    if (editor.destroyed) return;
-    if (next.numPages > 500) throw new Error('This PDF exceeds the 500-page reader limit. Download the original instead.');
-  } catch (error) {
-    if (!editor.destroyed) await task.destroy().catch(() => {});
-    throw error;
-  } finally {
-    editor.pendingLoading = null;
+  let password = '', next;
+  while (!editor.destroyed) {
+    try {
+      next = await editor.worker.open(bytes, password);
+      break;
+    } catch (error) {
+      if (error.message !== 'password') throw error;
+      protectedFile = true;
+      editor.root.querySelector('.pdf-password-form').hidden = false;
+      editor.root.querySelector('.pdf-password-status').textContent = password ? 'Incorrect password. Try again.' : '';
+      editor.root.querySelector('.pdf-password').focus();
+      password = await new Promise(resolve => { editor.unlock = resolve; });
+    }
   }
+  if (editor.destroyed) return;
 
   // Parsing can fail without changing the open file. Once it succeeds, commit
   // bytes, cursor and history together, before any asynchronous preview work.
@@ -324,21 +204,20 @@ async function loadDocument(editor, { bytes, page }, source) {
   }
   clearTimeout(editor.resizeTimer);
   editor.searchSerial++; editor.matches = []; editor.matchIndex = -1;
-  editor.renderSerial++; editor.renderTask?.cancel(); editor.textLayer?.cancel();
-  editor.pdf = next; editor.loading = task; editor.protected = protectedFile;
+  editor.renderSerial++; editor.renderTask?.cancel();
+  editor.pdf = next; editor.loading = next; editor.protected = protectedFile;
   editor.bytes = bytes; editor.dirty = !equalBytes(bytes, editor.savedBytes);
   editor.current = Math.max(0, Math.min(page, next.numPages - 1));
   editor.tool = 'select';
   editor.root.querySelector('.pdf-password-form').hidden = true; editor.unlock = null;
-  editor.root.querySelector('.pdf-page-wrap').replaceChildren();
+  editor.root.querySelector('.pdf-canvas').replaceChildren();
   editor.root.querySelector('.pdf-find-status').textContent = '';
   showMessage(editor, '');
   buildPages(editor);
   updateControls(editor);
   await Promise.all([render(editor), previous?.destroy().catch(() => {})]);
   if (editor.destroyed) return;
-  const metadata = await next.getMetadata().catch(() => null);
-  if (metadata?.info?.IsSignaturesPresent) showMessage(editor, 'This PDF contains digital signatures. Editing creates a new version and invalidates those signatures.');
+  if (next.signed) showMessage(editor, 'This PDF contains digital signatures. Editing creates a new version and invalidates those signatures.');
   updateControls(editor);
 }
 
@@ -380,7 +259,7 @@ async function navigate(editor, page) {
 async function render(editor) {
   if (!editor.pdf || editor.destroyed) return;
   const serial = ++editor.renderSerial;
-  editor.renderTask?.cancel(); editor.textLayer?.cancel();
+  editor.renderTask?.cancel();
   const page = await editor.pdf.getPage(editor.current + 1);
   if (serial !== editor.renderSerial || editor.destroyed) return;
   const base = page.getViewport({ scale: 4 / 3 });
@@ -393,27 +272,29 @@ async function render(editor) {
   wrap.style.setProperty('--scale-factor', String(viewport.scale));
   wrap.style.setProperty('--total-scale-factor', String(viewport.scale * (viewport.userUnit || 1)));
   const canvas = document.createElement('canvas'); canvas.setAttribute('aria-label', `PDF page ${editor.current + 1} preview`);
-  const density = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(16000000 / (viewport.width * viewport.height)));
+  const density = Math.min(window.devicePixelRatio || 1, 2, 16384 / Math.max(viewport.width, viewport.height), Math.sqrt(16000000 / (viewport.width * viewport.height)));
   canvas.width = Math.max(1, Math.ceil(viewport.width * density)); canvas.height = Math.max(1, Math.ceil(viewport.height * density));
   canvas.style.width = `${viewport.width}px`; canvas.style.height = `${viewport.height}px`;
-  const textLayer = document.createElement('div'); textLayer.className = 'textLayer';
-  wrap.replaceChildren(canvas, textLayer);
+  wrap.querySelector('.pdf-canvas').replaceChildren(canvas);
+  wrap.querySelector('.pdf-annotations').replaceChildren();
+  editor.update('{"width":1,"height":1,"runs":[]}');
   editor.renderTask = page.render({ canvas, canvasContext: canvas.getContext('2d'), viewport, transform: [density, 0, 0, density, 0, 0] });
   try { await editor.renderTask.promise; } catch (error) { if (error.name !== 'RenderingCancelledException') throw error; }
   if (serial !== editor.renderSerial || editor.destroyed) return;
   const content = await page.getTextContent();
   if (serial !== editor.renderSerial || editor.destroyed) return;
-  editor.textLayer = new editor.libs.reader.TextLayer({ textContentSource: content, container: textLayer, viewport });
-  try { await editor.textLayer.render(); }
-  catch (error) { if (serial !== editor.renderSerial || editor.destroyed) return; throw error; }
+  if (content.truncated) showMessage(editor, "Text selection is limited on this dense page.");
+  editor.update(JSON.stringify({width: page.width, height: page.height, runs: content.runs}));
+  await new Promise(requestAnimationFrame);
   if (serial !== editor.renderSerial || editor.destroyed) return;
+  fitPdfText(wrap);
   if (editor.query) highlightSearch(editor);
   // Only the current, fully rendered viewport accepts annotations.
   const inputLayer = document.createElement('div');
   inputLayer.className = 'pdf-input-layer';
   inputLayer.setAttribute('aria-label', 'Place PDF annotation');
   inputLayer.addEventListener('pointerdown', event => beginAnnotation(editor, event));
-  wrap.append(inputLayer);
+  wrap.querySelector('.pdf-annotations').append(inputLayer);
   updateControls(editor);
 }
 
@@ -431,9 +312,7 @@ async function mutate(editor, change, nextPage = editor.current) {
   if (editor.busy || !editor.canEdit || editor.protected) return;
   setBusy(editor, true);
   try {
-    const document = await editor.libs.writer.PDFDocument.load(editor.bytes, { updateMetadata: false });
-    await change(document);
-    const bytes = await document.save();
+    const bytes = await editor.pdf.edit(editor.current, change);
     if (bytes.length > MAX_BYTES) throw new Error('The edited PDF exceeds 32 MB. Undo or reduce the added content.');
     await loadDocument(editor, { bytes, page: nextPage });
   } finally { setBusy(editor, false); }
@@ -459,14 +338,8 @@ function beginAnnotation(editor, event) {
     const size = Math.max(6, Math.min(96, Number(editor.root.querySelector('.pdf-font-size').value) || 14));
     const color = editor.root.querySelector('.pdf-font-color').value;
     const location = editor.viewport.convertToPdfPoint(...start);
-    mutate(editor, async document => {
-      document.registerFontkit(editor.libs.fontkit);
-      const annotation = await annotationFont(editor, document);
-      if (annotation.embedder.font.layout(text.replace(/[\r\n]/g, ' ')).glyphs.some(glyph => glyph.id === 0)) throw new Error('The annotation font does not contain some of these characters. Use supported text or convert to Writer.');
-      const page = document.getPage(editor.current);
-      const rgb = /^#[0-9a-f]{6}$/i.test(color) ? color.match(/[0-9a-f]{2}/gi).map(value => parseInt(value, 16) / 255) : [0, 0, 0];
-      page.drawText(text, { x: location[0], y: location[1], size, font: annotation.font, color: editor.libs.writer.rgb(...rgb), rotate: editor.libs.writer.degrees(page.getRotation().angle % 360), lineHeight: size * 1.25 });
-      await finishAnnotationFont(editor, document, annotation, text);
+    mutate(editor, { op: 'text', x: location[0], y: location[1], size, text,
+      color: [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16) / 255),
     }).catch(error => showMessage(editor, error.message, true));
     return;
   }
@@ -482,10 +355,9 @@ function beginAnnotation(editor, event) {
     const end = point(editor, next);
     if (Math.abs(end[0] - start[0]) < 3 || Math.abs(end[1] - start[1]) < 3) return;
     const from = editor.viewport.convertToPdfPoint(...start), to = editor.viewport.convertToPdfPoint(...end);
-    mutate(editor, async document => document.getPage(editor.current).drawRectangle({
+    mutate(editor, { op: 'highlight',
       x: Math.min(from[0], to[0]), y: Math.min(from[1], to[1]), width: Math.abs(to[0] - from[0]), height: Math.abs(to[1] - from[1]),
-      color: editor.libs.writer.rgb(1, .85, 0), opacity: .35, blendMode: editor.libs.writer.BlendMode.Multiply,
-    })).catch(error => showMessage(editor, error.message, true));
+    }).catch(error => showMessage(editor, error.message, true));
   };
   const cancelled = () => { layer.removeEventListener('pointermove', moving); layer.removeEventListener('pointerup', finished); rectangle.remove(); };
   layer.addEventListener('pointermove', moving); layer.addEventListener('pointerup', finished); layer.addEventListener('pointercancel', cancelled, { once: true });
@@ -536,7 +408,6 @@ async function convert(editor) {
     try {
       const { recognizePdfPages } = await import('/assets/pdf-ocr.js');
       ocr_pages = await recognizePdfPages(editor.pdf, {
-        ops: editor.libs.reader.OPS,
         signal: controller.signal,
         onProgress: progress => showMessage(editor, progress.message),
       });
@@ -580,14 +451,12 @@ async function onClick(editor, event) {
     case 'cancel-ocr': editor.ocrAbort?.abort(); break;
     case 'undo': await history(editor, editor.undo); break;
     case 'redo': await history(editor, editor.redo); break;
-    case 'rotate-left': case 'rotate-right': await mutate(editor, async document => {
-      const page = document.getPage(editor.current);
-      page.setRotation(editor.libs.writer.degrees((page.getRotation().angle + (button.dataset.action === 'rotate-right' ? 90 : 270)) % 360));
-    }); break;
-    case 'delete': await mutate(editor, async document => document.removePage(editor.current), Math.min(editor.current, editor.pdf.numPages - 2)); break;
+    case 'rotate-left': case 'rotate-right':
+      await mutate(editor, { op: 'rotate', degrees: button.dataset.action === 'rotate-right' ? 90 : -90 }); break;
+    case 'delete': await mutate(editor, { op: 'delete' }, Math.min(editor.current, editor.pdf.numPages - 2)); break;
     case 'earlier': case 'later': {
-      const target = editor.current + (button.dataset.action === 'earlier' ? -1 : 1);
-      await mutate(editor, async document => { const page = document.getPage(editor.current); document.removePage(editor.current); document.insertPage(target, page); }, target); break;
+      const to = editor.current + (button.dataset.action === 'earlier' ? -1 : 1);
+      await mutate(editor, { op: 'move', to }, to); break;
     }
     case 'previous-match': await nextMatch(editor, -1); break;
     case 'next-match': await nextMatch(editor, 1); break;
@@ -607,6 +476,7 @@ async function find(editor) {
     if (editor.destroyed || serial !== editor.searchSerial || editor.pdf !== pdf) return;
     const page = await pdf.getPage(index + 1);
     const content = await page.getTextContent();
+    if (content.truncated) throw Error("Page exceeds the PDF text search limit.");
     const text = content.items.map(item => item.str || '').join(' ');
     characters += text.length;
     if (characters > 16000000) throw new Error('PDF text exceeds the search limit. Search a smaller document.');
@@ -618,7 +488,7 @@ async function find(editor) {
   else highlightSearch(editor);
 }
 function highlightSearch(editor) {
-  for (const span of editor.root.querySelectorAll('.textLayer span')) {
+  for (const span of editor.root.querySelectorAll('.textLayer .pdf-text-run')) {
     span.classList.toggle('pdf-search-match', !!editor.query && span.textContent.toLocaleLowerCase().includes(editor.query));
   }
 }
@@ -631,11 +501,11 @@ async function nextMatch(editor, direction) {
 export function destroyPdfEditor(editor) {
   if (!editor || editor.destroyed) return;
   editor.destroyed = true; cancelAnimationFrame(editor.frame); clearTimeout(editor.resizeTimer);
-  editor.abort.abort(); editor.renderTask?.cancel(); editor.textLayer?.cancel();
+  editor.abort.abort(); editor.renderTask?.cancel();
   editor.ocrAbort?.abort();
   editor.resize?.disconnect(); editor.thumbnails?.disconnect();
-  Promise.allSettled([editor.loading?.destroy(), editor.pendingLoading?.destroy()])
-    .then(() => editor.worker?.destroy());
-  editor.pdf = null; editor.bytes = null; editor.savedBytes = null;
+  editor.unlock?.('');
+  editor.worker?.destroy();
+  editor.pdf = null; editor.loading = null; editor.bytes = null; editor.savedBytes = null;
   editor.undo = []; editor.redo = []; editor.root = null;
 }
