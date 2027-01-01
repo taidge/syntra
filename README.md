@@ -171,7 +171,7 @@ syntra/
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) 1.96+ (edition 2024)
+- [Rust](https://rustup.rs/) 1.99+ (edition 2024)
 - SQLite 3 (bundled with Diesel)
 - [Git](https://git-scm.com/) to clone the repository
 - `wasm32-unknown-unknown` and wasm-bindgen-cli matching the version in `Cargo.lock`

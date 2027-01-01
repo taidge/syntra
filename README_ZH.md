@@ -165,7 +165,7 @@ syntra/
 
 ### 前置要求
 
-- [Rust](https://rustup.rs/) 1.96+（2024 版本）
+- [Rust](https://rustup.rs/) 1.99+（2024 版本）
 - SQLite 3（通过 Diesel 内置）
 - Glory 和 Sapid 由 Cargo 从 crates.io 下载，版本由 Cargo.lock 锁定。
 - `wasm32-unknown-unknown` target 和与 `Cargo.lock` 版本一致的 wasm-bindgen-cli

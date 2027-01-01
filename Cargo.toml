@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.99"
 authors = ["Syntra Office Team"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/taidge/syntra"
@@ -34,7 +34,7 @@ deadpool = { version = "0.13", default-features = false, features = ["managed", 
 libsqlite3-sys = { version = "0.39.1", features = ["bundled"] }
 
 # Web
-salvo = { version = "=2.0.0-rc.3", features = ["cors", "logging", "websocket", "serve-static", "cookie", "compression"] }
+salvo = { version = "=2.0.0-rc.5", features = ["cors", "logging", "websocket", "serve-static", "cookie", "compression"] }
 
 # Auth
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
@@ -61,9 +61,9 @@ lettre = "0.11.26"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
 
 # Frontend
-glory = { version = "0.13.0", default-features = false }
-kartis = "0.13.0"
-sapid = { version = "0.13.0", features = ["editor", "files", "dates"] }
+glory = { version = "0.15.0", default-features = false }
+kartis = "0.15.0"
+sapid = { version = "0.15.1", features = ["editor", "files", "dates"] }
 
 # HTTP client
 reqwest = { version = "0.13.5", features = ["json"] }
