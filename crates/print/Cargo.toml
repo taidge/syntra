@@ -8,7 +8,11 @@ repository.workspace = true
 license.workspace = true
 description = "Shared print layout for Syntra browser and PDF export"
 
+[features]
+writer-editor = ["dep:glory-render"]
+
 [dependencies]
+glory-render = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc", optional = true }
 syntra-doc-engine = { path = "../doc-engine" }
 serde.workspace = true
 serde_json.workspace = true
